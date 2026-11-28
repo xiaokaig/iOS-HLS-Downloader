@@ -755,6 +755,7 @@ struct BrowserView: UIViewRepresentable {
         }
         let contentController = WKUserContentController()
         contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        contentController.addUserScript(WKUserScript(source: Self.dplayerLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         if isSniffingEnabled {
             contentController.addUserScript(
                 WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
