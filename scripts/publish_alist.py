@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import plistlib
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -134,8 +135,8 @@ upload(f"{ROOT}/latest.json", latest_file)
 try:
     listing = api("fs/list", {"path": f"{ROOT}/versions", "password": "", "page": 1, "per_page": 100, "refresh": True})
     entries = (listing.get("data") or {}).get("content") or []
-    dirs = [e.get("name", "") for e in entries if e.get("is_dir") and e.get("name")]
-    dirs.sort(key=lambda name: int(name.rsplit("-", 1)[-1]) if name.rsplit("-", 1)[-1].isdigit() else -1, reverse=True)
+    dirs = [e.get("name", "") for e in entries if e.get("is_dir") and re.fullmatch(r"\\d+\\.\\d+\\.\\d+-\\d+", e.get("name", ""))]
+    dirs.sort(key=lambda name: int(name.rsplit("-", 1)[-1]), reverse=True)
     for name in dirs[2:]:
         try:
             api("fs/remove", {"dir": f"{ROOT}/versions", "names": [name]})
