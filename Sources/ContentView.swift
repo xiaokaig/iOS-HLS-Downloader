@@ -1427,7 +1427,11 @@ struct ContentView: View {
                 }
                 Section("关于") {
                     LabeledContent("应用", value: "HLS 下载器")
-                    LabeledContent("版本", value: "界面改版预览")
+                    NavigationLink {
+                        AppUpdateView()
+                    } label: {
+                        Label("检查更新", systemImage: "arrow.down.circle")
+                    }
                 }
             }
             .navigationTitle("设置")
