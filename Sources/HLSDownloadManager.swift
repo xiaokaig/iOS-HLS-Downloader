@@ -557,6 +557,15 @@ final class HLSDownloadManager: ObservableObject {
         if range != nil && http.statusCode != 200 && http.statusCode != 206 {
             throw HLSDownloadError.invalidRange
         }
+        let downloadedSize = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard downloadedSize > 0 else {
+            try? FileManager.default.removeItem(at: fileURL)
+            throw HLSDownloadError.emptyDownload
+        }
+        if let range, http.statusCode == 206, downloadedSize != range.length {
+            try? FileManager.default.removeItem(at: fileURL)
+            throw HLSDownloadError.invalidRange
+        }
         return (fileURL, http.statusCode)
     }
 
