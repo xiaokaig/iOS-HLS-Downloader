@@ -122,13 +122,7 @@ jobs:
             -archivePath "$RUNNER_TEMP/HLSDownloader.xcarchive" \
             MARKETING_VERSION="$APP_VERSION" \
             CURRENT_PROJECT_VERSION="$APP_BUILD" \
-            DEVELOPMENT_TEAM="$TEAM_ID" \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="$SIGNING_IDENTITY" \
-            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
-            PRODUCT_BUNDLE_IDENTIFIER="$APP_BUNDLE_ID" \
-            CODE_SIGNING_ALLOWED=YES \
-            CODE_SIGNING_REQUIRED=YES
+            PRODUCT_BUNDLE_IDENTIFIER="$APP_BUNDLE_ID"
 
       - name: Export and verify signed IPA
         id: ipa
