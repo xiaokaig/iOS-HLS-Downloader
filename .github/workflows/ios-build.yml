@@ -59,7 +59,7 @@ jobs:
           elif [ "$GET_TASK_ALLOW" = "false" ] && [ -n "$HAS_DEVICES" ]; then
             EXPORT_METHOD=ad-hoc
           else
-            echo "Profile is not suitable for OTA distribution (method=$EXPORT_METHOD)"
+            echo "Profile is not suitable for OTA distribution (get-task-allow=$GET_TASK_ALLOW, all-devices=$PROVISIONS_ALL)"
             exit 1
           fi
           KEYCHAIN="$RUNNER_TEMP/signing/release.keychain-db"
