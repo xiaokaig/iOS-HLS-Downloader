@@ -5,6 +5,8 @@ import os
 import plistlib
 import re
 import sys
+import time
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,6 +25,20 @@ TITLE = "HLS 下载器"
 NOTES = os.environ.get("RELEASE_NOTES", "修复去广告误拦截、下载空文件和播放器控制栏问题；新增 App 内检查更新。")
 OUT = Path(os.environ["GITHUB_OUTPUT"])
 
+def open_with_retry(request, timeout, attempts=5):
+    """Retry transient DNS/network failures from hosted CI runners."""
+    for attempt in range(attempts):
+        try:
+            return urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", None)
+            transient = isinstance(reason, (socket.gaierror, TimeoutError, ConnectionError, OSError))
+            if not transient or attempt == attempts - 1:
+                raise
+            delay = min(2 ** attempt, 16)
+            print(f"Temporary network/DNS failure ({exc}); retrying in {delay}s ({attempt + 1}/{attempts - 1})", file=sys.stderr)
+            time.sleep(delay)
+
 def api(path, payload=None, method="POST", data=None, headers=None):
     body = json.dumps(payload).encode() if payload is not None else data
     req_headers = {"Authorization": TOKEN}
@@ -32,7 +48,7 @@ def api(path, payload=None, method="POST", data=None, headers=None):
         req_headers.update(headers)
     req = urllib.request.Request(BASE + "/api/" + path, data=body, headers=req_headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=180) as response:
+        with open_with_retry(req, timeout=180) as response:
             raw = response.read()
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"AList API {path} HTTP {exc.code}: {exc.read()[:500]!r}") from exc
@@ -66,7 +82,7 @@ def upload(path, file_path):
         method="PUT",
     )
     try:
-        with urllib.request.urlopen(req, timeout=600) as response:
+        with open_with_retry(req, timeout=600) as response:
             body = response.read()
     except urllib.error.HTTPError as exc:
         raise RuntimeError(f"AList upload {path} HTTP {exc.code}: {exc.read()[:500]!r}") from exc
