@@ -1,6 +1,6 @@
 name: HLSDownloader
 options:
-  bundleIdPrefix: com.xiaokaig
+  bundleIdPrefix: app.giraffe8913
   deploymentTarget:
     iOS: "16.0"
   generateEmptyDirectories: true
