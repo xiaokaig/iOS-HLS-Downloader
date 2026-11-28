@@ -39,6 +39,9 @@ struct VLCPlayerView: UIViewRepresentable {
         }
         if let target = seekRequest, coordinator.lastSeekRequest != target {
             coordinator.lastSeekRequest = target
+            // Reset the progress baseline for both forward and backward seeks so
+            // the first advancing timestamp after a seek can clear stale buffering UI.
+            coordinator.lastReportedSecond = target - 0.5
             coordinator.player.time = VLCTime(int: Int32(max(0, min(target * 1000, Double(Int32.max)))))
         }
     }
@@ -80,11 +83,13 @@ struct VLCPlayerView: UIViewRepresentable {
             let duration = Double(player.media?.length.intValue ?? 0) / 1000
             guard position.isFinite, position > 0 else { return }
 
-            // Some TS streams begin advancing while VLC remains in its buffering
-            // state. Use real playback progress as a fallback to dismiss the
-            // startup overlay instead of leaving it visible indefinitely.
+            // VLC may keep reporting .buffering after a seek even though the
+            // playback clock is advancing. Real time progress is authoritative:
+            // dismiss the spinner on every resumed advance, not only at startup.
             if !didReportPlaybackStart {
                 didReportPlaybackStart = true
+            }
+            if position > lastReportedSecond {
                 DispatchQueue.main.async { self.onStatusChange(nil) }
             }
 

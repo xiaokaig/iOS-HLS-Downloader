@@ -332,6 +332,50 @@ struct BrowserView: UIViewRepresentable {
     let stripMobilePrefix: Bool
     let zoomLevel: Double
 
+    private static let dplayerLayoutScript = """
+    (() => {
+      if (window.__appDPlayerLayoutInstalled) return;
+      window.__appDPlayerLayoutInstalled = true;
+      const styleId = '__app_dplayer_bottom_layout';
+      const install = () => {
+        if (!document.documentElement || document.getElementById(styleId)) return;
+        const style = document.createElement('style');
+        style.id = styleId;
+        style.textContent = `
+          .dplayer-controller {
+            left: 0 !important; right: 0 !important; bottom: 0 !important;
+            width: 100% !important; height: auto !important;
+            box-sizing: border-box !important; padding: 0 18px 12px !important;
+            display: flex !important; flex-direction: column !important;
+            justify-content: flex-end !important;
+          }
+          .dplayer-controller .dplayer-bar-wrap {
+            order: 1 !important; position: relative !important;
+            left: auto !important; right: auto !important; bottom: auto !important;
+            width: 100% !important; margin: 0 0 10px !important;
+          }
+          .dplayer-controller .dplayer-icons {
+            order: 2 !important; display: flex !important;
+            align-items: center !important; justify-content: space-between !important;
+            width: 100% !important; height: 44px !important;
+          }
+          .dplayer-controller .dplayer-icons-left,
+          .dplayer-controller .dplayer-icons-right {
+            display: flex !important; align-items: center !important;
+            gap: 16px !important; float: none !important;
+          }
+        `;
+        document.documentElement.appendChild(style);
+      };
+      install();
+      try {
+        new MutationObserver(install).observe(document.documentElement || document, {
+          childList: true, subtree: true
+        });
+      } catch (_) {}
+    })();
+    """;
+
     private static let nativeMediaScript = """
     (() => {
       if (window.__nativePageMediaReady) return;
@@ -696,6 +740,7 @@ struct BrowserView: UIViewRepresentable {
             let contentController = existing.configuration.userContentController
             contentController.removeAllUserScripts()
             contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            contentController.addUserScript(WKUserScript(source: Self.dplayerLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             if isSniffingEnabled {
                 contentController.addUserScript(WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             }
@@ -710,6 +755,7 @@ struct BrowserView: UIViewRepresentable {
         }
         let contentController = WKUserContentController()
         contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        contentController.addUserScript(WKUserScript(source: Self.dplayerLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         if isSniffingEnabled {
             contentController.addUserScript(
                 WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)

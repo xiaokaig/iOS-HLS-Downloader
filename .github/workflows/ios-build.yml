@@ -1,4 +1,4 @@
-name: iOS Build
+name: iOS Signed Release
 
 on:
   push:
@@ -7,79 +7,225 @@ on:
 
 permissions:
   contents: read
+  actions: write
 
 concurrency:
-  group: ios-build-${{ github.ref }}
-  cancel-in-progress: true
+  group: ios-release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
+  release:
     runs-on: macos-15
+    env:
+      APP_VERSION: "1.0.0"
+      APP_BUILD: ${{ github.run_number }}
+      RELEASE_NOTES: "修复去广告误拦截、HLS 下载空文件和 TS 缓冲状态；调整 TS 与 DPlayer 控制栏；新增 App 内检查更新。"
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select Xcode
+      - name: Prepare signing material
+        id: signing
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
         run: |
+          set -euo pipefail
+          echo "STAGE=准备签名材料" >> "$GITHUB_ENV"
+          test -n "$IOS_CERTIFICATE_BASE64"
+          test -n "$IOS_CERTIFICATE_PASSWORD"
+          test -n "$IOS_PROVISION_PROFILE_BASE64"
+          mkdir -p "$RUNNER_TEMP/signing"
+          echo "$IOS_CERTIFICATE_BASE64" | base64 --decode > "$RUNNER_TEMP/signing/certificate.p12"
+          echo "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/signing/profile.mobileprovision"
+          security cms -D -i "$RUNNER_TEMP/signing/profile.mobileprovision" > "$RUNNER_TEMP/signing/profile.plist"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/signing/profile.plist")
+          PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/signing/profile.plist")
+          TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/signing/profile.plist")
+          APP_ID_PREFIX=$(/usr/libexec/PlistBuddy -c 'Print :ApplicationIdentifierPrefix:0' "$RUNNER_TEMP/signing/profile.plist")
+          APP_IDENTIFIER=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/signing/profile.plist")
+          GET_TASK_ALLOW=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$RUNNER_TEMP/signing/profile.plist" 2>/dev/null || echo false)
+          PROVISIONS_ALL=$(/usr/libexec/PlistBuddy -c 'Print :ProvisionsAllDevices' "$RUNNER_TEMP/signing/profile.plist" 2>/dev/null || echo false)
+          HAS_DEVICES=$(/usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices:0' "$RUNNER_TEMP/signing/profile.plist" 2>/dev/null || echo "")
+          case "$APP_IDENTIFIER" in
+            "$APP_ID_PREFIX.com.xiaokaig.hlsdownloader"|"$APP_ID_PREFIX.*") ;;
+            *) echo "Provisioning profile bundle identifier mismatch: $APP_IDENTIFIER"; exit 1 ;;
+          esac
+          if [ "$PROVISIONS_ALL" = "true" ]; then
+            EXPORT_METHOD=enterprise
+          elif [ "$GET_TASK_ALLOW" = "true" ] && [ -n "$HAS_DEVICES" ]; then
+            EXPORT_METHOD=development
+          elif [ "$GET_TASK_ALLOW" = "false" ] && [ -n "$HAS_DEVICES" ]; then
+            EXPORT_METHOD=ad-hoc
+          else
+            echo "Profile is not suitable for OTA distribution (get-task-allow=$GET_TASK_ALLOW, all-devices=$PROVISIONS_ALL)"
+            exit 1
+          fi
+          KEYCHAIN="$RUNNER_TEMP/signing/release.keychain-db"
+          security create-keychain -p "$RUNNER_TEMP/keychain-password" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$RUNNER_TEMP/keychain-password" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/signing/certificate.p12" -P "$IOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$RUNNER_TEMP/keychain-password" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F '"' '/"/ {print $2; exit}')
+          test -n "$IDENTITY"
+          if [ "$EXPORT_METHOD" = "ad-hoc" ] || [ "$EXPORT_METHOD" = "enterprise" ]; then
+            echo "$IDENTITY" | grep -q "Apple Distribution"
+          else
+            echo "$IDENTITY" | grep -q "Apple Development"
+          fi
+          mkdir -p "$HOME/Library/MobileDevice/Provisioning Profiles"
+          cp "$RUNNER_TEMP/signing/profile.mobileprovision" "$HOME/Library/MobileDevice/Provisioning Profiles/$PROFILE_UUID.mobileprovision"
+          {
+            echo "PROFILE_UUID=$PROFILE_UUID"
+            echo "PROFILE_NAME=$PROFILE_NAME"
+            echo "TEAM_ID=$TEAM_ID"
+            echo "SIGNING_IDENTITY=$IDENTITY"
+            echo "EXPORT_METHOD=$EXPORT_METHOD"
+            echo "KEYCHAIN=$KEYCHAIN"
+          } >> "$GITHUB_ENV"
+
+      - name: Select Xcode and install build tools
+        run: |
+          set -euo pipefail
+          echo "STAGE=准备 Xcode 构建环境" >> "$GITHUB_ENV"
           XCODE_PATH="$(ls -d /Applications/Xcode_*.app 2>/dev/null | sort -V | tail -n 1)"
           if [ -n "$XCODE_PATH" ]; then sudo xcode-select -s "$XCODE_PATH/Contents/Developer"; fi
           xcodebuild -version
+          brew install xcodegen librsvg
 
-      - name: Install XcodeGen and SVG renderer
-        run: brew install xcodegen librsvg
-
-      - name: Generate app icon
+      - name: Generate project and resolve packages
         run: |
+          set -euo pipefail
+          echo "STAGE=生成 Xcode 项目" >> "$GITHUB_ENV"
           rsvg-convert -w 1024 -h 1024 Assets.xcassets/AppIcon.appiconset/AppIcon.svg -o Assets.xcassets/AppIcon.appiconset/AppIcon.png
           test -s Assets.xcassets/AppIcon.appiconset/AppIcon.png
+          xcodegen generate
+          xcodebuild -resolvePackageDependencies -project HLSDownloader.xcodeproj -scheme HLSDownloader
 
-      - name: Generate project
-        run: xcodegen generate
-
-      - name: Resolve Swift packages
-        run: xcodebuild -resolvePackageDependencies -project HLSDownloader.xcodeproj -scheme HLSDownloader
-
-      - name: Build for iPhone (unsigned)
+      - name: Archive signed app
         run: |
-          xcodebuild \
+          set -euo pipefail
+          echo "STAGE=编译并签名" >> "$GITHUB_ENV"
+          xcodebuild archive \
             -project HLSDownloader.xcodeproj \
             -scheme HLSDownloader \
             -configuration Release \
-            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
-            CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+            -archivePath "$RUNNER_TEMP/HLSDownloader.xcarchive" \
+            MARKETING_VERSION="$APP_VERSION" \
+            CURRENT_PROJECT_VERSION="$APP_BUILD" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="$SIGNING_IDENTITY" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_NAME" \
+            PRODUCT_BUNDLE_IDENTIFIER=com.xiaokaig.hlsdownloader \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=YES
 
-      - name: Inject and verify build identity
+      - name: Export and verify signed IPA
+        id: ipa
         run: |
-          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/HLSDownloader.app"
-          PLIST="$APP_PATH/Info.plist"
-          test -s "$APP_PATH/Assets.car"
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$PLIST" | grep -qx 'AppIcon'
-          # This target uses a custom Info.plist, so INFOPLIST_KEY_* is not merged.
-          # Inject metadata into the final built app before verification and packaging.
-          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $GITHUB_RUN_NUMBER" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $GITHUB_RUN_NUMBER" "$PLIST"
-          /usr/libexec/PlistBuddy -c "Set :InternalGitCommit ${GITHUB_SHA:0:7}" "$PLIST" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :InternalGitCommit string ${GITHUB_SHA:0:7}" "$PLIST"
-          echo "CFBundleVersion: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST")"
-          echo "InternalGitCommit: $(/usr/libexec/PlistBuddy -c 'Print :InternalGitCommit' "$PLIST")"
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST" | grep -qx "$GITHUB_RUN_NUMBER"
-          /usr/libexec/PlistBuddy -c 'Print :InternalGitCommit' "$PLIST" | grep -qx "${GITHUB_SHA:0:7}"
+          set -euo pipefail
+          echo "STAGE=导出并验收 IPA" >> "$GITHUB_ENV"
+          mkdir -p build/export
+          python3 - <<'PY'
+          import os, plistlib
+          options = {
+              "method": os.environ["EXPORT_METHOD"],
+              "teamID": os.environ["TEAM_ID"],
+              "signingStyle": "manual",
+              "signingCertificate": os.environ["SIGNING_IDENTITY"],
+              "provisioningProfiles": {"com.xiaokaig.hlsdownloader": os.environ["PROFILE_NAME"]},
+              "stripSwiftSymbols": True,
+              "compileBitcode": False,
+              "destination": "export",
+          }
+          with open("build/ExportOptions.plist", "wb") as f:
+              plistlib.dump(options, f)
+          PY
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/HLSDownloader.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -exportOptionsPlist build/ExportOptions.plist
+          IPA_PATH="$(find "$RUNNER_TEMP/export" -maxdepth 1 -name '*.ipa' -print -quit)"
+          test -n "$IPA_PATH"
+          test -s "$IPA_PATH"
+          unzip -t "$IPA_PATH"
+          rm -rf "$RUNNER_TEMP/ipa-check"
+          mkdir -p "$RUNNER_TEMP/ipa-check"
+          unzip -q "$IPA_PATH" -d "$RUNNER_TEMP/ipa-check"
+          APP="$RUNNER_TEMP/ipa-check/Payload/HLSDownloader.app"
+          test -d "$APP"
+          test -s "$APP/embedded.mobileprovision"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -qx 'com.xiaokaig.hlsdownloader'
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" | grep -qx "$APP_VERSION"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" | grep -qx "$APP_BUILD"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dv --verbose=4 "$APP" 2>&1 | grep -q "TeamIdentifier=$TEAM_ID"
+          security cms -D -i "$APP/embedded.mobileprovision" > "$RUNNER_TEMP/ipa-check/embedded-profile.plist"
+          /usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/ipa-check/embedded-profile.plist" | grep -qx "$TEAM_ID"
+          /usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/ipa-check/embedded-profile.plist" | grep -q 'com.xiaokaig.hlsdownloader'
+          echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_ENV"
+          echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_OUTPUT"
 
-      - name: Package unsigned IPA
+      - name: Publish IPA and latest version to AList
+        id: publish
+        env:
+          ALIST_TOKEN: ${{ secrets.ALIST_TOKEN }}
+          IPA_PATH: ${{ env.IPA_PATH }}
+          APP_VERSION: ${{ env.APP_VERSION }}
+          APP_BUILD: ${{ env.APP_BUILD }}
+          RELEASE_NOTES: ${{ env.RELEASE_NOTES }}
         run: |
-          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/HLSDownloader.app"
-          test -d "$APP_PATH"
-          mkdir -p build/Payload
-          cp -R "$APP_PATH" build/Payload/
-          cd build
-          /usr/bin/zip -qry HLSDownloader-unsigned.ipa Payload
+          set -euo pipefail
+          echo "STAGE=上传 AList 并发布版本信息" >> "$GITHUB_ENV"
+          python3 scripts/publish_alist.py
 
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: HLSDownloader-unsigned-ipa
-          path: build/HLSDownloader-unsigned.ipa
-          if-no-files-found: error
-          retention-days: 7
+      - name: Remove old unsigned GitHub IPA artifacts
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts" --jq '.artifacts[] | select(.name == "HLSDownloader-unsigned-ipa") | .id' |
+          while read -r artifact_id; do
+            [ -z "$artifact_id" ] || gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id"
+          done
+
+      - name: Send Bark notification
+        if: always()
+        env:
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          JOB_STATUS: ${{ job.status }}
+          OTA_URL: ${{ steps.publish.outputs.ota_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "$BARK_KEY" ]; then
+            echo "BARK_KEY is not configured; skipping notification."
+            exit 0
+          fi
+          if [ "$JOB_STATUS" = "success" ] && [ -n "$OTA_URL" ]; then
+            TITLE="HLS 下载器构建成功"
+            BODY="版本 $APP_VERSION ($APP_BUILD) 已发布，点击通知安装。"
+            OPEN_URL="$OTA_URL"
+          else
+            TITLE="HLS 下载器构建失败"
+            BODY="失败阶段：${STAGE:-未知}。点击查看 GitHub Actions 日志。"
+            OPEN_URL="$RUN_URL"
+          fi
+          ENCODED_TITLE="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$TITLE")"
+          ENCODED_BODY="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$BODY")"
+          ENCODED_URL="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$OPEN_URL")"
+          curl --fail --silent --show-error "https://api.day.app/$BARK_KEY/$ENCODED_TITLE/$ENCODED_BODY?url=$ENCODED_URL"
+
+      - name: Clean signing material
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN:-}" ] && [ -f "$KEYCHAIN" ]; then
+            security delete-keychain "$KEYCHAIN" || true
+          fi
+          rm -rf "$RUNNER_TEMP/signing" "$RUNNER_TEMP/ipa-check" "$RUNNER_TEMP/export"
