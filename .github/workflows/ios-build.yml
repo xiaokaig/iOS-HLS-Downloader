@@ -176,10 +176,6 @@ jobs:
         id: publish
         env:
           ALIST_TOKEN: ${{ secrets.ALIST_TOKEN }}
-          IPA_PATH: ${{ env.IPA_PATH }}
-          APP_VERSION: ${{ env.APP_VERSION }}
-          APP_BUILD: ${{ env.APP_BUILD }}
-          RELEASE_NOTES: ${{ env.RELEASE_NOTES }}
         run: |
           set -euo pipefail
           echo "STAGE=上传 AList 并发布版本信息" >> "$GITHUB_ENV"
