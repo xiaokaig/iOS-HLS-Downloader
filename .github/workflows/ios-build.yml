@@ -10,7 +10,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: ios-release-${{ github.ref }}
+  group: ios-release-v2-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
