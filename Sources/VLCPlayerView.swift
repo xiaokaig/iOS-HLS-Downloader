@@ -80,11 +80,13 @@ struct VLCPlayerView: UIViewRepresentable {
             let duration = Double(player.media?.length.intValue ?? 0) / 1000
             guard position.isFinite, position > 0 else { return }
 
-            // Some TS streams begin advancing while VLC remains in its buffering
-            // state. Use real playback progress as a fallback to dismiss the
-            // startup overlay instead of leaving it visible indefinitely.
+            // VLC may keep reporting .buffering after a seek even though the
+            // playback clock is advancing. Real time progress is authoritative:
+            // dismiss the spinner on every resumed advance, not only at startup.
             if !didReportPlaybackStart {
                 didReportPlaybackStart = true
+            }
+            if position > lastReportedSecond {
                 DispatchQueue.main.async { self.onStatusChange(nil) }
             }
 
