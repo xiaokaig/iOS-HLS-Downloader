@@ -39,6 +39,9 @@ struct VLCPlayerView: UIViewRepresentable {
         }
         if let target = seekRequest, coordinator.lastSeekRequest != target {
             coordinator.lastSeekRequest = target
+            // Reset the progress baseline for both forward and backward seeks so
+            // the first advancing timestamp after a seek can clear stale buffering UI.
+            coordinator.lastReportedSecond = target - 0.5
             coordinator.player.time = VLCTime(int: Int32(max(0, min(target * 1000, Double(Int32.max)))))
         }
     }
