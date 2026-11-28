@@ -134,44 +134,24 @@ enum HLSParser {
     }
 
     private static func markLikelyLeadingAdSegments(_ segments: [HLSSegment]) -> [HLSSegment] {
+        // Never infer ads from CDN/host changes. Legitimate HLS streams commonly
+        // switch CDN hosts for failover, bitrate variants, or signed segment URLs.
+        // Only explicit HLS ad markers and unmistakable ad URL tokens are safe
+        // enough to remove without risking loss of programme content.
         let adTokens = ["advert", "/ad/", "/ads/", "preroll", "pre-roll", "vast", "commercial", "promo"]
-        let explicitlyMarked = segments.map { segment in
+        return segments.map { segment in
             let address = segment.url.absoluteString.lowercased()
-            return segment.isAd || adTokens.contains(where: { address.contains($0) })
-        }
-
-        // Some providers put the pre-roll on a separate CDN and omit HLS ad
-        // markers. Only infer a leading ad block when one CDN serves at least
-        // 80% of the playlist and the alternate-CDN block is at the very start.
-        let hostCounts = Dictionary(grouping: segments, by: { $0.url.host?.lowercased() ?? "" })
-            .mapValues(\.count)
-        guard let dominantHost = hostCounts.max(by: { $0.value < $1.value })?.key,
-              !dominantHost.isEmpty,
-              Double(hostCounts[dominantHost] ?? 0) / Double(segments.count) >= 0.8,
-              segments.first?.url.host?.lowercased() != dominantHost else {
-            return segments.enumerated().map { index, segment in
-                HLSSegment(id: segment.id, sequence: segment.sequence, url: segment.url,
-                           duration: segment.duration, byteRange: segment.byteRange, key: segment.key,
-                           map: segment.map, startsDiscontinuity: segment.startsDiscontinuity,
-                           isAd: explicitlyMarked[index])
-            }
-        }
-
-        var leadingAlternateIndices = Set<Int>()
-        var leadingDuration = 0.0
-        for (index, segment) in segments.enumerated() {
-            if segment.url.host?.lowercased() == dominantHost { break }
-            guard segment.duration > 0, segment.duration <= 30 else { break }
-            leadingAlternateIndices.insert(index)
-            leadingDuration += segment.duration
-            if leadingDuration > 60 { leadingAlternateIndices.removeAll(); break }
-        }
-
-        return segments.enumerated().map { index, segment in
-            HLSSegment(id: segment.id, sequence: segment.sequence, url: segment.url,
-                       duration: segment.duration, byteRange: segment.byteRange, key: segment.key,
-                       map: segment.map, startsDiscontinuity: segment.startsDiscontinuity,
-                       isAd: explicitlyMarked[index] || leadingAlternateIndices.contains(index))
+            return HLSSegment(
+                id: segment.id,
+                sequence: segment.sequence,
+                url: segment.url,
+                duration: segment.duration,
+                byteRange: segment.byteRange,
+                key: segment.key,
+                map: segment.map,
+                startsDiscontinuity: segment.startsDiscontinuity,
+                isAd: segment.isAd || adTokens.contains(where: { address.contains($0) })
+            )
         }
     }
 
