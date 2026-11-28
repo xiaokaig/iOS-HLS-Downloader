@@ -189,7 +189,6 @@ struct HLSPlayerScreen: View {
                         Spacer(minLength: 12)
                         sideControls
                     }
-                    Spacer(minLength: 8)
                 }
                 .padding(.horizontal, 22)
                 .padding(.top, 8)
