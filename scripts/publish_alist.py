@@ -103,7 +103,7 @@ manifest = {
         "assets": [{"kind": "software-package", "url": ipa_raw}],
         "metadata": {
             "bundle-identifier": BUNDLE_ID,
-            "bundle-version": BUILD,
+            "bundle-version": str(BUILD),
             "kind": "software",
             "title": TITLE,
         },
