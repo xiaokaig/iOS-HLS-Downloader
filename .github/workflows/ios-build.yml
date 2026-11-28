@@ -44,12 +44,13 @@ jobs:
           PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "$RUNNER_TEMP/signing/profile.plist")
           PROFILE_NAME=$(/usr/libexec/PlistBuddy -c 'Print :Name' "$RUNNER_TEMP/signing/profile.plist")
           TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/signing/profile.plist")
+          APP_ID_PREFIX=$(/usr/libexec/PlistBuddy -c 'Print :ApplicationIdentifierPrefix:0' "$RUNNER_TEMP/signing/profile.plist")
           APP_IDENTIFIER=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/signing/profile.plist")
           GET_TASK_ALLOW=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$RUNNER_TEMP/signing/profile.plist" 2>/dev/null || echo false)
           PROVISIONS_ALL=$(/usr/libexec/PlistBuddy -c 'Print :ProvisionsAllDevices' "$RUNNER_TEMP/signing/profile.plist" 2>/dev/null || echo false)
           HAS_DEVICES=$(/usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices:0' "$RUNNER_TEMP/signing/profile.plist" 2>/dev/null || echo "")
           case "$APP_IDENTIFIER" in
-            "$TEAM_ID.com.xiaokaig.hlsdownloader"|"$TEAM_ID.*") ;;
+            "$APP_ID_PREFIX.com.xiaokaig.hlsdownloader"|"$APP_ID_PREFIX.*") ;;
             *) echo "Provisioning profile bundle identifier mismatch: $APP_IDENTIFIER"; exit 1 ;;
           esac
           if [ "$PROVISIONS_ALL" = "true" ]; then
@@ -166,6 +167,7 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign -dv --verbose=4 "$APP" 2>&1 | grep -q "TeamIdentifier=$TEAM_ID"
           security cms -D -i "$APP/embedded.mobileprovision" > "$RUNNER_TEMP/ipa-check/embedded-profile.plist"
+          /usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/ipa-check/embedded-profile.plist" | grep -qx "$TEAM_ID"
           /usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/ipa-check/embedded-profile.plist" | grep -q 'com.xiaokaig.hlsdownloader'
           echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_ENV"
           echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_OUTPUT"
