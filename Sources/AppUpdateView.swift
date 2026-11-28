@@ -3,7 +3,7 @@ import UIKit
 
 private struct PublishedAppVersion: Decodable {
     let version: String
-    let build: String
+    let build: Int
     let releaseNotes: String
     let otaUrl: String
     let publishedAt: String?
@@ -27,7 +27,7 @@ struct AppUpdateView: View {
 
     private var hasUpdate: Bool {
         guard let latest else { return false }
-        let remoteBuild = Int(latest.build) ?? 0
+        let remoteBuild = latest.build
         let localBuild = Int(currentBuild) ?? 0
         return remoteBuild > localBuild
     }
@@ -41,7 +41,7 @@ struct AppUpdateView: View {
             Section("最新版本") {
                 if let latest {
                     LabeledContent("版本", value: latest.version)
-                    LabeledContent("构建号", value: latest.build)
+                    LabeledContent("构建号", value: String(latest.build))
                     if !latest.releaseNotes.isEmpty {
                         Text(latest.releaseNotes)
                             .font(.subheadline)
