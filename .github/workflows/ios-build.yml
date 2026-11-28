@@ -77,7 +77,7 @@ jobs:
           IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk -F '"' '/"/ {print $2; exit}')
           test -n "$IDENTITY"
           if [ "$EXPORT_METHOD" = "ad-hoc" ] || [ "$EXPORT_METHOD" = "enterprise" ]; then
-            echo "$IDENTITY" | grep -q "Apple Distribution"
+            echo "$IDENTITY" | grep -Eq "(Apple Distribution|iPhone Distribution)"
           else
             echo "$IDENTITY" | grep -q "Apple Development"
           fi
