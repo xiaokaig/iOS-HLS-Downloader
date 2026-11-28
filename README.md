@@ -31,7 +31,7 @@ DRM circumvention and bypassing access controls are out of scope.
 
 ## Build and installation
 
-GitHub Actions builds for a generic iOS device and packages an **unsigned** IPA artifact. The artifact must be signed with a certificate/profile or by a trusted sideloading tool before it can be installed on an iPhone. The workflow artifact is retained for seven days.
+GitHub Actions builds and signs an Ad Hoc IPA for the device(s) registered in the configured provisioning profile, then publishes the IPA and OTA manifest to AList. The current profile authorizes one iPhone. The workflow artifact is retained for seven days.
 
 ## Browser rewrite (branch: browser-rewrite)
 
