@@ -353,7 +353,11 @@ final class HLSDownloadManager: ObservableObject {
     }
 
     private func remuxTransportStream(_ sourceURL: URL, discontinuityOffsets: [UInt64]) async throws -> URL {
-        let destination = sourceURL.deletingPathExtension().appendingPathExtension("mp4")
+        var destination = sourceURL.deletingPathExtension().appendingPathExtension("mp4")
+        if FileManager.default.fileExists(atPath: destination.path) {
+            let stem = sourceURL.deletingPathExtension().lastPathComponent
+            destination = sourceURL.deletingLastPathComponent().appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(8)).mp4")
+        }
         try? FileManager.default.removeItem(at: destination)
         do {
             let boundaries = Array(Set(discontinuityOffsets)).sorted()
@@ -387,6 +391,7 @@ final class HLSDownloadManager: ObservableObject {
             try await Self.validateRemuxedVideo(destination)
             return destination
         } catch {
+            if error is CancellationError || Task.isCancelled { throw CancellationError() }
             let remuxError = error
             try? FileManager.default.removeItem(at: destination)
             status = "无损封装失败，正在尝试 H.264/AAC MP4 转码…"
@@ -398,7 +403,7 @@ final class HLSDownloadManager: ObservableObject {
                 let mp4Error = error
                 try? FileManager.default.removeItem(at: destination)
                 status = "MP4 转码失败，正在尝试 MKV 封装…"
-                let mkvDestination = sourceURL.deletingPathExtension().appendingPathExtension("mkv")
+                let mkvDestination = destination.deletingPathExtension().appendingPathExtension("mkv")
                 try? FileManager.default.removeItem(at: mkvDestination)
                 do {
                     let remuxer = VLCTSRemuxer()
