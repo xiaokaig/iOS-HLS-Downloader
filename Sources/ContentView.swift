@@ -192,6 +192,8 @@ struct ContentView: View {
 
     // Direct download / quality picker
     @State private var directURL = ""
+    @State private var directFileURL = ""
+    @State private var selectedFileCategory: DownloadFileCategory = .all
     @AppStorage("lastPromptedUpdateBuild") private var lastPromptedUpdateBuild = 0
     @State private var didCheckAppUpdateThisLaunch = false
     @State private var showingAppUpdatePrompt = false
@@ -1043,6 +1045,36 @@ struct ContentView: View {
                     .background(.background, in: RoundedRectangle(cornerRadius: 18))
                     .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color(uiColor: .separator).opacity(0.25)))
 
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("直接下载文件").font(.title3.bold())
+                        Text("输入任意 HTTP/HTTPS 文件直链，无需网页嗅探。支持视频、音频、APK、压缩包和文档。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("粘贴文件下载地址（MP4 / MP3 / PDF / ZIP / APK…）", text: $directFileURL, axis: .vertical)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.URL)
+                                .lineLimit(1...3)
+                                .padding(12)
+                                .background(Color(uiColor: .secondarySystemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                            Button {
+                                if let value = UIPasteboard.general.string { directFileURL = value }
+                            } label: {
+                                Image(systemName: "doc.on.clipboard").font(.title3).frame(width: 42, height: 46)
+                            }.buttonStyle(.bordered)
+                        }
+                        Button(action: startDirectFileURLDownload) {
+                            Label("加入文件下载队列", systemImage: "arrow.down.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(directFileURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding()
+                    .background(.background, in: RoundedRectangle(cornerRadius: 18))
+                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color(uiColor: .separator).opacity(0.25)))
+
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("下载队列").font(.title3.bold())
@@ -1160,13 +1192,31 @@ struct ContentView: View {
                     .background(Color(uiColor: .systemGroupedBackground))
                 } else {
                     List {
-                        ForEach(localFiles, id: \.absoluteString) { url in
+                        Section {
+                            Picker("文件分类", selection: $selectedFileCategory) {
+                                ForEach(DownloadFileCategory.allCases) { category in
+                                    Text(category.rawValue).tag(category)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                        ForEach(localFiles.filter { selectedFileCategory.includes($0) }, id: \.absoluteString) { url in
                             HStack(spacing: 12) {
-                                Button { openPlayer(url) } label: {
+                                Button {
+                                    if DownloadFileCategory.classify(url) == .video { openPlayer(url) }
+                                } label: {
                                     HStack(spacing: 12) {
-                                        LocalVideoThumbnail(url: url)
-                                            .frame(width: 76, height: 58)
-                                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                                        if DownloadFileCategory.classify(url) == .video {
+                                            LocalVideoThumbnail(url: url)
+                                                .frame(width: 76, height: 58)
+                                                .clipShape(RoundedRectangle(cornerRadius: 9))
+                                        } else {
+                                            Image(systemName: DownloadFileCategory.classify(url).symbol)
+                                                .font(.title2)
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 76, height: 58)
+                                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 9))
+                                        }
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(url.deletingPathExtension().lastPathComponent)
                                                 .font(.subheadline.weight(.medium))
@@ -2026,6 +2076,18 @@ struct ContentView: View {
         }
     }
 
+    private func startDirectFileURLDownload() {
+        let raw = directFileURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = raw.contains("://") ? raw : "https://" + raw
+        guard let url = URL(string: normalized), ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
+            errorMessage = "请输入有效的 HTTP 或 HTTPS 文件直链。"
+            return
+        }
+        downloadQueue.enqueueDirect(url, referrer: currentPageURL)
+        directFileURL = ""
+        showingDownloads = true
+    }
+
     private func parseDirectURL() {
         let raw = directURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = raw.contains("://") ? raw : "https://" + raw
@@ -2094,7 +2156,7 @@ struct ContentView: View {
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         )) ?? []
-        localFiles = urls.filter { ["mp4", "ts", "m4v", "mov", "webm", "mkv", "avi"].contains($0.pathExtension.lowercased()) }
+        localFiles = urls.filter { !$0.hasDirectoryPath }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
         let existing = Set(localFiles.map(\.absoluteString))
         library.reconcileDownloadHistory(existingFileURLs: existing)

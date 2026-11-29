@@ -4,6 +4,44 @@ import Combine
 import UserNotifications
 import UIKit
 
+enum DownloadFileCategory: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case video = "视频"
+    case apps = "应用"
+    case audio = "音频"
+    case archives = "压缩包"
+    case documents = "文档"
+    case other = "其他"
+
+    var id: String { rawValue }
+    var symbol: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .video: return "film"
+        case .apps: return "app"
+        case .audio: return "music.note"
+        case .archives: return "archivebox"
+        case .documents: return "doc.text"
+        case .other: return "doc"
+        }
+    }
+
+    static func classify(_ url: URL) -> DownloadFileCategory {
+        switch url.pathExtension.lowercased() {
+        case "mp4", "m4v", "mov", "webm", "mkv", "avi", "ts", "m3u8": return .video
+        case "apk", "ipa", "app", "xapk": return .apps
+        case "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff": return .audio
+        case "zip", "rar", "7z", "tar", "gz", "bz2", "xz": return .archives
+        case "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "md", "csv", "pages", "numbers", "key": return .documents
+        default: return .other
+        }
+    }
+
+    func includes(_ url: URL) -> Bool {
+        self == .all || self == Self.classify(url)
+    }
+}
+
 enum DownloadQueueState: String {
     case queued = "排队中"
     case downloading = "下载中"
@@ -28,7 +66,7 @@ enum DownloadQueueKind {
         if case .hls(_, _, let customName, _) = self, let customName, !customName.isEmpty { return customName }
         if case .direct(_, _, _, let customName) = self, let customName, !customName.isEmpty { return customName }
         let name = sourceURL.lastPathComponent
-        return name.isEmpty ? (sourceURL.host ?? "视频下载") : name
+        return name.isEmpty ? (sourceURL.host ?? "文件下载") : name
     }
 }
 
@@ -84,6 +122,10 @@ final class DownloadQueueItem: ObservableObject, Identifiable {
 
     var sourceURL: URL { kind.sourceURL }
     var title: String { kind.title }
+    var fileCategory: DownloadFileCategory {
+        if case .hls = kind { return .video }
+        return DownloadFileCategory.classify(outputURL ?? sourceURL)
+    }
 }
 
 @MainActor
@@ -343,7 +385,7 @@ struct DownloadQueueRow: View {
                     .foregroundStyle(item.state == .completed ? .green : (item.state == .failed ? .red : .blue))
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text(item.status).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    Text("\(item.fileCategory.rawValue) · \(item.status)").font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
                 Spacer()
                 Text(item.state.rawValue).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
