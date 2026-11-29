@@ -224,6 +224,7 @@ jobs:
 
       - name: Push IPA to Debian receiver over Tailscale
         id: publish
+        timeout-minutes: 15
         env:
           IPA_UPLOAD_BASE: ${{ secrets.IPA_UPLOAD_BASE }}
           IPA_UPLOAD_TOKEN: ${{ secrets.IPA_UPLOAD_TOKEN }}
