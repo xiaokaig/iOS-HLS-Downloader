@@ -2,6 +2,28 @@ import SwiftUI
 import AVKit
 import UIKit
 
+private struct AVPlayerSurface: UIViewRepresentable {
+    let player: AVPlayer?
+
+    func makeUIView(context: Context) -> AVPlayerLayerContainer {
+        let view = AVPlayerLayerContainer()
+        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateUIView(_ uiView: AVPlayerLayerContainer, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+    }
+}
+
+private final class AVPlayerLayerContainer: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
 struct HLSPlayerScreen: View {
     let url: URL
     var headers: [String: String] = [:]
@@ -19,6 +41,7 @@ struct HLSPlayerScreen: View {
     @State private var showingEpisodePicker = false
     @State private var downloadFeedback: String?
     @AppStorage("hlsStripMarkedAds") private var stripMarkedAds = true
+    @AppStorage("hlsDownloadStripMarkedAds") private var stripAdsOnDownload = true
 
     init(
         url: URL,
@@ -92,6 +115,8 @@ struct HLSPlayerScreen: View {
     @State private var dragOffset: CGFloat = 0
     @State private var controlsVisible = true
     @State private var hideControlsTask: Task<Void, Never>?
+    @State private var seekFeedback: String?
+    @State private var avIsPlaying = true
 
     private var usesVLC: Bool {
         ["ts", "mkv", "avi", "webm"].contains(currentURL.pathExtension.lowercased())
@@ -122,7 +147,7 @@ struct HLSPlayerScreen: View {
                     })
                     .id(currentURL.absoluteString)
                 } else {
-                    VideoPlayer(player: player)
+                    AVPlayerSurface(player: player)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -137,6 +162,14 @@ struct HLSPlayerScreen: View {
                     if controlsVisible { scheduleControlsHide() }
                     else { hideControlsTask?.cancel() }
                 }
+            )
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 28)
+                    .onEnded { value in
+                        guard abs(value.translation.width) > 55,
+                              abs(value.translation.width) > abs(value.translation.height) * 1.25 else { return }
+                        seekBySwipe(value.translation.width)
+                    }
             )
 
             if isPreparingFilteredPlaylist {
@@ -183,6 +216,8 @@ struct HLSPlayerScreen: View {
                     Spacer(minLength: 20)
                     if usesVLC {
                         vlcPlaybackControls
+                    } else {
+                        avPlaybackControls
                     }
                     HStack(alignment: .bottom, spacing: 14) {
                         bottomActions
@@ -197,7 +232,15 @@ struct HLSPlayerScreen: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if let downloadFeedback {
+            if let seekFeedback {
+                Text(seekFeedback)
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .background(.black.opacity(0.76), in: Capsule())
+                    .padding(.bottom, 72)
+            } else if let downloadFeedback {
                 Text(downloadFeedback)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.white)
@@ -355,6 +398,66 @@ struct HLSPlayerScreen: View {
         }
     }
 
+    private func seekBySwipe(_ translation: CGFloat) {
+        let delta = Double(translation) * 0.25
+        let current = usesVLC ? lastKnownPlaybackPosition : (player?.currentTime().seconds ?? lastKnownPlaybackPosition)
+        let duration = usesVLC ? lastKnownPlaybackDuration : (player?.currentItem?.duration.seconds ?? lastKnownPlaybackDuration)
+        guard duration.isFinite, duration > 0 else { return }
+        let safeCurrent = current.isFinite ? current : 0
+        let target = min(max(0, safeCurrent + delta), duration)
+        if usesVLC {
+            vlcSeekRequest = target
+            lastKnownPlaybackPosition = target
+        } else {
+            player?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        let signed = delta >= 0 ? "+" : "−"
+        seekFeedback = "\(signed)\(formattedPlaybackTime(abs(delta)))  ·  \(formattedPlaybackTime(target))"
+        controlsVisible = true
+        scheduleControlsHide()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { seekFeedback = nil }
+    }
+
+    private var avPlaybackControls: some View {
+        HStack(spacing: 10) {
+            Button {
+                if avIsPlaying {
+                    player?.pause()
+                    avIsPlaying = false
+                } else {
+                    player?.play()
+                    avIsPlaying = true
+                }
+                scheduleControlsHide()
+            } label: {
+                Image(systemName: avIsPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(.white.opacity(0.16), in: Circle())
+            }
+            .accessibilityLabel(avIsPlaying ? "暂停" : "播放")
+            Slider(
+                value: Binding(
+                    get: { min(lastKnownPlaybackPosition, max(1, lastKnownPlaybackDuration)) },
+                    set: { value in
+                        lastKnownPlaybackPosition = value
+                        player?.seek(to: CMTime(seconds: value, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                    }
+                ),
+                in: 0...max(1, lastKnownPlaybackDuration)
+            )
+            .tint(.white)
+            Text("\(formattedPlaybackTime(lastKnownPlaybackPosition)) / \(formattedPlaybackTime(lastKnownPlaybackDuration))")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.white)
+                .fixedSize()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 14))
+    }
+
     private func formattedPlaybackTime(_ value: Double) -> String {
         guard value.isFinite, value >= 0 else { return "00:00" }
         let seconds = Int(value)
@@ -382,14 +485,15 @@ struct HLSPlayerScreen: View {
             }
             if canDownloadCurrent {
                 Menu {
-                    Toggle("跳过识别出的广告片段", isOn: $stripMarkedAds)
+                    Toggle("播放时跳过广告片段", isOn: $stripMarkedAds)
+                    Toggle("下载时跳过广告分片", isOn: $stripAdsOnDownload)
                 } label: {
-                    Label("去广告", systemImage: "scissors")
+                    Label(stripMarkedAds ? "去广告已开" : "去广告已关", systemImage: "scissors")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(stripMarkedAds ? .green : .white)
                         .padding(.horizontal, 11)
                         .frame(height: 42)
-                        .background(.black.opacity(0.52), in: Capsule())
+                        .background(stripMarkedAds ? Color.green.opacity(0.16) : Color.black.opacity(0.52), in: Capsule())
                         .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
                 }
                 Button(action: downloadCurrent) {
@@ -567,7 +671,7 @@ struct HLSPlayerScreen: View {
               let target = URL(string: address),
               Self.isDownloadable(target) else { return }
         if target.pathExtension.lowercased() == "m3u8" {
-            queue.enqueueHLS(target, fileName: fileName, stripMarkedAds: stripMarkedAds)
+            queue.enqueueHLS(target, fileName: fileName, stripMarkedAds: stripAdsOnDownload)
         } else {
             queue.enqueueDirect(target, fileName: fileName)
         }
@@ -665,6 +769,10 @@ struct HLSPlayerScreen: View {
         itemObservation = item.observe(\.status, options: [.initial, .new]) { observed, _ in
             DispatchQueue.main.async {
                 playerItemStatus = observed.status
+                if observed.status == .readyToPlay {
+                    let duration = observed.duration.seconds
+                    if duration.isFinite { lastKnownPlaybackDuration = duration }
+                }
                 if observed.status == .failed,
                    let filteredPlaylistURL,
                    let activePlayback,
@@ -696,6 +804,7 @@ struct HLSPlayerScreen: View {
                 }
             }
             player.play()
+            avIsPlaying = true
         } else {
             let newPlayer = AVPlayer(playerItem: item)
             timeControlObservation = newPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { observed, _ in
@@ -706,10 +815,11 @@ struct HLSPlayerScreen: View {
             newPlayer.allowsExternalPlayback = true
             player = newPlayer
             newPlayer.play()
+            avIsPlaying = true
         }
         if let player {
             periodicTimeObserver = player.addPeriodicTimeObserver(
-                forInterval: CMTime(seconds: 10, preferredTimescale: 600),
+                forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
                 queue: .main
             ) { time in
                 guard let activePlayback,

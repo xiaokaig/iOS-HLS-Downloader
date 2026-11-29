@@ -394,6 +394,45 @@ struct BrowserView: UIViewRepresentable {
     })();
     """
 
+    private static let newTabScript = """
+    (() => {
+      if (window.__appWindowOpenPatched) return;
+      window.__appWindowOpenPatched = true;
+      const post = value => {
+        try {
+          const target = new URL(String(value), location.href);
+          if (!/^https?:$/.test(target.protocol)) return;
+          window.webkit.messageHandlers.newTab.postMessage(target.href);
+        } catch (_) {}
+      };
+      window.open = function(url) {
+        let current = "";
+        const locationProxy = {};
+        Object.defineProperty(locationProxy, "href", {
+          get() { return current || "about:blank"; },
+          set(value) { current = String(value); if (current !== "about:blank") post(current); }
+        });
+        locationProxy.assign = value => { current = String(value); post(current); };
+        locationProxy.replace = value => { current = String(value); post(current); };
+        const child = {
+          closed: false,
+          focus() {},
+          blur() {},
+          close() { this.closed = true; }
+        };
+        Object.defineProperty(child, "location", {
+          get() { return locationProxy; },
+          set(value) { current = String(value); if (current !== "about:blank") post(current); }
+        });
+        if (url && String(url) !== "about:blank") {
+          current = String(url);
+          post(current);
+        }
+        return child;
+      };
+    })();
+    """;
+
     private static let sniffingScript = """
     (() => {
       if (window.__hlsSnifferInstalled) return;
@@ -740,6 +779,7 @@ struct BrowserView: UIViewRepresentable {
             let contentController = existing.configuration.userContentController
             contentController.removeAllUserScripts()
             contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             contentController.addUserScript(WKUserScript(source: Self.dplayerLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             if isSniffingEnabled {
                 contentController.addUserScript(WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
@@ -755,6 +795,7 @@ struct BrowserView: UIViewRepresentable {
         }
         let contentController = WKUserContentController()
         contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         contentController.addUserScript(WKUserScript(source: Self.dplayerLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         if isSniffingEnabled {
             contentController.addUserScript(
@@ -767,6 +808,7 @@ struct BrowserView: UIViewRepresentable {
         installCosmeticRules(in: contentController)
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "hls")
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "video")
+        contentController.add(WeakScriptMessageHandler(context.coordinator), name: "newTab")
         installContentRules(in: contentController, coordinator: context.coordinator)
 
         let configuration = WKWebViewConfiguration()
@@ -837,6 +879,7 @@ struct BrowserView: UIViewRepresentable {
             let contentController = webView.configuration.userContentController
             contentController.removeAllUserScripts()
             contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+            contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             if isSniffingEnabled {
                 contentController.addUserScript(WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             }
@@ -960,6 +1003,17 @@ struct BrowserView: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            if message.name == "newTab" {
+                guard let value = message.body as? String, let url = URL(string: value),
+                      ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return }
+                if isPopupBlockingEnabled {
+                    AppDiagnostics.shared.log("ADBLOCK", "已拦截 window.open 弹窗 url=\(AppDiagnostics.safeURL(url))")
+                    return
+                }
+                AppDiagnostics.shared.log("TAB", "window.open 已转入应用标签 url=\(AppDiagnostics.safeURL(url))")
+                onNewTab(url)
+                return
+            }
             guard ["hls", "video"].contains(message.name),
                   let value = message.body as? String,
                   let url = URL(string: value) else { return }

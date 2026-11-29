@@ -150,7 +150,7 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
         preferredFileName = fileName
         progress = 0
         outputURL = nil
-        status = "正在下载普通视频…"
+        status = "正在下载文件…"
         isDownloading = true
         isPaused = false
         let newSession = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
@@ -166,7 +166,7 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
         DispatchQueue.main.async {
             if totalBytesExpectedToWrite > 0 {
                 self.progress = min(1, Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
-                self.status = "正在下载普通视频…"
+                self.status = "正在下载文件…"
             } else {
                 self.status = "正在下载（服务器未提供总大小）…"
             }
@@ -187,13 +187,25 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
             ?? "video"
         let mime = (response.mimeType ?? "").lowercased()
         let inferredExtension: String
-        switch mime {
+        switch mime.split(separator: ";", maxSplits: 1).first.map(String.init) ?? mime {
         case "video/webm": inferredExtension = "webm"
         case "video/quicktime": inferredExtension = "mov"
         case "video/x-m4v": inferredExtension = "m4v"
         case "video/x-matroska": inferredExtension = "mkv"
         case "video/x-msvideo": inferredExtension = "avi"
-        default: inferredExtension = "mp4"
+        case "audio/mpeg": inferredExtension = "mp3"
+        case "audio/mp4", "audio/x-m4a": inferredExtension = "m4a"
+        case "audio/aac": inferredExtension = "aac"
+        case "audio/wav", "audio/x-wav": inferredExtension = "wav"
+        case "application/pdf": inferredExtension = "pdf"
+        case "application/zip", "application/x-zip-compressed": inferredExtension = "zip"
+        case "application/x-rar-compressed", "application/vnd.rar": inferredExtension = "rar"
+        case "application/x-7z-compressed": inferredExtension = "7z"
+        case "application/vnd.android.package-archive": inferredExtension = "apk"
+        case "application/octet-stream":
+            let sourceExtension = downloadTask.originalRequest?.url?.pathExtension ?? ""
+            inferredExtension = sourceExtension.isEmpty ? "bin" : sourceExtension
+        default: inferredExtension = "bin"
         }
         let responseExtension = URL(fileURLWithPath: rawName).pathExtension.isEmpty
             ? inferredExtension : URL(fileURLWithPath: rawName).pathExtension
@@ -220,7 +232,7 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
             DispatchQueue.main.async {
                 self.outputURL = destination
                 self.progress = 1
-                self.status = "普通视频下载完成"
+                self.status = "文件下载完成"
                 self.isDownloading = false
                 self.isPaused = false
                 self.onCompletion?(.success(destination))
@@ -279,6 +291,6 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " ._-()"))
         let cleaned = String(value.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? "video.mp4" : cleaned
+        return cleaned.isEmpty ? "download.bin" : cleaned
     }
 }

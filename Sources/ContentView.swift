@@ -59,30 +59,50 @@ private struct BrowserShortcutEditor: View {
     let shortcut: BrowserShortcut
     let onSave: (BrowserShortcut) -> Void
     let onDelete: (UUID) -> Void
+    let suggestions: [BrowserShortcut]
     @State private var title: String
     @State private var url: String
     @State private var icon: String
-    @State private var isTVBox: Bool
+    @State private var shortcutType: String
 
-    init(shortcut: BrowserShortcut, onSave: @escaping (BrowserShortcut) -> Void, onDelete: @escaping (UUID) -> Void) {
+    init(shortcut: BrowserShortcut, suggestions: [BrowserShortcut] = [], onSave: @escaping (BrowserShortcut) -> Void, onDelete: @escaping (UUID) -> Void) {
         self.shortcut = shortcut
         self.onSave = onSave
         self.onDelete = onDelete
+        self.suggestions = suggestions
         _title = State(initialValue: shortcut.title)
         _url = State(initialValue: shortcut.url)
         _icon = State(initialValue: shortcut.icon)
-        _isTVBox = State(initialValue: shortcut.isTVBox)
+        let initialType = shortcut.isTVBox ? "tvbox" : (shortcut.url.hasPrefix("app://") ? String(shortcut.url.dropFirst(6)) : "web")
+        _shortcutType = State(initialValue: initialType)
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 TextField("名称", text: $title)
-                Picker("入口类型", selection: $isTVBox) {
-                    Text("网页").tag(false)
-                    Text("TVBox").tag(true)
+                if !suggestions.isEmpty {
+                    Section("从现有页面或收藏添加") {
+                        Menu("选择已有页面 / 收藏") {
+                            ForEach(suggestions) { suggestion in
+                                Button(suggestion.title) {
+                                    title = suggestion.title
+                                    url = suggestion.url
+                                    icon = suggestion.icon
+                                    shortcutType = suggestion.isTVBox ? "tvbox" : (suggestion.url.hasPrefix("app://") ? String(suggestion.url.dropFirst(6)) : "web")
+                                }
+                            }
+                        }
+                    }
                 }
-                if !isTVBox {
+                Picker("入口类型", selection: $shortcutType) {
+                    Text("网页").tag("web")
+                    Text("TVBox").tag("tvbox")
+                    Text("下载管理").tag("downloads")
+                    Text("已下载文件").tag("files")
+                    Text("书签").tag("bookmarks")
+                }
+                if shortcutType == "web" {
                     TextField("网址", text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -103,19 +123,20 @@ private struct BrowserShortcutEditor: View {
                     Button("保存") {
                         let raw = url.trimmingCharacters(in: .whitespacesAndNewlines)
                         let normalized = raw.contains("://") ? raw : "https://" + raw
-                        let validURL = isTVBox || (URL(string: normalized).map {
+                        let validURL = shortcutType != "web" || (URL(string: normalized).map {
                             ["https", "http"].contains($0.scheme?.lowercased() ?? "") && $0.host != nil
                         } ?? false)
                         guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, validURL else { return }
                         var updated = shortcut
                         updated.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                        updated.icon = isTVBox ? "play.tv" : (icon.isEmpty ? "globe" : icon)
-                        updated.url = isTVBox ? "" : normalized
-                        updated.isTVBox = isTVBox
+                        let specialIcons = ["downloads": "arrow.down.circle", "files": "folder", "bookmarks": "bookmark"]
+                        updated.icon = shortcutType == "tvbox" ? "play.tv" : (shortcutType == "web" ? (icon.isEmpty ? "globe" : icon) : (specialIcons[shortcutType] ?? "square.grid.2x2"))
+                        updated.url = shortcutType == "tvbox" ? "" : (shortcutType == "web" ? normalized : "app://\(shortcutType)")
+                        updated.isTVBox = shortcutType == "tvbox"
                         onSave(updated)
                         dismiss()
                     }
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!isTVBox && url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (shortcutType == "web" && url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
                 ToolbarItem(placement: .bottomBar) {
                     Button("删除此入口", role: .destructive) {
@@ -130,11 +151,14 @@ private struct BrowserShortcutEditor: View {
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @FocusState private var addressBarFocused: Bool
+    @State private var addressCopyFeedback: String?
     @StateObject private var downloader = HLSDownloadManager()
     @StateObject private var library = BrowserLibraryStore()
     @StateObject private var tabManager = BrowserTabManager()
     @StateObject private var downloadQueue = DownloadQueueManager()
     @StateObject private var alistUploader = AListUploadManager()
+    @StateObject private var appUpdateService = AppUpdateService()
     private var browserController: BrowserController { tabManager.activeController }
     @State private var showingBrowserMenu = false
     @State private var showingDownloads = false
@@ -145,6 +169,7 @@ struct ContentView: View {
     @AppStorage("browserStripMobilePrefix") private var browserStripMobilePrefix = false
     @AppStorage("browserZoomLevel") private var browserZoomLevel = 1.0
     @AppStorage("hlsSniffingEnabled") private var hlsSniffingEnabled = true
+    @AppStorage("hlsDownloadStripMarkedAds") private var hlsDownloadStripMarkedAds = true
     @AppStorage("videoSniffingEnabled") private var videoSniffingEnabled = true
     @AppStorage("adRedirectBlockingEnabled") private var adRedirectBlockingEnabled = false
     @AppStorage("popupBlockingEnabled") private var popupBlockingEnabled = false
@@ -191,6 +216,11 @@ struct ContentView: View {
 
     // Direct download / quality picker
     @State private var directURL = ""
+    @State private var directFileURL = ""
+    @State private var selectedFileCategory: DownloadFileCategory = .all
+    @State private var selectedQueueCategory: DownloadFileCategory = .all
+    @State private var didCheckAppUpdateThisLaunch = false
+    @State private var showingAppUpdatePrompt = false
     @State private var pendingURL: URL?
     @State private var pendingCookies: [HTTPCookie] = []
     @State private var variants: [HLSVariant] = []
@@ -232,6 +262,15 @@ struct ContentView: View {
             }
             browserAddress = tabManager.activeTab.url
             AppDiagnostics.shared.log("APP", "ContentView appeared")
+            if !didCheckAppUpdateThisLaunch {
+                didCheckAppUpdateThisLaunch = true
+                Task {
+                    await appUpdateService.checkForUpdates()
+                    if appUpdateService.hasUpdate {
+                        showingAppUpdatePrompt = true
+                    }
+                }
+            }
         }
         .onChange(of: tabManager.activeTabID) { _ in
             browserAddress = tabManager.activeTab.url
@@ -244,6 +283,24 @@ struct ContentView: View {
             variantPicker
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .confirmationDialog("发现新版本", isPresented: $showingAppUpdatePrompt, titleVisibility: .visible) {
+            Button("立即更新") { appUpdateService.openOTA() }
+            Button("稍后", role: .cancel) {}
+        } message: {
+            if let latest = appUpdateService.latest {
+                Text("HLS 下载器 \(latest.version)（构建 \(latest.build)）已发布。\n\(latest.releaseNotes)")
+            }
+        }
+        .overlay(alignment: .top) {
+            if let addressCopyFeedback {
+                Text(addressCopyFeedback)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.top, 8)
+            }
         }
         .alert("操作未完成", isPresented: Binding(
             get: { errorMessage != nil },
@@ -291,6 +348,11 @@ struct ContentView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .submitLabel(.go)
+                        .focused($addressBarFocused)
+                        .onChange(of: addressBarFocused) { focused in
+                            if focused { browserAddress = currentPageURL?.absoluteString ?? browserAddress }
+                        }
+                        .onLongPressGesture(minimumDuration: 0.65) { copyCurrentPageURL() }
                         .onSubmit(loadBrowserAddress)
                     if browserController.isLoading {
                         Button { browserController.stopLoading() } label: {
@@ -373,6 +435,12 @@ struct ContentView: View {
                                                 editingHomeShortcut = shortcut
                                             } else if shortcut.isTVBox {
                                                 showingTVBox = true
+                                            } else if shortcut.url == "app://downloads" {
+                                                showingDownloads = true
+                                            } else if shortcut.url == "app://files" {
+                                                showingFiles = true
+                                            } else if shortcut.url == "app://bookmarks" {
+                                                showingBookmarks = true
                                             } else if let url = URL(string: shortcut.url) {
                                                 browserAddress = url.absoluteString
                                                 browserController.load(url)
@@ -389,6 +457,13 @@ struct ContentView: View {
                                         }
                                         .buttonStyle(.plain)
                                         .onLongPressGesture { isEditingHomeShortcuts = true }
+                                        .draggable(shortcut.id.uuidString)
+                                        .dropDestination(for: String.self) { values, _ in
+                                            guard isEditingHomeShortcuts, let raw = values.first,
+                                                  let sourceID = UUID(uuidString: raw) else { return false }
+                                            moveHomeShortcut(sourceID, before: shortcut.id)
+                                            return true
+                                        }
                                     }
                                     ForEach(0..<max(0, 8 - homeShortcuts.count), id: \.self) { _ in
                                         Button {
@@ -420,7 +495,7 @@ struct ContentView: View {
                                     }
                                 }
                                 if isEditingHomeShortcuts {
-                                    Text("编辑模式：点击入口修改或删除，点击添加创建新入口。")
+                                    Text("编辑模式：长按后拖动排序；点击入口修改或删除，也可从已有标签和收藏中添加。")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
@@ -492,7 +567,7 @@ struct ContentView: View {
                 TVBoxSourceView(downloadQueue: downloadQueue, onOpenDownloads: { showingDownloads = true }, onOpenFiles: { showingFiles = true })
             }
             .sheet(item: $editingHomeShortcut) { shortcut in
-                BrowserShortcutEditor(shortcut: shortcut) { updated in
+                BrowserShortcutEditor(shortcut: shortcut, suggestions: shortcutSuggestions) { updated in
                     var items = homeShortcuts
                     if let index = items.firstIndex(where: { $0.id == updated.id }) {
                         items[index] = updated
@@ -559,9 +634,9 @@ struct ContentView: View {
                                         referrer: currentPageURL,
                                         downloadAction: (isHLS || isDirect) ? {
                                             if isHLS {
-                                                downloadQueue.enqueueHLS(url, cookies: cookies)
+                                                downloadQueue.enqueueHLS(url, cookies: cookies, fileName: currentPageTitle, stripMarkedAds: hlsDownloadStripMarkedAds)
                                             } else {
-                                                downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL)
+                                                downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL, fileName: currentPageTitle)
                                             }
                                         } : nil
                                     )
@@ -980,6 +1055,34 @@ struct ContentView: View {
         return decoded
     }
 
+    private var shortcutSuggestions: [BrowserShortcut] {
+        var values: [BrowserShortcut] = [
+            BrowserShortcut(title: "下载管理", icon: "arrow.down.circle", url: "app://downloads", isTVBox: false),
+            BrowserShortcut(title: "已下载文件", icon: "folder", url: "app://files", isTVBox: false),
+            BrowserShortcut(title: "书签", icon: "bookmark", url: "app://bookmarks", isTVBox: false)
+        ]
+        values += tabManager.tabs.compactMap { tab -> BrowserShortcut? in
+            guard let url = URL(string: tab.url), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+            return BrowserShortcut(title: tab.title.isEmpty ? (url.host ?? "网页") : tab.title, icon: "globe", url: url.absoluteString, isTVBox: false)
+        }
+        values += library.bookmarks.compactMap { bookmark in
+            guard let url = URL(string: bookmark.url) else { return nil }
+            return BrowserShortcut(title: bookmark.title, icon: "bookmark", url: url.absoluteString, isTVBox: false)
+        }
+        var seen = Set<String>()
+        return values.filter { !$0.url.isEmpty && seen.insert($0.url).inserted }
+    }
+
+    private func moveHomeShortcut(_ sourceID: UUID, before targetID: UUID) {
+        var items = homeShortcuts
+        guard let source = items.firstIndex(where: { $0.id == sourceID }),
+              let target = items.firstIndex(where: { $0.id == targetID }), source != target else { return }
+        let moved = items.remove(at: source)
+        let destination = items.firstIndex(where: { $0.id == targetID }) ?? items.count
+        items.insert(moved, at: destination)
+        saveHomeShortcuts(items)
+    }
+
     private func saveHomeShortcuts(_ shortcuts: [BrowserShortcut]) {
         guard let data = try? JSONEncoder().encode(shortcuts),
               let value = String(data: data, encoding: .utf8) else { return }
@@ -1020,6 +1123,36 @@ struct ContentView: View {
                     .background(.background, in: RoundedRectangle(cornerRadius: 18))
                     .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color(uiColor: .separator).opacity(0.25)))
 
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("直接下载文件").font(.title3.bold())
+                        Text("输入任意 HTTP/HTTPS 文件直链，无需网页嗅探。支持视频、音频、APK、压缩包和文档。")
+                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            TextField("粘贴文件下载地址（MP4 / MP3 / PDF / ZIP / APK…）", text: $directFileURL, axis: .vertical)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                                .keyboardType(.URL)
+                                .lineLimit(1...3)
+                                .padding(12)
+                                .background(Color(uiColor: .secondarySystemBackground))
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                            Button {
+                                if let value = UIPasteboard.general.string { directFileURL = value }
+                            } label: {
+                                Image(systemName: "doc.on.clipboard").font(.title3).frame(width: 42, height: 46)
+                            }.buttonStyle(.bordered)
+                        }
+                        Button(action: startDirectFileURLDownload) {
+                            Label("加入文件下载队列", systemImage: "arrow.down.circle")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(directFileURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .padding()
+                    .background(.background, in: RoundedRectangle(cornerRadius: 18))
+                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color(uiColor: .separator).opacity(0.25)))
+
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("下载队列").font(.title3.bold())
@@ -1030,6 +1163,13 @@ struct ContentView: View {
                         Text("\(downloadQueue.activeCount) 进行中 · \(downloadQueue.queuedCount) 排队")
                             .font(.caption.weight(.medium)).foregroundStyle(.blue)
                     }
+
+                    Picker("任务分类", selection: $selectedQueueCategory) {
+                        ForEach(DownloadFileCategory.allCases) { category in
+                            Text(category.rawValue).tag(category)
+                        }
+                    }
+                    .pickerStyle(.menu)
 
                     if downloadQueue.items.isEmpty {
                         VStack(spacing: 10) {
@@ -1042,7 +1182,11 @@ struct ContentView: View {
                         .background(.background, in: RoundedRectangle(cornerRadius: 16))
                     } else {
                         VStack(spacing: 0) {
-                            ForEach(downloadQueue.items) { item in
+                            let visibleItems = downloadQueue.items.filter { selectedQueueCategory == .all || $0.fileCategory == selectedQueueCategory }
+                            if visibleItems.isEmpty {
+                                Text("该分类暂无任务").font(.caption).foregroundStyle(.secondary).padding()
+                            }
+                            ForEach(visibleItems) { item in
                                 DownloadQueueRow(
                                     item: item,
                                     onPause: { downloadQueue.pause(item) },
@@ -1137,13 +1281,31 @@ struct ContentView: View {
                     .background(Color(uiColor: .systemGroupedBackground))
                 } else {
                     List {
-                        ForEach(localFiles, id: \.absoluteString) { url in
+                        Section {
+                            Picker("文件分类", selection: $selectedFileCategory) {
+                                ForEach(DownloadFileCategory.allCases) { category in
+                                    Text(category.rawValue).tag(category)
+                                }
+                            }
+                            .pickerStyle(.menu)
+                        }
+                        ForEach(localFiles.filter { selectedFileCategory.includes($0) }, id: \.absoluteString) { url in
                             HStack(spacing: 12) {
-                                Button { openPlayer(url) } label: {
+                                Button {
+                                    if DownloadFileCategory.classify(url) == .video { openPlayer(url) }
+                                } label: {
                                     HStack(spacing: 12) {
-                                        LocalVideoThumbnail(url: url)
-                                            .frame(width: 76, height: 58)
-                                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                                        if DownloadFileCategory.classify(url) == .video {
+                                            LocalVideoThumbnail(url: url)
+                                                .frame(width: 76, height: 58)
+                                                .clipShape(RoundedRectangle(cornerRadius: 9))
+                                        } else {
+                                            Image(systemName: DownloadFileCategory.classify(url).symbol)
+                                                .font(.title2)
+                                                .foregroundStyle(.secondary)
+                                                .frame(width: 76, height: 58)
+                                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 9))
+                                        }
                                         VStack(alignment: .leading, spacing: 4) {
                                             Text(url.deletingPathExtension().lastPathComponent)
                                                 .font(.subheadline.weight(.medium))
@@ -1172,6 +1334,15 @@ struct ContentView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(alistUploader.isUploading)
+                                if url.pathExtension.lowercased() == "ts" {
+                                    Button { packageExistingTS(url) } label: {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                            .font(.title3)
+                                            .frame(width: 34, height: 42)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("尝试封装为 MP4，保留原始 TS")
+                                }
                                 ShareLink(item: url) {
                                     Image(systemName: "square.and.arrow.up")
                                         .font(.title3)
@@ -1591,15 +1762,32 @@ struct ContentView: View {
     }
 
     private var addressBarDisplayValue: String {
-        if browserAddress.hasPrefix("https://") { return String(browserAddress.dropFirst(8)) }
-        if browserAddress.hasPrefix("http://") { return String(browserAddress.dropFirst(7)) }
-        return browserAddress
+        let raw = currentPageURL?.absoluteString ?? browserAddress
+        if !browserController.isLoading && !addressBarFocused,
+           let title = browserController.webView?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty { return title }
+        if raw.hasPrefix("https://") { return String(raw.dropFirst(8)) }
+        if raw.hasPrefix("http://") { return String(raw.dropFirst(7)) }
+        return raw
+    }
+
+    private func copyCurrentPageURL() {
+        guard let url = currentPageURL else { return }
+        UIPasteboard.general.string = url.absoluteString
+        addressCopyFeedback = "已复制网页地址"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { addressCopyFeedback = nil }
     }
 
     private var currentPageURL: URL? {
         let url = browserController.webView?.url ?? URL(string: browserAddress)
         guard let url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
         return url
+    }
+
+    private var currentPageTitle: String? {
+        let title = browserController.webView?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let title, !title.isEmpty { return title }
+        return currentPageURL?.deletingPathExtension().lastPathComponent
     }
 
     private var currentPageIsBookmarked: Bool {
@@ -1646,7 +1834,7 @@ struct ContentView: View {
     }
 
     private func startDirectVideoDownload(_ url: URL, cookies: [HTTPCookie]) {
-        downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL)
+        downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL, fileName: currentPageTitle)
         showingDownloads = true
     }
 
@@ -2003,6 +2191,18 @@ struct ContentView: View {
         }
     }
 
+    private func startDirectFileURLDownload() {
+        let raw = directFileURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = raw.contains("://") ? raw : "https://" + raw
+        guard let url = URL(string: normalized), ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
+            errorMessage = "请输入有效的 HTTP 或 HTTPS 文件直链。"
+            return
+        }
+        downloadQueue.enqueueDirect(url, referrer: currentPageURL)
+        directFileURL = ""
+        showingDownloads = true
+    }
+
     private func parseDirectURL() {
         let raw = directURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = raw.contains("://") ? raw : "https://" + raw
@@ -2060,7 +2260,7 @@ struct ContentView: View {
     }
 
     private func startDownload(_ url: URL, cookies: [HTTPCookie]) {
-        downloadQueue.enqueueHLS(url, cookies: cookies)
+        downloadQueue.enqueueHLS(url, cookies: cookies, fileName: currentPageTitle, stripMarkedAds: hlsDownloadStripMarkedAds)
         showingDownloads = true
     }
 
@@ -2071,13 +2271,25 @@ struct ContentView: View {
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         )) ?? []
-        localFiles = urls.filter { ["mp4", "ts", "m4v", "mov", "webm", "mkv", "avi"].contains($0.pathExtension.lowercased()) }
+        localFiles = urls.filter { !$0.hasDirectoryPath }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
         let existing = Set(localFiles.map(\.absoluteString))
         library.reconcileDownloadHistory(existingFileURLs: existing)
         let uploaded = uploadedFileURLs.intersection(existing)
         if uploaded != uploadedFileURLs {
             uploadedFileURLsJSON = uploaded.sorted().joined(separator: "\n")
+        }
+    }
+
+    private func packageExistingTS(_ url: URL) {
+        Task {
+            let packager = HLSDownloadManager()
+            do {
+                _ = try await packager.packageExistingTransportStream(url)
+                refreshFiles()
+            } catch {
+                errorMessage = "TS 封装失败：\(error.localizedDescription)"
+            }
         }
     }
 

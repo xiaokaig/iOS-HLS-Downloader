@@ -22,7 +22,7 @@ jobs:
       APP_BUNDLE_ID: "app.giraffe8913.agate4338"
       EXPECTED_TEAM_ID: "H36U2JZ699"
       APP_BUILD: ${{ github.run_number }}
-      RELEASE_NOTES: "修复去广告误拦截、HLS 下载空文件和 TS 缓冲状态；调整 TS 与 DPlayer 控制栏；新增 App 内检查更新。"
+      RELEASE_NOTES: "修复 OTA 检查与更新提醒；优化浏览器新标签、主页快捷入口和地址栏；新增任意文件直链下载与分类管理；改进播放器控制、滑动快进和 HLS 封装；增强 Bark 发布通知。"
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Checkout
@@ -238,6 +238,8 @@ jobs:
         env:
           BARK_KEY: ${{ secrets.BARK_KEY }}
           JOB_STATUS: ${{ job.status }}
+          BUILD_OUTCOME: ${{ steps.ipa.outcome }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
           OTA_URL: ${{ steps.publish.outputs.ota_url }}
         run: |
           set -euo pipefail
@@ -245,20 +247,32 @@ jobs:
             echo "BARK_KEY is not configured; skipping notification."
             exit 0
           fi
-          if [ "$JOB_STATUS" = "success" ] && [ -n "$OTA_URL" ]; then
-            TITLE="HLS 下载器构建成功"
-            BODY="版本 $APP_VERSION ($APP_BUILD) 已发布，点击通知安装。"
+          if [ "$BUILD_OUTCOME" != "success" ]; then
+            TITLE="HLS 下载器构建失败"
+            BODY="版本 $APP_VERSION ($APP_BUILD) 构建未通过。失败阶段：${STAGE:-未知}。"
+            OPEN_URL="$RUN_URL"
+          elif [ "$PUBLISH_OUTCOME" = "success" ] && [ -n "$OTA_URL" ]; then
+            TITLE="HLS 下载器发布成功"
+            BODY="版本 $APP_VERSION ($APP_BUILD) 已构建并发布，点击通知安装。"
             OPEN_URL="$OTA_URL"
           else
-            TITLE="HLS 下载器构建失败"
-            BODY="失败阶段：${STAGE:-未知}。点击查看 GitHub Actions 日志。"
+            TITLE="HLS 下载器构建成功，发布未完成"
+            BODY="版本 $APP_VERSION ($APP_BUILD) 已构建，但 OTA 自动发布未完成。点击查看日志。"
             OPEN_URL="$RUN_URL"
           fi
           ENCODED_TITLE="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$TITLE")"
           ENCODED_BODY="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$BODY")"
           ENCODED_URL="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$OPEN_URL")"
+          # GitHub macOS runners can briefly lose DNS resolution.
+          for attempt in $(seq 1 12); do
+            if python3 -c 'import socket; socket.getaddrinfo("api.day.app", 443)' >/dev/null 2>&1; then
+              break
+            fi
+            echo "Bark DNS not ready ($attempt/12); retrying in 5s."
+            sleep 5
+          done
           curl --fail --silent --show-error \
-            --retry 4 --retry-delay 2 --retry-max-time 45 --retry-all-errors \
+            --retry 12 --retry-delay 5 --retry-max-time 180 --retry-all-errors \
             --connect-timeout 10 --max-time 30 \
             "https://api.day.app/$BARK_KEY/$ENCODED_TITLE/$ENCODED_BODY?url=$ENCODED_URL"
 
