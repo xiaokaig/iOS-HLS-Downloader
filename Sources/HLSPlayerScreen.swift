@@ -41,6 +41,7 @@ struct HLSPlayerScreen: View {
     @State private var showingEpisodePicker = false
     @State private var downloadFeedback: String?
     @AppStorage("hlsStripMarkedAds") private var stripMarkedAds = true
+    @AppStorage("hlsDownloadStripMarkedAds") private var stripAdsOnDownload = true
 
     init(
         url: URL,
@@ -484,14 +485,15 @@ struct HLSPlayerScreen: View {
             }
             if canDownloadCurrent {
                 Menu {
-                    Toggle("跳过识别出的广告片段", isOn: $stripMarkedAds)
+                    Toggle("播放时跳过广告片段", isOn: $stripMarkedAds)
+                    Toggle("下载时跳过广告分片", isOn: $stripAdsOnDownload)
                 } label: {
-                    Label("去广告", systemImage: "scissors")
+                    Label(stripMarkedAds ? "去广告已开" : "去广告已关", systemImage: "scissors")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(stripMarkedAds ? .green : .white)
                         .padding(.horizontal, 11)
                         .frame(height: 42)
-                        .background(.black.opacity(0.52), in: Capsule())
+                        .background(stripMarkedAds ? Color.green.opacity(0.16) : Color.black.opacity(0.52), in: Capsule())
                         .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
                 }
                 Button(action: downloadCurrent) {
@@ -669,7 +671,7 @@ struct HLSPlayerScreen: View {
               let target = URL(string: address),
               Self.isDownloadable(target) else { return }
         if target.pathExtension.lowercased() == "m3u8" {
-            queue.enqueueHLS(target, fileName: fileName, stripMarkedAds: stripMarkedAds)
+            queue.enqueueHLS(target, fileName: fileName, stripMarkedAds: stripAdsOnDownload)
         } else {
             queue.enqueueDirect(target, fileName: fileName)
         }

@@ -164,6 +164,7 @@ struct ContentView: View {
     @AppStorage("browserStripMobilePrefix") private var browserStripMobilePrefix = false
     @AppStorage("browserZoomLevel") private var browserZoomLevel = 1.0
     @AppStorage("hlsSniffingEnabled") private var hlsSniffingEnabled = true
+    @AppStorage("hlsDownloadStripMarkedAds") private var hlsDownloadStripMarkedAds = true
     @AppStorage("videoSniffingEnabled") private var videoSniffingEnabled = true
     @AppStorage("adRedirectBlockingEnabled") private var adRedirectBlockingEnabled = false
     @AppStorage("popupBlockingEnabled") private var popupBlockingEnabled = false
@@ -621,7 +622,7 @@ struct ContentView: View {
                                         referrer: currentPageURL,
                                         downloadAction: (isHLS || isDirect) ? {
                                             if isHLS {
-                                                downloadQueue.enqueueHLS(url, cookies: cookies, fileName: currentPageTitle)
+                                                downloadQueue.enqueueHLS(url, cookies: cookies, fileName: currentPageTitle, stripMarkedAds: hlsDownloadStripMarkedAds)
                                             } else {
                                                 downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL, fileName: currentPageTitle)
                                             }
@@ -2231,7 +2232,7 @@ struct ContentView: View {
     }
 
     private func startDownload(_ url: URL, cookies: [HTTPCookie]) {
-        downloadQueue.enqueueHLS(url, cookies: cookies, fileName: currentPageTitle)
+        downloadQueue.enqueueHLS(url, cookies: cookies, fileName: currentPageTitle, stripMarkedAds: hlsDownloadStripMarkedAds)
         showingDownloads = true
     }
 
