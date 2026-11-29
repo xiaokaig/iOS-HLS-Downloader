@@ -35,9 +35,11 @@ DRM circumvention and bypassing access controls are out of scope.
 
 GitHub Actions builds and signs an Ad Hoc IPA for the device(s) registered in the configured provisioning profile, then publishes the IPA and OTA manifest to AList. The current profile authorizes one iPhone. Build numbers equal the Actions run number. The workflow artifact is retained for fourteen days.
 
-Only `fix/ts-remux-build239` may publish to AList. Pushes to `main`, `browser-rewrite`, or any other branch still build and upload an Actions artifact, but are skipped before Tailscale and the Debian receiver, so `latest.json` cannot be overwritten by an older branch with a newer run number.
+Only `fix/ts-remux-build239` may publish to AList. Pushes to `main`, `browser-rewrite`, or any other branch still build and upload an Actions artifact, but are skipped before the OIDC diagnostic, Tailscale, and the Debian receiver, so `latest.json` cannot be overwritten by an older branch with a newer run number. The allowed branch is pinned in the workflow (`PUBLISH_BRANCH`); nothing is published implicitly by being the default branch.
 
-`latest.json` release notes are generated per build from git history: the baseline is the commit of the previously published build (looked up through the read-only GitHub token by run number, with the publish timestamp as fallback), and exposure is capped at eight commits / 460 characters. The same text is sent to Bark. After publishing, a verification step re-reads `latest.json` and compares its build and version with the IPA that was just built; that read-back result, not the upload step's exit code, decides whether the release is reported as successful.
+`latest.json` release notes are generated per build from git history: the baseline is the commit of the previously published build, looked up with a read-only token (`actions: read`) against the runs of `ios-build.yml` only, by run number, with the publish timestamp as fallback. Output is capped at eight lines including a "remaining commits" summary, and at 460 characters. The same file supplies both the receiver and the Bark message.
+
+After publishing, a verification step re-reads `latest.json` and requires `build`, `version`, and `commit` (the commit recorded at registration) to match the IPA that was just built. It then fetches the `itms-services` URL, requires HTTP 200 for the manifest, parses the plist, and checks the bundle identifier, bundle version, package URL, and package size. Only when every check passes is the build reported as published, in the log and in Bark; a successful upload step alone is not enough.
 
 ## Browser rewrite (branch: browser-rewrite)
 

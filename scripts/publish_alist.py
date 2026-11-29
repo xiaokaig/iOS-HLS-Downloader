@@ -6,6 +6,7 @@
   IPA_UPLOAD_TOKEN    上传凭据（GitHub Secret，勿打印）
   IPA_PATH            构建产出的 IPA 路径
   APP_VERSION / APP_BUILD
+  GITHUB_SHA          本次构建的提交，随登记请求写入接收端状态
   RELEASE_NOTES       发布说明（可选）
   RELEASE_NOTES_FILE  发布说明文件（优先于 RELEASE_NOTES）
   GITHUB_OUTPUT       输出 ota_url / latest_url 供后续步骤使用
@@ -30,6 +31,7 @@ BASE = (os.environ.get("IPA_UPLOAD_BASE") or "http://100.122.31.99:8130").rstrip
 TOKEN = os.environ["IPA_UPLOAD_TOKEN"]
 VERSION = os.environ["APP_VERSION"]
 BUILD = int(os.environ["APP_BUILD"])
+COMMIT = (os.environ.get("GITHUB_SHA") or "").strip().lower()
 IPA = Path(os.environ["IPA_PATH"])
 _notes_file = os.environ.get("RELEASE_NOTES_FILE")
 if _notes_file and Path(_notes_file).is_file():
@@ -85,9 +87,11 @@ def sha256_file(path):
 def main():
     if not IPA.is_file() or IPA.stat().st_size < 1_000_000:
         raise RuntimeError("IPA missing or unexpectedly small: %s" % IPA)
+    if len(COMMIT) < 7 or any(c not in "0123456789abcdef" for c in COMMIT):
+        raise RuntimeError("GITHUB_SHA is missing or not a hexadecimal commit")
     size = IPA.stat().st_size
     digest = sha256_file(IPA)
-    print("IPA %s size=%d sha256=%s" % (IPA.name, size, digest))
+    print("IPA %s size=%d sha256=%s commit=%s" % (IPA.name, size, digest, COMMIT[:12]))
 
     body = json.dumps({
         "version": VERSION,
@@ -95,6 +99,7 @@ def main():
         "size": size,
         "sha256": digest,
         "release_notes": NOTES,
+        "commit": COMMIT,
     }).encode()
     status, payload = request("POST", "/v1/ipas", body,
                               {"Content-Type": "application/json"})

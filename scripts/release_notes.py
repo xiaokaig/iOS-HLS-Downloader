@@ -73,9 +73,13 @@ def run_sha_for_build(build):
     if not TOKEN or not REPO:
         log("no GitHub token or repository; skipping run lookup")
         return None
+    # Scope the lookup to the release workflow: run_number is unique per workflow,
+    # not repository-wide, so a repo-level listing could match an unrelated run.
     for page in range(1, 6):
         try:
-            payload = api_get("/repos/%s/actions/runs?per_page=100&page=%d" % (REPO, page))
+            payload = api_get(
+                "/repos/%s/actions/workflows/ios-build.yml/runs?per_page=100&page=%d"
+                % (REPO, page))
         except Exception as exc:  # noqa: BLE001
             log("run lookup failed on page %d: %s" % (page, exc))
             return None
@@ -143,16 +147,26 @@ def format_notes(rows, base):
     if not rows:
         return "未发现上次发布后的新提交（可能为重新构建）。"
 
-    lines = []
+    bullets = []
     for row in reversed(rows):  # oldest first
         subject, _, short = row.partition("\t")
         subject = " ".join(subject.split())
-        lines.append("- %s (%s)" % (subject, short) if short else "- %s" % subject)
+        bullets.append("- %s (%s)" % (subject, short) if short else "- %s" % subject)
 
-    if len(lines) > MAX_LINES:
-        lines = lines[:MAX_LINES] + ["- ……其余 %d 条见提交记录" % (len(rows) - MAX_LINES)]
+    total = len(bullets)
+    if total > MAX_LINES:
+        bullets = bullets[:MAX_LINES - 1]
 
-    text = "\n".join(lines)
+    def compose(items):
+        tail = ["- 其余 %d 条提交见运行记录" % (total - len(items))] if total > len(items) else []
+        return "\n".join(items + tail)
+
+    # Drop trailing bullets until the block, including the "remaining commits"
+    # line, fits the character budget; the summary line is dropped last.
+    while bullets and len(compose(bullets)) > MAX_CHARS:
+        bullets.pop()
+
+    text = compose(bullets)
     if len(text) > MAX_CHARS:
         text = text[:MAX_CHARS - 1].rstrip() + "…"
     return text

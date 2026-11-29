@@ -7,7 +7,7 @@ on:
 
 permissions:
   contents: read
-  actions: write
+  actions: read    # 生成发布说明时只读查询 ios-build.yml 的历史运行，不需要写权限
   id-token: write   # 供 tailscale/github-action 以 GitHub OIDC 换取临时节点身份
 
 concurrency:
@@ -22,7 +22,7 @@ jobs:
       APP_BUNDLE_ID: "app.giraffe8913.agate4338"
       EXPECTED_TEAM_ID: "H36U2JZ699"
       APP_BUILD: ${{ github.run_number }}
-      PUBLISH_REF: "refs/heads/fix/ts-remux-build239"
+      PUBLISH_BRANCH: "fix/ts-remux-build239"
       PUBLISHED_MANIFEST_URL: "https://alist.xiaokaig.top/sp/Os4q5ImL?type=preview"
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
@@ -201,7 +201,7 @@ jobs:
 
       - name: Diagnose GitHub OIDC claims (safe)
         id: oidc-diagnostic
-        if: github.ref == 'refs/heads/fix/ts-remux-build239'
+        if: github.ref_name == env.PUBLISH_BRANCH
         env:
           OIDC_AUDIENCE: ${{ secrets.TS_AUDIENCE }}
         run: |
@@ -235,7 +235,7 @@ jobs:
           PY
 
       - name: Join tailnet (temporary, OIDC federated identity)
-        if: github.ref == 'refs/heads/fix/ts-remux-build239'
+        if: github.ref_name == env.PUBLISH_BRANCH
         uses: tailscale/github-action@v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
@@ -245,7 +245,7 @@ jobs:
 
       - name: Push IPA to Debian receiver over Tailscale
         id: publish
-        if: success() && github.ref == 'refs/heads/fix/ts-remux-build239'
+        if: success() && github.ref_name == env.PUBLISH_BRANCH
         continue-on-error: true
         timeout-minutes: 15
         env:
@@ -266,12 +266,14 @@ jobs:
           set -euo pipefail
           echo "STAGE=回读校验发布结果" >> "$GITHUB_ENV"
           python3 - <<'PY'
-          import json, os, plistlib, sys, time, urllib.parse, urllib.request, zipfile
+          import json, os, plistlib, re, sys, time, urllib.error, urllib.parse, urllib.request, zipfile
 
           ipa = os.environ["IPA_PATH"]
           expected_build = os.environ["APP_BUILD"]
           expected_version = os.environ["APP_VERSION"]
-          expected_commit = os.environ["GITHUB_SHA"]
+          expected_commit = os.environ["GITHUB_SHA"].strip().lower()
+          expected_bundle = os.environ["APP_BUNDLE_ID"]
+          local_size = os.path.getsize(ipa)
 
           with zipfile.ZipFile(ipa) as archive:
               name = next(n for n in archive.namelist() if n.endswith(".app/Info.plist"))
@@ -279,11 +281,34 @@ jobs:
 
           build = str(info.get("CFBundleVersion", ""))
           version = str(info.get("CFBundleShortVersionString", ""))
-          commit = str(info.get("InternalGitCommit", "")).strip()
-          print("IPA: version=%s build=%s commit=%s" % (version, build, commit))
+          commit = str(info.get("InternalGitCommit", "")).strip().lower()
+          print("IPA: version=%s build=%s commit=%s size=%d" % (version, build, commit, local_size))
           assert build == expected_build, "IPA build %s != %s" % (build, expected_build)
           assert version == expected_version, "IPA version %s != %s" % (version, expected_version)
           assert commit == expected_commit, "IPA commit %s != %s" % (commit, expected_commit)
+
+          # Cloudflare fronts AList and rejects the default urllib User-Agent with 403.
+          UA = "hls-release-verify/1.0"
+
+          def fetch(url, method="GET", headers=None, attempts=1):
+              merged = {"User-Agent": UA}
+              merged.update(headers or {})
+              headers = merged
+              last = None
+              for attempt in range(attempts):
+                  request = urllib.request.Request(url, method=method, headers=headers or {})
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return response.status, dict(response.headers), response.read()
+                  except urllib.error.HTTPError as exc:
+                      last = exc
+                      if exc.code not in (429, 500, 502, 503, 504):
+                          raise exc
+                  except Exception as exc:  # noqa: BLE001
+                      last = exc
+                  if attempt + 1 < attempts:
+                      time.sleep(5)
+              raise SystemExit("request failed: %s (%s)" % (url, last))
 
           base = os.environ["BASE_MANIFEST_URL"]
           parts = urllib.parse.urlsplit(base)
@@ -294,14 +319,10 @@ jobs:
               url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path,
                                              urllib.parse.urlencode(query), parts.fragment))
               try:
-                  req = urllib.request.Request(url, headers={
-                      "Accept": "application/json",
-                      "Cache-Control": "no-cache",
-                      "User-Agent": "hls-release-verify/1.0",
-                  })
-                  with urllib.request.urlopen(req, timeout=30) as response:
-                      candidate = json.loads(response.read().decode("utf-8"))
-                  if isinstance(candidate.get("build"), int):
+                  status, _, body = fetch(url, headers={"Accept": "application/json",
+                                                        "Cache-Control": "no-cache"}, attempts=1)
+                  candidate = json.loads(body.decode("utf-8"))
+                  if status == 200 and isinstance(candidate.get("build"), int):
                       data = candidate
                       break
                   print("latest.json not updated yet (attempt %d/6)" % attempt)
@@ -312,25 +333,103 @@ jobs:
           if data is None:
               raise SystemExit("cannot read latest.json after publish")
 
-          print("latest.json: version=%s build=%s publishedAt=%s" % (
-              data.get("version"), data.get("build"), data.get("publishedAt")))
-          if int(data["build"]) != int(expected_build):
+          latest_build = str(data.get("build", ""))
+          latest_version = str(data.get("version", ""))
+          latest_commit = str(data.get("commit", "")).strip().lower()
+          print("latest.json: version=%s build=%s commit=%s publishedAt=%s" % (
+              latest_version, latest_build, latest_commit, data.get("publishedAt")))
+          if latest_build != expected_build:
               raise SystemExit("latest.json build %s != built %s; publish did not take effect"
-                               % (data["build"], expected_build))
-          if str(data.get("version")) != expected_version:
-              raise SystemExit("latest.json version %s != %s" % (data.get("version"), expected_version))
-          ota_url = data.get("otaUrl") or ""
-          if not ota_url:
-              raise SystemExit("latest.json has no otaUrl")
-          print("OTA=%s" % ota_url)
+                               % (latest_build, expected_build))
+          if latest_version != expected_version:
+              raise SystemExit("latest.json version %s != %s" % (latest_version, expected_version))
+          if not latest_commit:
+              raise SystemExit("latest.json has no commit; the receiver/signer does not persist "
+                               "the commit supplied at registration")
+          if latest_commit != expected_commit:
+              raise SystemExit("latest.json commit %s != %s; a stale or foreign release is being served"
+                               % (latest_commit, expected_commit))
+
+          ota_url = str(data.get("otaUrl") or "")
+          parsed_ota = urllib.parse.urlsplit(ota_url)
+          if parsed_ota.scheme != "itms-services":
+              raise SystemExit("otaUrl scheme is %r, expected itms-services" % parsed_ota.scheme)
+          ota_query = urllib.parse.parse_qs(parsed_ota.query)
+          if ota_query.get("action") != ["download-manifest"]:
+              raise SystemExit("otaUrl action is %r, expected download-manifest"
+                               % ota_query.get("action"))
+          manifest_url = (ota_query.get("url") or [""])[0]
+          if not manifest_url.startswith("https://"):
+              raise SystemExit("manifest url is not https: %r" % manifest_url)
+
+          try:
+              status, headers, body = fetch(manifest_url, headers={"Cache-Control": "no-cache"},
+                                            attempts=3)
+          except Exception as exc:  # noqa: BLE001
+              raise SystemExit("manifest fetch failed: %s" % exc)
+          if status != 200:
+              raise SystemExit("manifest returned HTTP %s" % status)
+          try:
+              manifest = plistlib.loads(body)
+              item = manifest["items"][0]
+              meta = item["metadata"]
+              assets = item["assets"]
+          except Exception as exc:  # noqa: BLE001
+              raise SystemExit("manifest is not a valid OTA plist: %s" % exc)
+
+          if meta.get("bundle-identifier") != expected_bundle:
+              raise SystemExit("manifest bundle-identifier %r != %s"
+                               % (meta.get("bundle-identifier"), expected_bundle))
+          if str(meta.get("bundle-version", "")) != expected_build:
+              raise SystemExit("manifest bundle-version %r != %s"
+                               % (meta.get("bundle-version"), expected_build))
+          packages = [asset for asset in assets if asset.get("kind") == "software-package"]
+          if len(packages) != 1:
+              raise SystemExit("manifest has %d software-package assets" % len(packages))
+          package_url = str(packages[0].get("url") or "")
+          if not package_url.startswith("https://"):
+              raise SystemExit("manifest package url is not https: %r" % package_url)
+          latest_ipa = str(data.get("ipa") or "")
+          if not latest_ipa.startswith("https://"):
+              raise SystemExit("latest.json ipa is not an https url")
+          # Signed AList URLs carry per-request signatures, so compare the object
+          # path rather than the whole query string.
+          if urllib.parse.urlsplit(package_url).path != urllib.parse.urlsplit(latest_ipa).path:
+              raise SystemExit("manifest package url %r does not match latest.json ipa %r"
+                               % (package_url, latest_ipa))
+          latest_manifest = str(data.get("manifest") or "")
+          if latest_manifest and (urllib.parse.urlsplit(manifest_url).path
+                                  != urllib.parse.urlsplit(latest_manifest).path):
+              raise SystemExit("otaUrl manifest does not match latest.json manifest")
+          if urllib.parse.urlsplit(package_url).netloc != urllib.parse.urlsplit(manifest_url).netloc:
+              raise SystemExit("manifest and IPA are served from different hosts")
+
+          try:
+              status, headers, _ = fetch(package_url, method="HEAD", attempts=2)
+              size = int(headers.get("Content-Length") or -1)
+          except urllib.error.HTTPError:
+              try:
+                  status, headers, _ = fetch(package_url, headers={"Range": "bytes=0-0"}, attempts=2)
+              except Exception as exc:  # noqa: BLE001
+                  raise SystemExit("IPA download failed: %s" % exc)
+              match = re.search(r"/(\d+)\s*$", headers.get("Content-Range", ""))
+              size = int(match.group(1)) if match else -1
+          if status not in (200, 206):
+              raise SystemExit("IPA download returned HTTP %s" % status)
+          if size != local_size:
+              raise SystemExit("IPA download size %s != built size %d" % (size, local_size))
+          print("manifest: bundle=%s build=%s package=%d bytes" % (expected_bundle, expected_build, size))
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write("published=true\n")
-              handle.write("latest_build=%s\n" % data["build"])
+              handle.write("latest_build=%s\n" % latest_build)
+              handle.write("latest_commit=%s\n" % latest_commit)
               handle.write("ota_url=%s\n" % ota_url)
+              handle.write("manifest_url=%s\n" % manifest_url)
+          print("verified build=%s version=%s commit=%s" % (latest_build, latest_version, latest_commit))
           PY
           if [ "${{ steps.publish.outcome }}" != "success" ]; then
-            echo "::warning::publish step reported '${{ steps.publish.outcome }}', but latest.json already points at this build."
+            echo "::warning::publish step reported '${{ steps.publish.outcome }}', but latest.json and the OTA manifest already match this build."
           fi
 
       - name: Send Bark notification
@@ -341,7 +440,10 @@ jobs:
           BUILD_OUTCOME: ${{ steps.ipa.outcome }}
           PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
-          OTA_URL: ${{ steps.verify.outputs.ota_url || steps.publish.outputs.ota_url }}
+          VERIFIED: ${{ steps.verify.outputs.published }}
+          VERIFIED_BUILD: ${{ steps.verify.outputs.latest_build }}
+          VERIFIED_COMMIT: ${{ steps.verify.outputs.latest_commit }}
+          OTA_URL: ${{ steps.verify.outputs.ota_url }}
           NOTES_FILE: ${{ runner.temp }}/release-notes.txt
         run: |
           set -euo pipefail
@@ -354,9 +456,9 @@ jobs:
             TITLE="HLS 下载器构建失败"
             BODY="版本 $APP_VERSION ($APP_BUILD) 构建未通过。失败阶段：${STAGE:-未知}。"
             OPEN_URL="$RUN_URL"
-          elif [ "$VERIFY_OUTCOME" = "success" ] && [ -n "$OTA_URL" ]; then
+          elif [ "$VERIFY_OUTCOME" = "success" ] && [ "$VERIFIED" = "true" ] && [ -n "$OTA_URL" ]; then
             TITLE="HLS 下载器发布成功"
-            BODY="版本 $APP_VERSION ($APP_BUILD) 已发布。"
+            BODY="版本 $APP_VERSION (build $VERIFIED_BUILD) 已发布并通过回读校验（commit ${VERIFIED_COMMIT:0:7}）。"
             if [ -n "$NOTES" ]; then
               BODY="$(printf '%s\n%s' "$BODY" "$NOTES")"
             fi
@@ -367,7 +469,7 @@ jobs:
             OPEN_URL="$RUN_URL"
           else
             TITLE="HLS 下载器构建成功，发布未完成"
-            BODY="版本 $APP_VERSION ($APP_BUILD) 已构建，但 latest.json 未指向本次构建。点击查看日志。"
+            BODY="版本 $APP_VERSION ($APP_BUILD) 已构建，但发布校验未通过（latest.json 或 OTA 清单与本次 build/version/commit 不一致）。点击查看日志。"
             OPEN_URL="$RUN_URL"
           fi
           ENCODED_TITLE="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$TITLE")"
