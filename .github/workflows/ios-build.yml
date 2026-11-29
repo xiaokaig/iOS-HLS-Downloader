@@ -131,6 +131,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "STAGE=编译并签名" >> "$GITHUB_ENV"
+          LOG="$RUNNER_TEMP/archive.log"
+          set +e
           xcodebuild archive \
             -project HLSDownloader.xcodeproj \
             -scheme HLSDownloader \
@@ -139,7 +141,21 @@ jobs:
             -archivePath "$RUNNER_TEMP/HLSDownloader.xcarchive" \
             MARKETING_VERSION="$APP_VERSION" \
             CURRENT_PROJECT_VERSION="$APP_BUILD" \
-            INTERNAL_GIT_COMMIT="$GITHUB_SHA"
+            INTERNAL_GIT_COMMIT="$GITHUB_SHA" 2>&1 | tee "$LOG"
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$STATUS" -ne 0 ]; then
+            # Surface compiler diagnostics as annotations so they are readable
+            # without scrolling through the build log.
+            grep -aE '\.swift:[0-9]+:[0-9]+: error: ' "$LOG" \
+              | sed -e "s#^$PWD/##" \
+              | head -8 > "$RUNNER_TEMP/compile-errors.txt" || true
+            while IFS= read -r line; do
+              echo "::error title=Swift 编译错误::$line"
+            done < "$RUNNER_TEMP/compile-errors.txt"
+            echo "STAGE=编译并签名（编译失败）" >> "$GITHUB_ENV"
+            exit "$STATUS"
+          fi
 
       - name: Export and verify signed IPA
         id: ipa
@@ -388,6 +404,7 @@ jobs:
           VERIFIED_COMMIT: ${{ steps.verify.outputs.latest_commit }}
           OTA_URL: ${{ steps.verify.outputs.ota_url }}
           NOTES_FILE: ${{ runner.temp }}/release-notes.txt
+          COMPILE_ERRORS_FILE: ${{ runner.temp }}/compile-errors.txt
         run: |
           set -euo pipefail
           if [ -z "$BARK_KEY" ]; then
@@ -398,6 +415,10 @@ jobs:
           if [ "$BUILD_OUTCOME" != "success" ]; then
             TITLE="HLS 下载器构建失败"
             BODY="版本 $APP_VERSION ($APP_BUILD) 构建未通过。失败阶段：${STAGE:-未知}。"
+            COMPILE_ERRORS="$(head -2 "$COMPILE_ERRORS_FILE" 2>/dev/null || true)"
+            if [ -n "$COMPILE_ERRORS" ]; then
+              BODY="$(printf '%s\n%s' "$BODY" "$COMPILE_ERRORS")"
+            fi
             OPEN_URL="$RUN_URL"
           elif [ "$VERIFY_OUTCOME" = "success" ] && [ "$VERIFIED" = "true" ] && [ -n "$OTA_URL" ]; then
             TITLE="HLS 下载器发布成功"
