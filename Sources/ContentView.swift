@@ -2221,6 +2221,18 @@ struct ContentView: View {
         }
     }
 
+    private func packageExistingTS(_ url: URL) {
+        Task {
+            let packager = HLSDownloadManager()
+            do {
+                _ = try await packager.packageExistingTransportStream(url)
+                refreshFiles()
+            } catch {
+                errorMessage = "TS 封装失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
     private func beginRename(_ url: URL) {
         renameTarget = url
         renameText = url.deletingPathExtension().lastPathComponent
