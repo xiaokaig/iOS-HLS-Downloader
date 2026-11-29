@@ -24,6 +24,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -144,14 +145,59 @@ def main():
             "publish failed (IPA kept on Debian, retry with "
             "`sudo /opt/ipa-receiver/bin/ipa-receiverctl publish %s`): HTTP %s %s"
             % (upload_id, status, payload))
-    ota = payload["ota_url"]
-    latest = payload.get("latest_url", "")
+    # The Debian signing service is the only writer of latest.json and the OTA
+    # manifest, so its publish response is the authoritative record. Everything
+    # below is asserted against that snapshot; no public URL is fetched here.
+    published = payload.get("latest")
+    if not isinstance(published, dict) or not published:
+        raise RuntimeError("publish response missing latest.json snapshot: %s" % payload)
+
+    published_build = str(published.get("build", "")).strip()
+    published_version = str(published.get("version", "")).strip()
+    published_commit = str(published.get("commit", "")).strip().lower()
+    published_ipa = str(published.get("ipa", "")).strip()
+    published_manifest = str(published.get("manifest", "")).strip()
+    ota = str(payload.get("ota_url", "")).strip()
+    reported_size = payload.get("size")
+    reported_sha = str(payload.get("sha256", "")).strip().lower()
+
     print("publish: dir=%s" % payload.get("version_dir"))
+    print("published latest.json: build=%s version=%s commit=%s"
+          % (published_build, published_version, published_commit))
+
+    if published_build != str(BUILD):
+        raise RuntimeError("published build %r != built %d" % (published_build, BUILD))
+    if published_version != VERSION:
+        raise RuntimeError("published version %r != %r" % (published_version, VERSION))
+    if published_commit != COMMIT:
+        raise RuntimeError("published commit %r != %r" % (published_commit, COMMIT))
+    if reported_size != size:
+        raise RuntimeError("published size %r != built size %d" % (reported_size, size))
+    if reported_sha != digest:
+        raise RuntimeError("published sha256 %r != built sha256 %s" % (reported_sha, digest))
+
+    expected_dir = "/versions/%s-%d/" % (VERSION, BUILD)
+    for label, url in (("ipa", published_ipa), ("manifest", published_manifest)):
+        parts = urllib.parse.urlsplit(url)
+        if not parts.netloc or expected_dir not in parts.path:
+            raise RuntimeError("published %s url is not under %s: %r" % (label, expected_dir, url))
+    if not ota.startswith("itms-services://?action=download-manifest&url="):
+        raise RuntimeError("published ota url has an unexpected form: %r" % ota)
+
+    latest_url = payload.get("latest_url", "")
     print("OTA=%s" % ota)
 
     with OUT.open("a", encoding="utf-8") as fh:
+        fh.write("published=true\n")
         fh.write("ota_url=%s\n" % ota)
-        fh.write("latest_url=%s\n" % latest)
+        fh.write("manifest_url=%s\n" % published_manifest)
+        fh.write("ipa_url=%s\n" % published_ipa)
+        fh.write("latest_url=%s\n" % latest_url)
+        fh.write("size=%d\n" % size)
+        fh.write("sha256=%s\n" % digest)
+        fh.write("latest_build=%s\n" % published_build)
+        fh.write("latest_version=%s\n" % published_version)
+        fh.write("latest_commit=%s\n" % published_commit)
         fh.write("upload_id=%s\n" % upload_id)
     return 0
 
