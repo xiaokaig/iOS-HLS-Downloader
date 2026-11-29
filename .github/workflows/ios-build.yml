@@ -2,7 +2,7 @@ name: iOS Signed Release
 
 on:
   push:
-    branches: [main, browser-rewrite]
+    branches: [main, browser-rewrite, fix/ts-remux-build239]
   workflow_dispatch:
 
 permissions:
