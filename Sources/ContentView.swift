@@ -135,6 +135,7 @@ struct ContentView: View {
     @StateObject private var tabManager = BrowserTabManager()
     @StateObject private var downloadQueue = DownloadQueueManager()
     @StateObject private var alistUploader = AListUploadManager()
+    @StateObject private var appUpdateService = AppUpdateService()
     private var browserController: BrowserController { tabManager.activeController }
     @State private var showingBrowserMenu = false
     @State private var showingDownloads = false
@@ -191,6 +192,9 @@ struct ContentView: View {
 
     // Direct download / quality picker
     @State private var directURL = ""
+    @AppStorage("lastPromptedUpdateBuild") private var lastPromptedUpdateBuild = 0
+    @State private var didCheckAppUpdateThisLaunch = false
+    @State private var showingAppUpdatePrompt = false
     @State private var pendingURL: URL?
     @State private var pendingCookies: [HTTPCookie] = []
     @State private var variants: [HLSVariant] = []
@@ -232,6 +236,17 @@ struct ContentView: View {
             }
             browserAddress = tabManager.activeTab.url
             AppDiagnostics.shared.log("APP", "ContentView appeared")
+            if !didCheckAppUpdateThisLaunch {
+                didCheckAppUpdateThisLaunch = true
+                Task {
+                    await appUpdateService.checkForUpdates()
+                    if appUpdateService.hasUpdate, let latest = appUpdateService.latest,
+                       lastPromptedUpdateBuild != latest.build {
+                        lastPromptedUpdateBuild = latest.build
+                        showingAppUpdatePrompt = true
+                    }
+                }
+            }
         }
         .onChange(of: tabManager.activeTabID) { _ in
             browserAddress = tabManager.activeTab.url
@@ -244,6 +259,14 @@ struct ContentView: View {
             variantPicker
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .alert("发现新版本", isPresented: $showingAppUpdatePrompt) {
+            Button("立即更新") { appUpdateService.openOTA() }
+            Button("稍后", role: .cancel) {}
+        } message: {
+            if let latest = appUpdateService.latest {
+                Text("HLS 下载器 \(latest.version)（构建 \(latest.build)）已发布。\n\(latest.releaseNotes)")
+            }
         }
         .alert("操作未完成", isPresented: Binding(
             get: { errorMessage != nil },
