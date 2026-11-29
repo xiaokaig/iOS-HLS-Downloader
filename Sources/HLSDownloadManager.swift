@@ -260,7 +260,7 @@ final class HLSDownloadManager: ObservableObject {
         try output.synchronize()
         try output.close()
         if timelineShaper.shiftedSegments > 0 {
-            AppDiagnostics.shared.log("HLSRemux", "时间线拉直：\(timelineShaper.shiftedSegments) 个分片平移了 PTS（最后一次 \(String(format: "%.2f", timelineShaper.lastShiftSeconds)) 秒）")
+            await AppDiagnostics.shared.log("HLSRemux", "时间线拉直：\(timelineShaper.shiftedSegments) 个分片平移了 PTS（最后一次 \(String(format: "%.2f", timelineShaper.lastShiftSeconds)) 秒）")
         }
         let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
         guard ((attributes[FileAttributeKey.size] as? NSNumber)?.int64Value ?? 0) > 0 else {
@@ -1081,7 +1081,7 @@ final class HLSDownloadManager: ObservableObject {
             throw NSError(domain: "HLSRemuxValidation", code: 2, userInfo: [NSLocalizedDescriptionKey: "视频轨道时长明显短于文件总时长（视频 \(Int(max(0, videoDuration))) 秒 / 文件 \(Int(max(0, assetDuration))) 秒\(expectedText)）"])
         }
         if !matchesContainer, matchesContent {
-            AppDiagnostics.shared.log("HLSRemux", "容器时长含广告缺口：视频 \(Int(videoDuration)) 秒 / 文件 \(Int(assetDuration)) 秒，按分片总时长 \(Int(expectedSeconds ?? 0)) 秒判定通过")
+            await AppDiagnostics.shared.log("HLSRemux", "容器时长含广告缺口：视频 \(Int(videoDuration)) 秒 / 文件 \(Int(assetDuration)) 秒，按分片总时长 \(Int(expectedSeconds ?? 0)) 秒判定通过")
         }
         if let sourceURL {
             // 源 TS 打不开是另一件事，不能让它把「输出 MP4 是否合格」的结论带偏：

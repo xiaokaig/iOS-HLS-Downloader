@@ -94,7 +94,7 @@ enum HLSPlaybackAdFilter {
         let removedCount = parsed.segments.filter(\.isAd).count
         let keptCount = parsed.segments.count - removedCount
         let keyCount = output.filter { $0.hasPrefix("#EXT-X-KEY:") }.count
-        AppDiagnostics.shared.log("ADFILTER", "过滤播放列表 保留 \(keptCount) 片 / 删除 \(removedCount) 片，KEY 行 \(keyCount) 条，headers \(headers.count) 项")
+        await AppDiagnostics.shared.log("ADFILTER", "过滤播放列表 保留 \(keptCount) 片 / 删除 \(removedCount) 片，KEY 行 \(keyCount) 条，headers \(headers.count) 项")
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("HLSFilteredPlaylists", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
