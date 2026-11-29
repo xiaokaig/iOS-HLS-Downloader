@@ -1005,7 +1005,7 @@ struct BrowserView: UIViewRepresentable {
                     AppDiagnostics.shared.log("ADBLOCK", "已拦截 window.open 弹窗 url=\(AppDiagnostics.safeURL(url))")
                     return
                 }
-                AppDiagnostics.shared.log("TAB", "window.open 已转入应用标签 url=\\(AppDiagnostics.safeURL(url))")
+                AppDiagnostics.shared.log("TAB", "window.open 已转入应用标签 url=\(AppDiagnostics.safeURL(url))")
                 onNewTab(url)
                 return
             }
