@@ -19,10 +19,24 @@ final class AppDiagnostics: ObservableObject {
     }()
 
     private init() {
-        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        fileURL = documents.appendingPathComponent("app-diagnostics.log")
-        if !FileManager.default.fileExists(atPath: fileURL.path) {
-            FileManager.default.createFile(atPath: fileURL.path, contents: nil)
+        let manager = FileManager.default
+        // 日志放 Application Support：以前写在 Documents 里，会被「已下载」当成本地文件列出来。
+        let support = manager.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Diagnostics", isDirectory: true)
+        try? manager.createDirectory(at: support, withIntermediateDirectories: true)
+        let target = support.appendingPathComponent("app-diagnostics.log")
+        let legacy = manager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("app-diagnostics.log")
+        if manager.fileExists(atPath: legacy.path) {
+            if manager.fileExists(atPath: target.path) {
+                try? manager.removeItem(at: legacy)
+            } else {
+                try? manager.moveItem(at: legacy, to: target)
+            }
+        }
+        fileURL = target
+        if !manager.fileExists(atPath: fileURL.path) {
+            manager.createFile(atPath: fileURL.path, contents: nil)
         }
         refresh()
         log("APP", "诊断日志启动")

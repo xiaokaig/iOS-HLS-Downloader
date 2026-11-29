@@ -2301,7 +2301,7 @@ struct ContentView: View {
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         )) ?? []
-        localFiles = urls.filter { !$0.hasDirectoryPath }
+        localFiles = urls.filter { !$0.hasDirectoryPath && $0.pathExtension.lowercased() != "log" }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
         let existing = Set(localFiles.map(\.absoluteString))
         library.reconcileDownloadHistory(existingFileURLs: existing)
