@@ -483,7 +483,7 @@ final class HLSDownloadManager: ObservableObject {
     }
 
     /// 直接把压缩样本从 TS 搬到 MP4，不重编码，也不经过 AVAssetExportSession。
-    private static func passthroughRemux(sourceURL: URL, destination: URL) async throws {
+    nonisolated private static func passthroughRemux(sourceURL: URL, destination: URL) async throws {
         let asset = AVURLAsset(url: sourceURL)
         let videoTracks = try await asset.loadTracks(withMediaType: .video)
         guard let videoTrack = videoTracks.first else {
@@ -524,7 +524,7 @@ final class HLSDownloadManager: ObservableObject {
         guard size > 0 else { throw remuxError("直通写出的 MP4 为空") }
     }
 
-    private static func pumpRemux(
+    nonisolated private static func pumpRemux(
         asset: AVAsset,
         videoTrack: AVAssetTrack,
         videoHint: CMFormatDescription?,
@@ -640,12 +640,12 @@ final class HLSDownloadManager: ObservableObject {
         }
     }
 
-    private static func remuxError(_ message: String) -> NSError {
+    nonisolated private static func remuxError(_ message: String) -> NSError {
         NSError(domain: "HLSRemuxReaderWriter", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
     }
 
     /// 供失败信息使用：把 codec/profile/分辨率/像素格式、采样率/声道压成一行。
-    private static func describeSource(_ url: URL) async -> String {
+    nonisolated private static func describeSource(_ url: URL) async -> String {
         let asset = AVURLAsset(url: url)
         var parts: [String] = []
         if let video = (try? await asset.loadTracks(withMediaType: .video))?.first,
@@ -659,7 +659,7 @@ final class HLSDownloadManager: ObservableObject {
         return parts.isEmpty ? "无法读取轨道信息" : parts.joined(separator: " + ")
     }
 
-    private static func describe(_ format: CMFormatDescription?) -> String {
+    nonisolated private static func describe(_ format: CMFormatDescription?) -> String {
         guard let format else { return "未知格式" }
         let code = fourCC(CMFormatDescriptionGetMediaSubType(format))
         switch CMFormatDescriptionGetMediaType(format) {
@@ -678,7 +678,7 @@ final class HLSDownloadManager: ObservableObject {
         }
     }
 
-    private static func describeVideoProfile(_ format: CMFormatDescription) -> String {
+    nonisolated private static func describeVideoProfile(_ format: CMFormatDescription) -> String {
         guard let extensions = CMFormatDescriptionGetExtensions(format) as? [String: Any] else { return "" }
         let profileKey = kCMFormatDescriptionExtension_ProfileLevel as String
         guard let level = extensions[profileKey] as? Int else { return "" }
@@ -699,7 +699,7 @@ final class HLSDownloadManager: ObservableObject {
         return parts.joined(separator: " ")
     }
 
-    private static func fourCC(_ value: FourCharCode) -> String {
+    nonisolated private static func fourCC(_ value: FourCharCode) -> String {
         let scalars = [24, 16, 8, 0].map { shift -> Character in
             let byte = UInt8((value >> UInt32(shift)) & 0xff)
             return (32...126).contains(byte) ? Character(UnicodeScalar(byte)) : "?"
