@@ -350,25 +350,42 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField("搜索或输入网址", text: Binding(
-                        get: { addressBarDisplayValue },
-                        set: { browserAddress = $0 }
-                    ))
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .submitLabel(.go)
-                        .focused($addressBarFocused)
-                        .onChange(of: addressBarFocused) { focused in
-                            if focused { browserAddress = currentPageURL?.absoluteString ?? browserAddress }
+                    ZStack(alignment: .leading) {
+                        TextField("搜索或输入网址", text: Binding(
+                            get: { addressBarDisplayValue },
+                            set: { browserAddress = $0 }
+                        ))
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .submitLabel(.go)
+                            .focused($addressBarFocused)
+                            .onChange(of: addressBarFocused) { focused in
+                                if focused { browserAddress = currentPageURL?.absoluteString ?? browserAddress }
+                            }
+                            .onSubmit {
+                                // Submitting ends the edit session, so subsequent navigation
+                                // callbacks may update the field again.
+                                addressBarFocused = false
+                                loadBrowserAddress()
+                            }
+                        // TextField 自己会吃掉长按（弹放大镜和选择菜单），未编辑时盖一层透明层接管：
+                        // 轻点进入编辑，长按直接复制当前网页地址。
+                        if !addressBarFocused {
+                            Color.clear
+                                .frame(maxWidth: .infinity, minHeight: 24)
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    browserAddress = currentPageURL?.absoluteString ?? browserAddress
+                                    addressBarFocused = true
+                                }
+                                .onLongPressGesture(minimumDuration: 0.55) {
+                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                    copyCurrentPageURL()
+                                }
                         }
-                        .onLongPressGesture(minimumDuration: 0.65) { copyCurrentPageURL() }
-                        .onSubmit {
-                            // Submitting ends the edit session, so subsequent navigation
-                            // callbacks may update the field again.
-                            addressBarFocused = false
-                            loadBrowserAddress()
-                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     if browserController.isLoading {
                         Button { browserController.stopLoading() } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
