@@ -385,9 +385,50 @@ final class HLSDownloadManager: ObservableObject {
             try await Self.validateRemuxedVideo(destination)
             return destination
         } catch {
+            let remuxError = error
             try? FileManager.default.removeItem(at: destination)
-            throw error
+            status = "无损封装失败，正在尝试 H.264/AAC MP4 转码…"
+            do {
+                let transcoded = try await transcodeTransportStream(sourceURL, destination: destination)
+                try await Self.validateRemuxedVideo(transcoded)
+                return transcoded
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                throw NSError(domain: "HLSRemuxFallback", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "无损封装失败：\(remuxError.localizedDescription)；MP4 转码也失败：\(error.localizedDescription)。原始 TS 已保留。"
+                ])
+            }
         }
+    }
+
+    private func transcodeTransportStream(_ sourceURL: URL, destination: URL) async throws -> URL {
+        let asset = AVURLAsset(url: sourceURL)
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetHighestQuality) else {
+            throw HLSDownloadError.invalidResponse
+        }
+        try? FileManager.default.removeItem(at: destination)
+        exporter.outputURL = destination
+        exporter.outputFileType = .mp4
+        exporter.shouldOptimizeForNetworkUse = true
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            exporter.exportAsynchronously {
+                switch exporter.status {
+                case .completed:
+                    continuation.resume(returning: ())
+                case .failed, .cancelled:
+                    continuation.resume(throwing: exporter.error ?? NSError(
+                        domain: "HLSRemuxTranscode", code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "MP4 转码失败"]
+                    ))
+                default:
+                    continuation.resume(throwing: NSError(
+                        domain: "HLSRemuxTranscode", code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "MP4 转码未正常完成"]
+                    ))
+                }
+            }
+        }
+        return destination
     }
 
     private static func splitTransportStream(_ sourceURL: URL, boundaries: [UInt64], into directory: URL) throws -> [URL] {
