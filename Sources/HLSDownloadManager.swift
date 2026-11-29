@@ -267,8 +267,6 @@ final class HLSDownloadManager: ObservableObject {
         let adSummary = stripMarkedAds && markedAdCount > 0 ? "（已跳过 \(markedAdCount) 个广告分片）" : ""
         if finalURL.pathExtension.lowercased() == "mp4" {
             status = "下载完成（MP4）\(adSummary)"
-        } else if finalURL.pathExtension.lowercased() == "mkv" {
-            status = "下载完成（MKV，原始 TS 已保留）\(adSummary)"
         } else if conversionWarning?.contains("时间线断点") == true {
             status = "下载完成（TS，保留原始时间线）\(adSummary)"
         } else if conversionWarning != nil {
@@ -375,7 +373,7 @@ final class HLSDownloadManager: ObservableObject {
             if boundaries.isEmpty {
                 let asset = AVURLAsset(url: sourceURL)
                 try await exportAssetToMP4(asset, destination: destination)
-                try await Self.validateRemuxedVideo(destination)
+                try await Self.validateRemuxedVideo(destination, sourceURL: sourceURL)
                 return destination
             }
 
@@ -393,7 +391,7 @@ final class HLSDownloadManager: ObservableObject {
                 let partMP4 = temporaryDirectory.appendingPathComponent("part-\(index + 1).mp4")
                 let asset = AVURLAsset(url: chunk)
                 try await exportAssetToMP4(asset, destination: partMP4)
-                try await Self.validateRemuxedVideo(partMP4)
+                try await Self.validateRemuxedVideo(partMP4, sourceURL: chunk)
                 chunkMP4s.append(partMP4)
             }
 
@@ -405,30 +403,17 @@ final class HLSDownloadManager: ObservableObject {
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
             let remuxError = error
             try? FileManager.default.removeItem(at: destination)
-            status = "无损封装失败，正在尝试 H.264/AAC MP4 转码…"
+            status = "AVFoundation 无损封装失败，正在尝试 H.264/AAC MP4 转码…"
             do {
                 let transcoded = try await transcodeTransportStream(sourceURL, destination: destination)
-                try await Self.validateRemuxedVideo(transcoded)
+                try await Self.validateRemuxedVideo(transcoded, sourceURL: sourceURL)
                 return transcoded
             } catch {
-                let mp4Error = error
+                let transcodeError = error
                 try? FileManager.default.removeItem(at: destination)
-                status = "MP4 转码失败，正在尝试 MKV 封装…"
-                let mkvDestination = destination.deletingPathExtension().appendingPathExtension("mkv")
-                try? FileManager.default.removeItem(at: mkvDestination)
-                do {
-                    let remuxer = VLCTSRemuxer()
-                    let mkv = try await remuxer.remux(source: sourceURL, destination: mkvDestination, mux: "matroska")
-                    let attributes = try FileManager.default.attributesOfItem(atPath: mkv.path)
-                    let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-                    guard size > 0 else { throw HLSDownloadError.emptyDownload }
-                    return mkv
-                } catch {
-                    try? FileManager.default.removeItem(at: mkvDestination)
-                    throw NSError(domain: "HLSRemuxFallback", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey: "MP4 无损封装失败：\(remuxError.localizedDescription)；MP4 转码失败：\(mp4Error.localizedDescription)；MKV 封装失败：\(error.localizedDescription)。原始 TS 已保留。"
-                    ])
-                }
+                throw NSError(domain: "HLSRemuxFallback", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "AVFoundation 无损 MP4 封装失败：\(remuxError.localizedDescription)；AVFoundation 转码也失败：\(transcodeError.localizedDescription)。原始 TS 已保留。"
+                ])
             }
         }
     }
@@ -602,7 +587,7 @@ final class HLSDownloadManager: ObservableObject {
         }
     }
 
-    private static func validateRemuxedVideo(_ url: URL) async throws {
+    private static func validateRemuxedVideo(_ url: URL, sourceURL: URL? = nil) async throws {
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.load(.tracks)
         guard let videoTrack = tracks.first(where: { $0.mediaType == .video }) else {
@@ -614,6 +599,22 @@ final class HLSDownloadManager: ObservableObject {
         guard assetDuration.isFinite, videoDuration.isFinite, assetDuration > 0,
               videoDuration >= assetDuration * 0.90 else {
             throw NSError(domain: "HLSRemuxValidation", code: 2, userInfo: [NSLocalizedDescriptionKey: "视频轨道时长明显短于文件总时长（视频 \(Int(max(0, videoDuration))) 秒 / 文件 \(Int(max(0, assetDuration))) 秒）"])
+        }
+        if let sourceURL {
+            let source = AVURLAsset(url: sourceURL)
+            let sourceAudioTracks = try await source.loadTracks(withMediaType: .audio)
+            if !sourceAudioTracks.isEmpty {
+                let outputAudioTracks = try await asset.loadTracks(withMediaType: .audio)
+                guard let audioTrack = outputAudioTracks.first else {
+                    throw NSError(domain: "HLSRemuxValidation", code: 7, userInfo: [NSLocalizedDescriptionKey: "原始 TS 含音频，但 MP4 输出缺少音频轨道"])
+                }
+                let audioRange = try await audioTrack.load(.timeRange)
+                let audioDuration = CMTimeGetSeconds(audioRange.duration)
+                guard audioDuration.isFinite, audioDuration > 0,
+                      audioDuration >= assetDuration * 0.80 else {
+                    throw NSError(domain: "HLSRemuxValidation", code: 8, userInfo: [NSLocalizedDescriptionKey: "MP4 音频轨道时长异常或明显不完整"])
+                }
+            }
         }
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(
