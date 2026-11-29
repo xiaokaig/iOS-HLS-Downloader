@@ -78,7 +78,10 @@ struct TVBoxSourceView: View {
                                         } label: {
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(entry.title)
-                                                Text(entry.url).font(.caption2).lineLimit(1)
+                                                Text(historySubtitle(entry))
+                                                    .font(.caption2)
+                                                    .truncationMode(.middle)
+                                                    .lineLimit(1)
                                             }
                                         }
                                     }
@@ -88,7 +91,7 @@ struct TVBoxSourceView: View {
                                         Button(role: .destructive) {
                                             removeHistoryEntry(entry.id)
                                         } label: {
-                                            Label("删除：\(entry.title)", systemImage: "trash")
+                                            Label("删除：\(entry.title) · \(addressSummary(entry.url))", systemImage: "trash")
                                         }
                                     }
                                 }
@@ -101,6 +104,18 @@ struct TVBoxSourceView: View {
                                 .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                         }
                         .accessibilityLabel("历史影视源")
+                    }
+
+                    if !sourceAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "link").font(.caption2)
+                            Text(addressSummary(sourceAddress))
+                                .font(.caption2)
+                                .truncationMode(.middle)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .foregroundStyle(.secondary)
                     }
 
                     Button {
@@ -351,6 +366,23 @@ struct TVBoxSourceView: View {
         } catch {
             statusMessage = "读取失败：\(error.localizedDescription)"
         }
+    }
+
+    /// 同域名下常有多个源，历史里只显示 scheme 剥离后的 域名/路径，且中间截断，保证末尾文件名可见。
+    private func historySubtitle(_ entry: TVBoxSourceHistoryEntry) -> String {
+        addressSummary(entry.url)
+    }
+
+    private func addressSummary(_ raw: String) -> String {
+        guard let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else { return raw }
+        var text = url.host ?? raw
+        let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !path.isEmpty {
+            text += "/" + path
+        } else if let query = url.query, !query.isEmpty {
+            text += "?" + query
+        }
+        return text
     }
 
     private func saveHistory(url: String, title: String) {

@@ -38,6 +38,8 @@ final class HLSDownloadManager: ObservableObject {
 
     private var keyCache: [URL: Data] = [:]
     private var lastTaskDirectory: URL?
+    /// 本次下载保留分片的时长总和；广告被摘掉后 MP4 容器时长会虚长，用它来判定封装是否完整。
+    private var expectedContentSeconds: Double?
 
     func inspectPlaylist(_ url: URL, cookies: [HTTPCookie] = []) async throws -> HLSInspection {
         status = "解析播放列表…"
@@ -189,6 +191,9 @@ final class HLSDownloadManager: ObservableObject {
         status = "后台按顺序组装视频…"
         var lastMap: HLSMap?
         var discontinuityOffsets: [UInt64] = []
+        // 逐片把 PTS 拉直：源站剪掉内容/我们摘掉广告后，正文的时间戳会凭空跳一大段，
+        // 这种洞会让 VLC 封出「容器 189 秒、视频 82 秒」的坏 MP4。
+        let timelineShaper = TSTimelineShaper()
         for (index, segment) in downloadSegments.enumerated() {
             try Task.checkCancellation()
             if let map = segment.map, map != lastMap {
@@ -226,7 +231,8 @@ final class HLSDownloadManager: ObservableObject {
                 segmentKeyData = try await fetchKey(key, cookies: cookies)
                 segmentIV = key.iv ?? Self.sequenceIV(segment.sequence)
             }
-            if !hasMap, index > 0, segment.startsDiscontinuity {
+            // 时间线已经被拉直，就不再把断点交给分段转封装，省一次全片重写。
+            if !hasMap, index > 0, segment.startsDiscontinuity, timelineShaper.shiftedSegments == 0 {
                 discontinuityOffsets.append(output.offsetInFile)
             }
             try await Task.detached(priority: .utility) {
@@ -240,14 +246,22 @@ final class HLSDownloadManager: ObservableObject {
                 } else {
                     clear = try Self.readDownloadedBytes(item, range: segment.byteRange)
                 }
-                try Self.checkSegmentPayload(clear, sequence: segment.sequence, expectsTransportStream: !hasMap)
-                try output.write(contentsOf: clear)
+                let expectsTransportStream = !hasMap
+                try Self.checkSegmentPayload(clear, sequence: segment.sequence, expectsTransportStream: expectsTransportStream)
+                var payload = clear
+                if expectsTransportStream {
+                    _ = timelineShaper.shape(&payload, duration: segment.duration)
+                }
+                try output.write(contentsOf: payload)
             }.value
             progress = 0.75 + Double(index + 1) / Double(total) * 0.25
         }
 
         try output.synchronize()
         try output.close()
+        if timelineShaper.shiftedSegments > 0 {
+            AppDiagnostics.shared.log("HLSRemux", "时间线拉直：\(timelineShaper.shiftedSegments) 个分片平移了 PTS（最后一次 \(String(format: "%.2f", timelineShaper.lastShiftSeconds)) 秒）")
+        }
         let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
         guard ((attributes[FileAttributeKey.size] as? NSNumber)?.int64Value ?? 0) > 0 else {
             try? FileManager.default.removeItem(at: destination)
@@ -266,8 +280,13 @@ final class HLSDownloadManager: ObservableObject {
             status = hasDiscontinuity
                 ? "检测到 HLS 时间线断点\(breakText)，正在尝试 MP4 转封装并加强校验…"
                 : "正在尝试 MP4 转封装…"
+            expectedContentSeconds = downloadSegments.reduce(0.0) { $0 + max(0, $1.duration) }
             do {
-                finalURL = try await remuxTransportStream(destination, discontinuityOffsets: discontinuityOffsets)
+                finalURL = try await remuxTransportStream(
+                    destination,
+                    discontinuityOffsets: discontinuityOffsets,
+                    expectedSeconds: expectedContentSeconds
+                )
             } catch {
                 // 取消（后台时间到期、用户暂停）不是“转换失败”，往上抛让队列按暂停处理，
                 // 否则用户看到的是一句假的“转换失败、已保留 TS”。
@@ -301,7 +320,8 @@ final class HLSDownloadManager: ObservableObject {
               FileManager.default.fileExists(atPath: sourceURL.path) else {
             throw HLSDownloadError.invalidResponse
         }
-        let result = try await remuxTransportStream(sourceURL, discontinuityOffsets: [])
+        expectedContentSeconds = nil
+        let result = try await remuxTransportStream(sourceURL, discontinuityOffsets: [], expectedSeconds: nil)
         outputURL = result
         return result
     }
@@ -380,7 +400,7 @@ final class HLSDownloadManager: ObservableObject {
         throw lastError
     }
 
-    private func remuxTransportStream(_ sourceURL: URL, discontinuityOffsets: [UInt64]) async throws -> URL {
+    private func remuxTransportStream(_ sourceURL: URL, discontinuityOffsets: [UInt64], expectedSeconds: Double?) async throws -> URL {
         var destination = sourceURL.deletingPathExtension().appendingPathExtension("mp4")
         if FileManager.default.fileExists(atPath: destination.path) {
             let stem = sourceURL.deletingPathExtension().lastPathComponent
@@ -391,8 +411,8 @@ final class HLSDownloadManager: ObservableObject {
             let boundaries = Array(Set(discontinuityOffsets)).sorted()
             if boundaries.isEmpty {
                 let asset = AVURLAsset(url: sourceURL)
-                try await exportAssetToMP4(asset, destination: destination)
-                try await Self.validateRemuxedVideo(destination, sourceURL: sourceURL)
+                try await exportAssetToMP4(asset, destination: destination, expectedSeconds: expectedSeconds)
+                try await Self.validateRemuxedVideo(destination, sourceURL: sourceURL, expectedSeconds: expectedSeconds)
                 return destination
             }
 
@@ -409,14 +429,14 @@ final class HLSDownloadManager: ObservableObject {
                 status = "分段转封装：\(index + 1)/\(chunks.count)"
                 let partMP4 = temporaryDirectory.appendingPathComponent("part-\(index + 1).mp4")
                 let asset = AVURLAsset(url: chunk)
-                try await exportAssetToMP4(asset, destination: partMP4)
-                try await Self.validateRemuxedVideo(partMP4, sourceURL: chunk)
+                try await exportAssetToMP4(asset, destination: partMP4, expectedSeconds: nil)
+                try await Self.validateRemuxedVideo(partMP4, sourceURL: chunk, expectedSeconds: nil)
                 chunkMP4s.append(partMP4)
             }
 
             status = "正在合并 MP4 时间线…"
             try await Self.mergeMP4Segments(chunkMP4s, destination: destination)
-            try await Self.validateRemuxedVideo(destination, sourceURL: sourceURL)
+            try await Self.validateRemuxedVideo(destination, sourceURL: sourceURL, expectedSeconds: expectedSeconds)
             return destination
         } catch {
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
@@ -425,7 +445,7 @@ final class HLSDownloadManager: ObservableObject {
             status = "AVFoundation 无损封装失败，正在尝试 H.264/AAC MP4 转码…"
             do {
                 let transcoded = try await transcodeTransportStream(sourceURL, destination: destination)
-                try await Self.validateRemuxedVideo(transcoded, sourceURL: sourceURL)
+                try await Self.validateRemuxedVideo(transcoded, sourceURL: sourceURL, expectedSeconds: expectedSeconds)
                 return transcoded
             } catch {
                 let transcodeError = error
@@ -439,7 +459,7 @@ final class HLSDownloadManager: ObservableObject {
         }
     }
 
-    private func exportAssetToMP4(_ asset: AVAsset, destination: URL) async throws {
+    private func exportAssetToMP4(_ asset: AVAsset, destination: URL, expectedSeconds: Double? = nil) async throws {
         var errors: [String] = []
         // 先试 AVAssetReader + AVAssetWriter 直通：不经过导出会话，
         // 能绕开导出会话对该 TS 的拒绝（-11800，连 Passthrough 预设都不可用）。
@@ -464,7 +484,7 @@ final class HLSDownloadManager: ObservableObject {
                 var validationError: Error?
                 for attempt in 0..<8 {
                     do {
-                        try await Self.validateRemuxedVideo(staged)
+                        try await Self.validateRemuxedVideo(staged, expectedSeconds: expectedSeconds)
                         validationError = nil
                         break
                     } catch {
@@ -1037,7 +1057,7 @@ final class HLSDownloadManager: ObservableObject {
         }
     }
 
-    private static func validateRemuxedVideo(_ url: URL, sourceURL: URL? = nil) async throws {
+    private static func validateRemuxedVideo(_ url: URL, sourceURL: URL? = nil, expectedSeconds: Double? = nil) async throws {
         let asset = AVURLAsset(url: url)
         let tracks = try await asset.load(.tracks)
         guard let videoTrack = tracks.first(where: { $0.mediaType == .video }) else {
@@ -1046,9 +1066,22 @@ final class HLSDownloadManager: ObservableObject {
         let assetDuration = CMTimeGetSeconds(try await asset.load(.duration))
         let videoRange = try await videoTrack.load(.timeRange)
         let videoDuration = CMTimeGetSeconds(videoRange.duration)
-        guard assetDuration.isFinite, videoDuration.isFinite, assetDuration > 0,
-              videoDuration >= assetDuration * 0.90 else {
-            throw NSError(domain: "HLSRemuxValidation", code: 2, userInfo: [NSLocalizedDescriptionKey: "视频轨道时长明显短于文件总时长（视频 \(Int(max(0, videoDuration))) 秒 / 文件 \(Int(max(0, assetDuration))) 秒）"])
+        // 广告分片被摘掉以后，正文的 PTS 会在中间空出一大段，MP4 容器时长按时间轴算
+        // 就会虚长（例如视频 82 秒 / 文件 189 秒），这并不是索引损坏。
+        // 下载时我们知道保留分片的时长总和，用它对得上就算封装完整。
+        let matchesContainer = assetDuration.isFinite && videoDuration >= assetDuration * 0.90
+        var matchesContent = false
+        if let expectedSeconds, expectedSeconds > 1 {
+            let tolerance = max(5, expectedSeconds * 0.15)
+            matchesContent = abs(videoDuration - expectedSeconds) <= tolerance
+        }
+        guard assetDuration.isFinite, videoDuration.isFinite, videoDuration > 0,
+              matchesContainer || matchesContent else {
+            let expectedText = expectedSeconds.map { "，分片总时长 \(Int($0)) 秒" } ?? ""
+            throw NSError(domain: "HLSRemuxValidation", code: 2, userInfo: [NSLocalizedDescriptionKey: "视频轨道时长明显短于文件总时长（视频 \(Int(max(0, videoDuration))) 秒 / 文件 \(Int(max(0, assetDuration))) 秒\(expectedText)）"])
+        }
+        if !matchesContainer, matchesContent {
+            AppDiagnostics.shared.log("HLSRemux", "容器时长含广告缺口：视频 \(Int(videoDuration)) 秒 / 文件 \(Int(assetDuration)) 秒，按分片总时长 \(Int(expectedSeconds ?? 0)) 秒判定通过")
         }
         if let sourceURL {
             // 源 TS 打不开是另一件事，不能让它把「输出 MP4 是否合格」的结论带偏：

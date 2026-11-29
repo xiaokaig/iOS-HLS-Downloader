@@ -142,9 +142,31 @@ enum TVBoxSourceError: LocalizedError {
 }
 
 enum TVBoxSourceParser {
+    /// 有些源文件在 JSON 前写了 // 说明行或 /* */ 注释，严格 JSON 解析会直接失败。
+    static func jsonPayload(from data: Data) -> Data? {
+        guard var text = String(data: data, encoding: .utf8) else { return nil }
+        text = text.replacingOccurrences(of: "\u{FEFF}", with: "")
+        if text.contains("//") || text.contains("/*") {
+            let kept = text.components(separatedBy: .newlines).filter { line in
+                !line.trimmingCharacters(in: .whitespaces).hasPrefix("//")
+            }
+            text = kept.joined(separator: "\n")
+            if text.components(separatedBy: .newlines).contains(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("/*") }) {
+                while let start = text.range(of: "/*"),
+                      let end = text.range(of: "*/", range: start.upperBound..<text.endIndex) {
+                    text.removeSubrange(start.lowerBound..<end.upperBound)
+                }
+            }
+        }
+        let candidates = [text.firstIndex(of: "{"), text.firstIndex(of: "[")].compactMap { $0 }
+        guard let first = candidates.min() else { return nil }
+        return String(text[first...]).data(using: .utf8)
+    }
+
     static func parse(_ data: Data, baseURL: URL) throws -> TVBoxParsedSource {
         guard data.count <= 10 * 1024 * 1024 else { throw TVBoxSourceError.responseTooLarge }
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let payload = jsonPayload(from: data),
+              let root = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] else {
             throw TVBoxSourceError.invalidJSON
         }
         guard let rawSites = root["sites"] as? [[String: Any]] else {

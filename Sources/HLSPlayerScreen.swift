@@ -103,6 +103,7 @@ struct HLSPlayerScreen: View {
     @State private var adFilterFailedSourceURL: URL?
     @State private var adFilterTask: Task<Void, Never>?
     @State private var isPreparingFilteredPlaylist = false
+    @State private var filteredPlaybackWatchdog: Task<Void, Never>?
     @State private var vlcIsPlaying = true
     @State private var vlcSeekRequest: Double?
     @State private var player: AVPlayer?
@@ -313,6 +314,8 @@ struct HLSPlayerScreen: View {
             timeControlObservation = nil
             hideControlsTask?.cancel()
             adFilterTask?.cancel()
+            filteredPlaybackWatchdog?.cancel()
+            filteredPlaybackWatchdog = nil
             savePlaybackProgress()
             if let periodicTimeObserver, let player { player.removeTimeObserver(periodicTimeObserver) }
             periodicTimeObserver = nil
@@ -769,9 +772,34 @@ struct HLSPlayerScreen: View {
             asset = AVURLAsset(url: currentURL, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
         }
         let item = AVPlayerItem(asset: asset)
+        // 过滤后的播放列表是本地文件，某些源（AES-128 密钥在远端）AVPlayer 会一直停在
+        // unknown 不给 failed，这里兜底：12 秒还不 ready 就退回原始列表，绝不无限转圈。
+        filteredPlaybackWatchdog?.cancel()
+        if let activePlayback,
+           filteredPlaylistSourceURL == activePlayback.url,
+           filteredPlaylistURL != nil {
+            filteredPlaybackWatchdog = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                guard !Task.isCancelled else { return }
+                let current = activePlayback.url
+                guard filteredPlaylistSourceURL == current,
+                      playerItemStatus != .readyToPlay else { return }
+                AppDiagnostics.shared.log("TVBOX", "过滤后播放列表 12 秒未就绪（status=\(playerItemStatus.rawValue)），回退原始列表")
+                adFilterFailedSourceURL = current
+                if let stale = filteredPlaylistURL { try? FileManager.default.removeItem(at: stale) }
+                filteredPlaylistURL = nil
+                filteredPlaylistSourceURL = nil
+                playerErrorMessage = nil
+                configureAVPlayer()
+            }
+        }
         itemObservation = item.observe(\.status, options: [.initial, .new]) { observed, _ in
             DispatchQueue.main.async {
                 playerItemStatus = observed.status
+                if observed.status == .readyToPlay || observed.status == .failed {
+                    filteredPlaybackWatchdog?.cancel()
+                    filteredPlaybackWatchdog = nil
+                }
                 if observed.status == .readyToPlay {
                     let duration = observed.duration.seconds
                     if duration.isFinite { lastKnownPlaybackDuration = duration }
