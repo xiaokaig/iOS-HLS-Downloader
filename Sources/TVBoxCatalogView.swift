@@ -96,6 +96,7 @@ struct TVBoxCatalogView: View {
                             if hasSearched { Task { await search(page: max(1, page - 1)) } }
                             else { Task { await loadCatalog(categoryID: selectedCategoryID, page: max(1, page - 1)) } }
                         }
+                        .buttonStyle(.borderless)
                         .disabled(page <= 1 || isSearching || isLoadingCatalog)
                         Spacer()
                         Text("第 \(page) 页").font(.caption).foregroundStyle(.secondary)
@@ -104,6 +105,7 @@ struct TVBoxCatalogView: View {
                             if hasSearched { Task { await search(page: page + 1) } }
                             else { Task { await loadCatalog(categoryID: selectedCategoryID, page: page + 1) } }
                         }
+                        .buttonStyle(.borderless)
                         .disabled(visibleVideos.count < 10 || isSearching || isLoadingCatalog)
                     }
                 }
