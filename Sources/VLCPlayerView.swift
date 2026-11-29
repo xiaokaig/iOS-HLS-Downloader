@@ -108,47 +108,73 @@ struct VLCPlayerView: UIViewRepresentable {
     }
 }
 
+/// 用 MobileVLCKit 自己的 demuxer + muxer 把 TS 落地成 MP4。
+/// AVFoundation 在 iOS 26 上直接打不开这类 TS（loadTracks 就抛 Cannot Open），
+/// 而同一个文件 VLC 能播，所以这条路上让 VLC 自己完成解复用和封装。
 @MainActor
 final class VLCTSRemuxer: NSObject, VLCMediaPlayerDelegate {
     private let player = VLCMediaPlayer()
     private var continuation: CheckedContinuation<URL, Error>?
     private var destination: URL?
+    private var finished = false
 
-    func remux(source: URL, destination: URL, mux: String = "mp4") async throws -> URL {
+    func remux(source: URL, destination: URL, mux: String = "mp4", timeout: TimeInterval = 900) async throws -> URL {
         self.destination = destination
+        self.finished = false
+        try? FileManager.default.removeItem(at: destination)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
+            Task { @MainActor in
+                guard let self, !self.finished else { return }
+                self.finish(.failure(NSError(domain: "VLCRemux", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "VLC 封装超时：\(Int(timeout)) 秒内没有跑完"
+                ])))
+                self.player.stop()
+            }
+        }
         return try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             player.delegate = self
             let media = VLCMedia(url: source)
-            media.addOptions(["sout": "#standard{access=file,mux=\(mux),dst=\(destination.path)}", "sout-keep": NSNull()])
+            media.addOption(":sout=#standard{access=file,mux=\(mux),dst=\(destination.path)}")
+            media.addOption(":sout-keep")
+            media.addOption(":no-video-title-show")
             player.media = media
             player.play()
         }
     }
 
     func mediaPlayerStateChanged(_ notification: Notification!) {
+        guard !finished else { return }
         switch player.state {
         case .ended:
-            player.stop()
             guard let destination,
                   let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber,
                   size.int64Value > 0 else {
-                finish(.failure(NSError(domain: "VLCRemux", code: 2, userInfo: [NSLocalizedDescriptionKey: "VLC 未生成有效封装文件"])))
+                finish(.failure(NSError(domain: "VLCRemux", code: 2, userInfo: [
+                    NSLocalizedDescriptionKey: "VLC 没有写出有效文件：sout 模块可能没有编进这个 MobileVLCKit"
+                ])))
+                player.stop()
                 return
             }
             finish(.success(destination))
-        case .error:
             player.stop()
-            finish(.failure(NSError(domain: "VLCRemux", code: 1, userInfo: [NSLocalizedDescriptionKey: "当前 TS 音视频流无法无损封装为 MP4"])))
-        default: break
+        case .error:
+            finish(.failure(NSError(domain: "VLCRemux", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "VLC 播不开这个 TS，sout 封装失败"
+            ])))
+            player.stop()
+        default:
+            break
         }
     }
 
     private func finish(_ result: Result<URL, Error>) {
-        guard let continuation else { return }
+        guard !finished, let continuation else { return }
+        finished = true
         self.continuation = nil
         player.delegate = nil
         continuation.resume(with: result)
     }
+
     deinit { player.stop() }
 }

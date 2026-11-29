@@ -412,8 +412,9 @@ final class HLSDownloadManager: ObservableObject {
                 let transcodeError = error
                 try? FileManager.default.removeItem(at: destination)
                 let summary = await Self.describeSource(sourceURL)
+                let audit = Self.auditTransportStream(sourceURL)
                 throw NSError(domain: "HLSRemuxFallback", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "AVFoundation 无损 MP4 封装失败：\(remuxError.localizedDescription)；AVFoundation 转码也失败：\(transcodeError.localizedDescription)。源流：\(summary)。原始 TS 已保留。"
+                    NSLocalizedDescriptionKey: "AVFoundation 无损 MP4 封装失败：\(Self.detail(of: remuxError))；AVFoundation 转码也失败：\(Self.detail(of: transcodeError))。源流：\(summary)。文件：\(audit)。原始 TS 已保留。"
                 ])
             }
         }
@@ -429,8 +430,25 @@ final class HLSDownloadManager: ObservableObject {
                 return
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                errors.append("reader/writer 直通: \(error.localizedDescription)")
+                errors.append("reader/writer 直通: \(Self.detail(of: error))")
                 try? FileManager.default.removeItem(at: destination)
+            }
+
+            // AVFoundation 连轨道都读不出来时（loadTracks 抛 Cannot Open），
+            // 换成 VLC 自己的 demuxer/muxer 封装——同一个文件 VLC 能播就能封。
+            let staged = FileManager.default.temporaryDirectory
+                .appendingPathComponent("VLCRemux-\(UUID().uuidString).mp4")
+            let vlcRemuxer = VLCTSRemuxer()
+            do {
+                _ = try await vlcRemuxer.remux(source: urlAsset.url, destination: staged, timeout: 900)
+                try await Self.validateRemuxedVideo(staged)
+                try? FileManager.default.removeItem(at: destination)
+                try FileManager.default.moveItem(at: staged, to: destination)
+                return
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                errors.append("VLC 直封: \(Self.detail(of: error))")
+                try? FileManager.default.removeItem(at: staged)
             }
         }
 
@@ -642,6 +660,41 @@ final class HLSDownloadManager: ObservableObject {
 
     nonisolated private static func remuxError(_ message: String) -> NSError {
         NSError(domain: "HLSRemuxReaderWriter", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    /// 失败信息里只写 localizedDescription 没法定位，把 domain/code 和底层错误一起带上。
+    nonisolated private static func detail(of error: Error) -> String {
+        let ns = error as NSError
+        var text = "\(ns.domain) code=\(ns.code): \(ns.localizedDescription)"
+        if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError {
+            text += "；底层 \(underlying.domain) code=\(underlying.code): \(underlying.localizedDescription)"
+        }
+        return text
+    }
+
+    /// 只读文件头和长度，用来判断写出来的 TS 本身是不是对齐的。
+    nonisolated private static func auditTransportStream(_ url: URL) -> String {
+        let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return "\(size) B，打不开"
+        }
+        defer { try? handle.close() }
+        let head: Data
+        do {
+            head = try handle.read(upToCount: 188 * 4) ?? Data()
+        } catch {
+            head = Data()
+        }
+        let firstByte = head.first.map { String(format: "0x%02X", $0) } ?? "空"
+        var pids: [String] = []
+        var index = 0
+        while index < 3, (index + 1) * 188 <= head.count {
+            let base = index * 188
+            let pid = (UInt16(head[base + 1] & 0x1f) << 8) | UInt16(head[base + 2])
+            pids.append(String(format: "0x%04X", pid))
+            index += 1
+        }
+        return "\(size) B，188 整除余 \(size % 188)，首字节 \(firstByte)，前三个 PID \(pids.joined(separator: ","))"
     }
 
     /// 供失败信息使用：把 codec/profile/分辨率/像素格式、采样率/声道压成一行。
