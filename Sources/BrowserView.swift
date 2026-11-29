@@ -412,13 +412,18 @@ struct BrowserView: UIViewRepresentable {
           get() { return current || "about:blank"; },
           set(value) { current = String(value); if (current !== "about:blank") post(current); }
         });
+        locationProxy.assign = value => { current = String(value); post(current); };
+        locationProxy.replace = value => { current = String(value); post(current); };
         const child = {
           closed: false,
           focus() {},
           blur() {},
-          close() { this.closed = true; },
-          location: locationProxy
+          close() { this.closed = true; }
         };
+        Object.defineProperty(child, "location", {
+          get() { return locationProxy; },
+          set(value) { current = String(value); if (current !== "about:blank") post(current); }
+        });
         if (url && String(url) !== "about:blank") {
           current = String(url);
           post(current);
