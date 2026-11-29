@@ -447,16 +447,30 @@ jobs:
             BODY="版本 $APP_VERSION (build $APP_BUILD) 已构建，但发布校验未通过（publish=$PUBLISH_OUTCOME verify=$VERIFY_OUTCOME verified=$VERIFIED）。点击查看日志。"
             OPEN_URL="$RUN_URL"
           fi
-          ENCODED_TITLE="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$TITLE")"
-          ENCODED_BODY="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$BODY")"
-          ENCODED_URL="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$OPEN_URL")"
+          # 走 POST /push 的 JSON 体：发布成功那条正文带发布说明，塞进 URL 路径太长，
+          # Bark 会直接拒掉或截断 —— 这也是"构建失败（短正文）能收到、发布成功（长正文）收不到"的一个成因。
+          PAYLOAD="$RUNNER_TEMP/bark.json"
+          python3 - "$TITLE" "$BODY" "$OPEN_URL" > "$PAYLOAD" <<'PYEOF'
+          import json, os, sys
+          title, body, url = sys.argv[1], sys.argv[2], sys.argv[3]
+          print(json.dumps({
+              "device_key": os.environ["BARK_KEY"],
+              "title": title,
+              "body": body[:1800],
+              "url": url,
+              "group": "HLS",
+              "icon": "",
+          }, ensure_ascii=False))
+          PYEOF
           # 发了就打印 HTTP 码；失败重试 3 次，避免 DNS 抖动让通知静默丢失。
           # 通知失败不影响构建结论，但会在日志里标一条 warning。
           send_notification() {
             curl --fail --silent --show-error \
               --connect-timeout 8 --max-time 20 \
               -o /dev/null -w 'Bark HTTP %{http_code}\n' \
-              "https://api.day.app/$BARK_KEY/$ENCODED_TITLE/$ENCODED_BODY?url=$ENCODED_URL"
+              -H 'Content-Type: application/json; charset=utf-8' \
+              --data-binary @"$PAYLOAD" \
+              "https://api.day.app/push"
           }
           delivered=0
           for attempt in 1 2 3; do
