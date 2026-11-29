@@ -328,9 +328,20 @@ final class HLSDownloadManager: ObservableObject {
         let statusFile = cachedStatusURL(index: index, directory: directory)
         if FileManager.default.fileExists(atPath: destination.path),
            let raw = try? String(contentsOf: statusFile, encoding: .utf8),
-           let status = Int(raw) {
-            return (index, status)
+           let status = Int(raw),
+           (200..<300).contains(status),
+           let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value,
+           size > 0 {
+            let validRange: Bool
+            if let range = segment.byteRange {
+                if status == 206 { validRange = size == range.length }
+                else if status == 200 { validRange = size >= range.offset + range.length }
+                else { validRange = false }
+            } else { validRange = true }
+            if validRange { return (index, status) }
         }
+        try? FileManager.default.removeItem(at: destination)
+        try? FileManager.default.removeItem(at: statusFile)
 
         var lastError: Error = HLSDownloadError.invalidResponse
         for attempt in 1...3 {
@@ -362,10 +373,10 @@ final class HLSDownloadManager: ObservableObject {
         do {
             let boundaries = Array(Set(discontinuityOffsets)).sorted()
             if boundaries.isEmpty {
-                let remuxer = VLCTSRemuxer()
-                let result = try await remuxer.remux(source: sourceURL, destination: destination)
-                try await Self.validateRemuxedVideo(result)
-                return result
+                let asset = AVURLAsset(url: sourceURL)
+                try await exportAssetToMP4(asset, destination: destination)
+                try await Self.validateRemuxedVideo(destination)
+                return destination
             }
 
             status = "检测到时间线断点，正在分段转封装…"
@@ -380,10 +391,10 @@ final class HLSDownloadManager: ObservableObject {
                 try Task.checkCancellation()
                 status = "分段转封装：\(index + 1)/\(chunks.count)"
                 let partMP4 = temporaryDirectory.appendingPathComponent("part-\(index + 1).mp4")
-                let remuxer = VLCTSRemuxer()
-                let converted = try await remuxer.remux(source: chunk, destination: partMP4)
-                try await Self.validateRemuxedVideo(converted)
-                chunkMP4s.append(converted)
+                let asset = AVURLAsset(url: chunk)
+                try await exportAssetToMP4(asset, destination: partMP4)
+                try await Self.validateRemuxedVideo(partMP4)
+                chunkMP4s.append(partMP4)
             }
 
             status = "正在合并 MP4 时间线…"
@@ -420,6 +431,51 @@ final class HLSDownloadManager: ObservableObject {
                 }
             }
         }
+    }
+
+    private func exportAssetToMP4(_ asset: AVAsset, destination: URL) async throws {
+        let compatible = AVAssetExportSession.exportPresets(compatibleWith: asset)
+        let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality, AVAssetExportPresetMediumQuality]
+            .filter { compatible.contains($0) }
+        guard !presets.isEmpty else { throw HLSDownloadError.invalidResponse }
+        var errors: [String] = []
+        for preset in presets {
+            try Task.checkCancellation()
+            try? FileManager.default.removeItem(at: destination)
+            guard let exporter = AVAssetExportSession(asset: asset, presetName: preset),
+                  exporter.supportedFileTypes.contains(.mp4) else {
+                errors.append("\(preset): MP4 export unsupported")
+                continue
+            }
+            exporter.outputURL = destination
+            exporter.outputFileType = .mp4
+            exporter.shouldOptimizeForNetworkUse = true
+            do {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    exporter.exportAsynchronously {
+                        switch exporter.status {
+                        case .completed: continuation.resume(returning: ())
+                        case .failed, .cancelled:
+                            let e = exporter.error as NSError?
+                            let detail = e.map { "\($0.domain) code=\($0.code): \($0.localizedDescription)" } ?? "no underlying error"
+                            continuation.resume(throwing: NSError(domain: "HLSRemuxExporter", code: e?.code ?? 1,
+                                userInfo: [NSLocalizedDescriptionKey: "\(preset) failed status=\(exporter.status.rawValue): \(detail)"]))
+                        default:
+                            continuation.resume(throwing: NSError(domain: "HLSRemuxExporter", code: 2,
+                                userInfo: [NSLocalizedDescriptionKey: "Unexpected export status \(exporter.status.rawValue)"]))
+                        }
+                    }
+                }
+                let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
+                guard size > 0 else { throw HLSDownloadError.emptyDownload }
+                return
+            } catch {
+                errors.append("\(preset): \(error.localizedDescription)")
+                try? FileManager.default.removeItem(at: destination)
+            }
+        }
+        throw NSError(domain: "HLSRemuxExporter", code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "AVFoundation MP4 export failed: " + errors.joined(separator: " | ")])
     }
 
     private func transcodeTransportStream(_ sourceURL: URL, destination: URL) async throws -> URL {
