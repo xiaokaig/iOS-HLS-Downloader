@@ -232,19 +232,9 @@ jobs:
           echo "STAGE=通过 Tailscale 推送 IPA 到 Debian 接收服务" >> "$GITHUB_ENV"
           python3 scripts/publish_alist.py
 
-      - name: Remove old unsigned GitHub IPA artifacts
-        if: success()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/artifacts" --jq '.artifacts[] | select(.name == "HLSDownloader-unsigned-ipa") | .id' |
-          while read -r artifact_id; do
-            [ -z "$artifact_id" ] || gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id"
-          done
-
       - name: Send Bark notification
         if: always()
+        continue-on-error: true
         env:
           BARK_KEY: ${{ secrets.BARK_KEY }}
           JOB_STATUS: ${{ job.status }}
@@ -267,7 +257,10 @@ jobs:
           ENCODED_TITLE="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$TITLE")"
           ENCODED_BODY="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$BODY")"
           ENCODED_URL="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$OPEN_URL")"
-          curl --fail --silent --show-error "https://api.day.app/$BARK_KEY/$ENCODED_TITLE/$ENCODED_BODY?url=$ENCODED_URL"
+          curl --fail --silent --show-error \
+            --retry 4 --retry-delay 2 --retry-max-time 45 --retry-all-errors \
+            --connect-timeout 10 --max-time 30 \
+            "https://api.day.app/$BARK_KEY/$ENCODED_TITLE/$ENCODED_BODY?url=$ENCODED_URL"
 
       - name: Clean signing material
         if: always()
