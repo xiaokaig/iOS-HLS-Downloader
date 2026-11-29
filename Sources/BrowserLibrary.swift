@@ -188,6 +188,10 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
         let mime = (response.mimeType ?? "").lowercased()
         let inferredExtension: String
         switch mime.split(separator: ";", maxSplits: 1).first.map(String.init) ?? mime {
+        case "video/mp4": inferredExtension = "mp4"
+        case "video/mpeg": inferredExtension = "mpeg"
+        case "video/ogg": inferredExtension = "ogv"
+        case "video/3gpp": inferredExtension = "3gp"
         case "video/webm": inferredExtension = "webm"
         case "video/quicktime": inferredExtension = "mov"
         case "video/x-m4v": inferredExtension = "m4v"
@@ -205,7 +209,9 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
         case "application/octet-stream":
             let sourceExtension = downloadTask.originalRequest?.url?.pathExtension ?? ""
             inferredExtension = sourceExtension.isEmpty ? "bin" : sourceExtension
-        default: inferredExtension = "bin"
+        default:
+            let sourceExtension = downloadTask.originalRequest?.url?.pathExtension ?? ""
+            inferredExtension = sourceExtension.isEmpty ? "bin" : sourceExtension
         }
         let responseExtension = URL(fileURLWithPath: rawName).pathExtension.isEmpty
             ? inferredExtension : URL(fileURLWithPath: rawName).pathExtension
