@@ -2,7 +2,7 @@ name: iOS Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/ts-remux-avfoundation]
   workflow_dispatch:
 
 permissions:
