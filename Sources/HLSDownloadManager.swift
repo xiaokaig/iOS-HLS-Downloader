@@ -952,34 +952,65 @@ final class HLSDownloadManager: ObservableObject {
                 }
             }
         }
-        let reader = try AVAssetReader(asset: asset)
-        let output = AVAssetReaderTrackOutput(
-            track: videoTrack,
-            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
-        )
-        output.alwaysCopiesSampleData = false
-        guard reader.canAdd(output) else {
-            throw NSError(domain: "HLSRemuxValidation", code: 3, userInfo: [NSLocalizedDescriptionKey: "无法建立视频解码读取器"])
-        }
-        reader.add(output)
-        guard reader.startReading() else {
-            throw reader.error ?? NSError(domain: "HLSRemuxValidation", code: 4, userInfo: [NSLocalizedDescriptionKey: "视频解码器无法启动"])
-        }
-        var decodedFrames = 0
-        while let sample = output.copyNextSampleBuffer() {
-            if let pixelBuffer = CMSampleBufferGetImageBuffer(sample),
-               CVPixelBufferGetWidth(pixelBuffer) > 0,
-               CVPixelBufferGetHeight(pixelBuffer) > 0 {
-                decodedFrames += 1
+        // 抽样解码头尾两段：以前是整片 32BGRA 全解，500 MB 的片子会把主线程
+        // 焊死几分钟，系统看门狗直接杀进程（表现为“卡死→闪退”）。
+        _ = try await Self.decodeWindows(url)
+    }
+
+    /// 头 3 秒 + 尾 3 秒各解若干帧，跑在后台线程，代价和片长无关。
+    nonisolated private static func decodeWindows(_ url: URL) async throws -> Int {
+        try await Task.detached(priority: .utility) { () -> Int in
+            let asset = AVURLAsset(url: url)
+            guard let track = asset.tracks(withMediaType: .video).first else {
+                throw NSError(domain: "HLSRemuxValidation", code: 1, userInfo: [NSLocalizedDescriptionKey: "转换结果没有视频轨道"])
             }
-        }
-        guard decodedFrames > 0 else {
-            let detail = reader.error?.localizedDescription ?? "未能解码出有效画面帧"
-            throw NSError(domain: "HLSRemuxValidation", code: 5, userInfo: [NSLocalizedDescriptionKey: "MP4 视频轨道存在但画面解码失败：\(detail)"])
-        }
-        if reader.status == .failed {
-            throw reader.error ?? NSError(domain: "HLSRemuxValidation", code: 6, userInfo: [NSLocalizedDescriptionKey: "MP4 全片解码校验失败"])
-        }
+            let duration = CMTimeGetSeconds(asset.duration)
+            guard duration.isFinite, duration > 0 else {
+                throw NSError(domain: "HLSRemuxValidation", code: 2, userInfo: [NSLocalizedDescriptionKey: "转换结果没有有效时长"])
+            }
+            let span = CMTime(seconds: 3, preferredTimescale: 600)
+            let windows: [CMTimeRange] = [
+                CMTimeRange(start: .zero, duration: span),
+                CMTimeRange(start: CMTime(seconds: max(0, duration - 3), preferredTimescale: 600), duration: span)
+            ]
+            var decoded = 0
+            for window in windows {
+                let reader = try AVAssetReader(asset: asset)
+                reader.timeRange = window
+                let output = AVAssetReaderTrackOutput(
+                    track: track,
+                    outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                )
+                output.alwaysCopiesSampleData = false
+                guard reader.canAdd(output) else {
+                    throw NSError(domain: "HLSRemuxValidation", code: 3, userInfo: [NSLocalizedDescriptionKey: "无法建立视频解码读取器"])
+                }
+                reader.add(output)
+                guard reader.startReading() else {
+                    throw reader.error ?? NSError(domain: "HLSRemuxValidation", code: 4, userInfo: [NSLocalizedDescriptionKey: "视频解码器无法启动"])
+                }
+                var windowFrames = 0
+                while let sample = output.copyNextSampleBuffer() {
+                    if let pixelBuffer = CMSampleBufferGetImageBuffer(sample),
+                       CVPixelBufferGetWidth(pixelBuffer) > 0,
+                       CVPixelBufferGetHeight(pixelBuffer) > 0 {
+                        decoded += 1
+                        windowFrames += 1
+                    }
+                    if windowFrames >= 90 {
+                        reader.cancelReading()
+                        break
+                    }
+                }
+                if reader.status == .failed {
+                    throw reader.error ?? NSError(domain: "HLSRemuxValidation", code: 6, userInfo: [NSLocalizedDescriptionKey: "MP4 解码校验失败"])
+                }
+            }
+            guard decoded > 0 else {
+                throw NSError(domain: "HLSRemuxValidation", code: 5, userInfo: [NSLocalizedDescriptionKey: "MP4 视频轨道存在但画面解码失败"])
+            }
+            return decoded
+        }.value
     }
 
     private func fetchText(_ url: URL, cookies: [HTTPCookie]) async throws -> (text: String, finalURL: URL) {

@@ -246,6 +246,7 @@ struct ContentView: View {
 
     // Local files
     @State private var localFiles: [URL] = []
+    @State private var packagingFiles: Set<String> = []
     @State private var playingURL: URL?
     @State private var localPlayingURL: URL?
     @State private var playingHeaders: [String: String] = [:]
@@ -1352,11 +1353,12 @@ struct ContentView: View {
                                 .disabled(alistUploader.isUploading)
                                 if url.pathExtension.lowercased() == "ts" {
                                     Button { packageExistingTS(url) } label: {
-                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                        Image(systemName: packagingFiles.contains(url.path) ? "hourglass" : "arrow.triangle.2.circlepath")
                                             .font(.title3)
                                             .frame(width: 34, height: 42)
                                     }
                                     .buttonStyle(.plain)
+                                    .disabled(packagingFiles.contains(url.path))
                                     .accessibilityLabel("尝试封装为 MP4，保留原始 TS")
                                 }
                                 ShareLink(item: url) {
@@ -2318,6 +2320,9 @@ struct ContentView: View {
     }
 
     private func packageExistingTS(_ url: URL) {
+        // 连点两次会各起一轮封装，产出一堆 -UUID.mp4；同一文件只允许跑一轮。
+        guard !packagingFiles.contains(url.path) else { return }
+        packagingFiles.insert(url.path)
         Task {
             let packager = HLSDownloadManager()
             do {
@@ -2326,6 +2331,7 @@ struct ContentView: View {
             } catch {
                 errorMessage = "TS 封装失败：\(error.localizedDescription)"
             }
+            packagingFiles.remove(url.path)
         }
     }
 
