@@ -5,7 +5,9 @@
   IPA_UPLOAD_BASE     接收服务地址，默认 http://100.122.31.99:8130
   IPA_UPLOAD_TOKEN    上传凭据（GitHub Secret，勿打印）
   IPA_PATH            构建产出的 IPA 路径
-  APP_VERSION / APP_BUILD / RELEASE_NOTES
+  APP_VERSION / APP_BUILD
+  RELEASE_NOTES       发布说明（可选）
+  RELEASE_NOTES_FILE  发布说明文件（优先于 RELEASE_NOTES）
   GITHUB_OUTPUT       输出 ota_url / latest_url 供后续步骤使用
 
 行为要点：
@@ -29,7 +31,11 @@ TOKEN = os.environ["IPA_UPLOAD_TOKEN"]
 VERSION = os.environ["APP_VERSION"]
 BUILD = int(os.environ["APP_BUILD"])
 IPA = Path(os.environ["IPA_PATH"])
-NOTES = os.environ.get("RELEASE_NOTES", "")[:500]
+_notes_file = os.environ.get("RELEASE_NOTES_FILE")
+if _notes_file and Path(_notes_file).is_file():
+    NOTES = Path(_notes_file).read_text(encoding="utf-8").strip()[:500]
+else:
+    NOTES = os.environ.get("RELEASE_NOTES", "")[:500]
 OUT = Path(os.environ["GITHUB_OUTPUT"])
 
 CHUNK = 8 * 1024 * 1024

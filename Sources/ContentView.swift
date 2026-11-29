@@ -353,7 +353,12 @@ struct ContentView: View {
                             if focused { browserAddress = currentPageURL?.absoluteString ?? browserAddress }
                         }
                         .onLongPressGesture(minimumDuration: 0.65) { copyCurrentPageURL() }
-                        .onSubmit(loadBrowserAddress)
+                        .onSubmit {
+                            // Submitting ends the edit session, so subsequent navigation
+                            // callbacks may update the field again.
+                            addressBarFocused = false
+                            loadBrowserAddress()
+                        }
                     if browserController.isLoading {
                         Button { browserController.stopLoading() } label: {
                             Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
@@ -390,7 +395,12 @@ struct ContentView: View {
                         controller: browserController,
                         onCapture: addCandidate,
                         onAddressChange: { value in
-                            browserAddress = value
+                            // Page navigation callbacks must never overwrite what the user is
+                            // typing. While the address field is focused, only the tab state and
+                            // visit history are updated; the field keeps the pending input.
+                            if !addressBarFocused {
+                                browserAddress = value
+                            }
                             let title = browserController.webView?.title ?? URL(string: value)?.host ?? value
                             tabManager.update(tabManager.activeTabID, url: value, title: title)
                             if let url = URL(string: value), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {

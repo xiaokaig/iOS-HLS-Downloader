@@ -22,11 +22,28 @@ jobs:
       APP_BUNDLE_ID: "app.giraffe8913.agate4338"
       EXPECTED_TEAM_ID: "H36U2JZ699"
       APP_BUILD: ${{ github.run_number }}
-      RELEASE_NOTES: "修复 OTA 检查与更新提醒；优化浏览器新标签、主页快捷入口和地址栏；新增任意文件直链下载与分类管理；改进播放器控制、滑动快进和 HLS 封装；增强 Bark 发布通知。"
+      PUBLISH_REF: "refs/heads/fix/ts-remux-build239"
+      PUBLISHED_MANIFEST_URL: "https://alist.xiaokaig.top/sp/Os4q5ImL?type=preview"
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "STAGE=生成发布说明" >> "$GITHUB_ENV"
+          NOTES_FILE="$RUNNER_TEMP/release-notes.txt"
+          python3 scripts/release_notes.py > "$NOTES_FILE"
+          test -s "$NOTES_FILE"
+          echo "----- release notes -----"
+          cat "$NOTES_FILE"
+          echo "-------------------------"
 
       - name: Prepare signing material
         id: signing
@@ -123,6 +140,7 @@ jobs:
             -archivePath "$RUNNER_TEMP/HLSDownloader.xcarchive" \
             MARKETING_VERSION="$APP_VERSION" \
             CURRENT_PROJECT_VERSION="$APP_BUILD" \
+            INTERNAL_GIT_COMMIT="$GITHUB_SHA"
 
       - name: Export and verify signed IPA
         id: ipa
@@ -162,6 +180,7 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -qx "$APP_BUNDLE_ID"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist" | grep -qx "$APP_VERSION"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist" | grep -qx "$APP_BUILD"
+          /usr/libexec/PlistBuddy -c 'Print :InternalGitCommit' "$APP/Info.plist" | grep -qx "$GITHUB_SHA"
           codesign --verify --deep --strict --verbose=2 "$APP"
           codesign -dv --verbose=4 "$APP" 2>&1 | grep -q "TeamIdentifier=$TEAM_ID"
           security cms -D -i "$APP/embedded.mobileprovision" > "$RUNNER_TEMP/ipa-check/embedded-profile.plist"
@@ -182,6 +201,7 @@ jobs:
 
       - name: Diagnose GitHub OIDC claims (safe)
         id: oidc-diagnostic
+        if: github.ref == 'refs/heads/fix/ts-remux-build239'
         env:
           OIDC_AUDIENCE: ${{ secrets.TS_AUDIENCE }}
         run: |
@@ -215,6 +235,7 @@ jobs:
           PY
 
       - name: Join tailnet (temporary, OIDC federated identity)
+        if: github.ref == 'refs/heads/fix/ts-remux-build239'
         uses: tailscale/github-action@v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
@@ -224,41 +245,129 @@ jobs:
 
       - name: Push IPA to Debian receiver over Tailscale
         id: publish
+        if: success() && github.ref == 'refs/heads/fix/ts-remux-build239'
+        continue-on-error: true
         timeout-minutes: 15
         env:
           IPA_UPLOAD_BASE: ${{ secrets.IPA_UPLOAD_BASE }}
           IPA_UPLOAD_TOKEN: ${{ secrets.IPA_UPLOAD_TOKEN }}
+          RELEASE_NOTES_FILE: ${{ runner.temp }}/release-notes.txt
         run: |
           set -euo pipefail
           echo "STAGE=通过 Tailscale 推送 IPA 到 Debian 接收服务" >> "$GITHUB_ENV"
           python3 scripts/publish_alist.py
+
+      - name: Verify published release
+        id: verify
+        if: always() && steps.publish.outcome != 'skipped'
+        env:
+          BASE_MANIFEST_URL: ${{ env.PUBLISHED_MANIFEST_URL }}
+        run: |
+          set -euo pipefail
+          echo "STAGE=回读校验发布结果" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          import json, os, plistlib, sys, time, urllib.parse, urllib.request, zipfile
+
+          ipa = os.environ["IPA_PATH"]
+          expected_build = os.environ["APP_BUILD"]
+          expected_version = os.environ["APP_VERSION"]
+          expected_commit = os.environ["GITHUB_SHA"]
+
+          with zipfile.ZipFile(ipa) as archive:
+              name = next(n for n in archive.namelist() if n.endswith(".app/Info.plist"))
+              info = plistlib.loads(archive.read(name))
+
+          build = str(info.get("CFBundleVersion", ""))
+          version = str(info.get("CFBundleShortVersionString", ""))
+          commit = str(info.get("InternalGitCommit", "")).strip()
+          print("IPA: version=%s build=%s commit=%s" % (version, build, commit))
+          assert build == expected_build, "IPA build %s != %s" % (build, expected_build)
+          assert version == expected_version, "IPA version %s != %s" % (version, expected_version)
+          assert commit == expected_commit, "IPA commit %s != %s" % (commit, expected_commit)
+
+          base = os.environ["BASE_MANIFEST_URL"]
+          parts = urllib.parse.urlsplit(base)
+          data = None
+          for attempt in range(1, 7):
+              query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+              query.append(("_", str(int(time.time()))))
+              url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                             urllib.parse.urlencode(query), parts.fragment))
+              try:
+                  req = urllib.request.Request(url, headers={
+                      "Accept": "application/json",
+                      "Cache-Control": "no-cache",
+                      "User-Agent": "hls-release-verify/1.0",
+                  })
+                  with urllib.request.urlopen(req, timeout=30) as response:
+                      candidate = json.loads(response.read().decode("utf-8"))
+                  if isinstance(candidate.get("build"), int):
+                      data = candidate
+                      break
+                  print("latest.json not updated yet (attempt %d/6)" % attempt)
+              except Exception as exc:  # noqa: BLE001
+                  print("latest.json fetch failed (attempt %d/6): %s" % (attempt, exc))
+              time.sleep(10)
+
+          if data is None:
+              raise SystemExit("cannot read latest.json after publish")
+
+          print("latest.json: version=%s build=%s publishedAt=%s" % (
+              data.get("version"), data.get("build"), data.get("publishedAt")))
+          if int(data["build"]) != int(expected_build):
+              raise SystemExit("latest.json build %s != built %s; publish did not take effect"
+                               % (data["build"], expected_build))
+          if str(data.get("version")) != expected_version:
+              raise SystemExit("latest.json version %s != %s" % (data.get("version"), expected_version))
+          ota_url = data.get("otaUrl") or ""
+          if not ota_url:
+              raise SystemExit("latest.json has no otaUrl")
+          print("OTA=%s" % ota_url)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write("published=true\n")
+              handle.write("latest_build=%s\n" % data["build"])
+              handle.write("ota_url=%s\n" % ota_url)
+          PY
+          if [ "${{ steps.publish.outcome }}" != "success" ]; then
+            echo "::warning::publish step reported '${{ steps.publish.outcome }}', but latest.json already points at this build."
+          fi
 
       - name: Send Bark notification
         if: always()
         continue-on-error: true
         env:
           BARK_KEY: ${{ secrets.BARK_KEY }}
-          JOB_STATUS: ${{ job.status }}
           BUILD_OUTCOME: ${{ steps.ipa.outcome }}
           PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
-          OTA_URL: ${{ steps.publish.outputs.ota_url }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          OTA_URL: ${{ steps.verify.outputs.ota_url || steps.publish.outputs.ota_url }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.txt
         run: |
           set -euo pipefail
           if [ -z "$BARK_KEY" ]; then
             echo "BARK_KEY is not configured; skipping notification."
             exit 0
           fi
+          NOTES="$(cat "$NOTES_FILE" 2>/dev/null || true)"
           if [ "$BUILD_OUTCOME" != "success" ]; then
             TITLE="HLS 下载器构建失败"
             BODY="版本 $APP_VERSION ($APP_BUILD) 构建未通过。失败阶段：${STAGE:-未知}。"
             OPEN_URL="$RUN_URL"
-          elif [ "$PUBLISH_OUTCOME" = "success" ] && [ -n "$OTA_URL" ]; then
+          elif [ "$VERIFY_OUTCOME" = "success" ] && [ -n "$OTA_URL" ]; then
             TITLE="HLS 下载器发布成功"
-            BODY="版本 $APP_VERSION ($APP_BUILD) 已构建并发布，点击通知安装。"
+            BODY="版本 $APP_VERSION ($APP_BUILD) 已发布。"
+            if [ -n "$NOTES" ]; then
+              BODY="$(printf '%s\n%s' "$BODY" "$NOTES")"
+            fi
             OPEN_URL="$OTA_URL"
+          elif [ "$PUBLISH_OUTCOME" = "skipped" ] && [ "$GITHUB_REF" != "refs/heads/fix/ts-remux-build239" ]; then
+            TITLE="HLS 下载器构建成功（未发布）"
+            BODY="版本 $APP_VERSION ($APP_BUILD) 已构建。分支 ${GITHUB_REF_NAME} 不在发布白名单，仅保留构建产物。"
+            OPEN_URL="$RUN_URL"
           else
             TITLE="HLS 下载器构建成功，发布未完成"
-            BODY="版本 $APP_VERSION ($APP_BUILD) 已构建，但 OTA 自动发布未完成。点击查看日志。"
+            BODY="版本 $APP_VERSION ($APP_BUILD) 已构建，但 latest.json 未指向本次构建。点击查看日志。"
             OPEN_URL="$RUN_URL"
           fi
           ENCODED_TITLE="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$TITLE")"

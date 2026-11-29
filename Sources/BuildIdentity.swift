@@ -8,8 +8,8 @@ enum BuildIdentity {
     static let buildNumber = info["CFBundleVersion"] as? String ?? "LOCAL"
     static let internalVersion = "DEV-\(buildNumber)"
     static let commit: String = {
-        let value = info["InternalGitCommit"] as? String ?? "LOCAL"
-        return String(value.prefix(7))
+        let value = (info["InternalGitCommit"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? "LOCAL" : String(value.prefix(7))
     }()
 
     static var copyText: String {
