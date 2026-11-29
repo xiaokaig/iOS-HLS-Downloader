@@ -218,6 +218,7 @@ struct ContentView: View {
     @State private var directURL = ""
     @State private var directFileURL = ""
     @State private var selectedFileCategory: DownloadFileCategory = .all
+    @State private var selectedQueueCategory: DownloadFileCategory = .all
     @State private var didCheckAppUpdateThisLaunch = false
     @State private var showingAppUpdatePrompt = false
     @State private var pendingURL: URL?
@@ -1163,6 +1164,13 @@ struct ContentView: View {
                             .font(.caption.weight(.medium)).foregroundStyle(.blue)
                     }
 
+                    Picker("任务分类", selection: $selectedQueueCategory) {
+                        ForEach(DownloadFileCategory.allCases) { category in
+                            Text(category.rawValue).tag(category)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
                     if downloadQueue.items.isEmpty {
                         VStack(spacing: 10) {
                             Image(systemName: "arrow.down.circle").font(.system(size: 38)).foregroundStyle(.tertiary)
@@ -1174,7 +1182,11 @@ struct ContentView: View {
                         .background(.background, in: RoundedRectangle(cornerRadius: 16))
                     } else {
                         VStack(spacing: 0) {
-                            ForEach(downloadQueue.items) { item in
+                            let visibleItems = downloadQueue.items.filter { selectedQueueCategory == .all || $0.fileCategory == selectedQueueCategory }
+                            if visibleItems.isEmpty {
+                                Text("该分类暂无任务").font(.caption).foregroundStyle(.secondary).padding()
+                            }
+                            ForEach(visibleItems) { item in
                                 DownloadQueueRow(
                                     item: item,
                                     onPause: { downloadQueue.pause(item) },

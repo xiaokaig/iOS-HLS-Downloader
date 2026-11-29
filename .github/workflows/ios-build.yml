@@ -22,7 +22,7 @@ jobs:
       APP_BUNDLE_ID: "app.giraffe8913.agate4338"
       EXPECTED_TEAM_ID: "H36U2JZ699"
       APP_BUILD: ${{ github.run_number }}
-      RELEASE_NOTES: "修复去广告误拦截、HLS 下载空文件和 TS 缓冲状态；调整 TS 与 DPlayer 控制栏；新增 App 内检查更新。"
+      RELEASE_NOTES: "修复 OTA 检查与更新提醒；优化浏览器新标签、主页快捷入口和地址栏；新增任意文件直链下载与分类管理；改进播放器控制、滑动快进和 HLS 封装；增强 Bark 发布通知。"
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Checkout

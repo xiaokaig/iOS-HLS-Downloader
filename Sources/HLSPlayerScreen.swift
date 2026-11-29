@@ -819,7 +819,7 @@ struct HLSPlayerScreen: View {
         }
         if let player {
             periodicTimeObserver = player.addPeriodicTimeObserver(
-                forInterval: CMTime(seconds: 10, preferredTimescale: 600),
+                forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
                 queue: .main
             ) { time in
                 guard let activePlayback,
