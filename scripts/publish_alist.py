@@ -87,8 +87,8 @@ def sha256_file(path):
 def main():
     if not IPA.is_file() or IPA.stat().st_size < 1_000_000:
         raise RuntimeError("IPA missing or unexpectedly small: %s" % IPA)
-    if len(COMMIT) < 7 or any(c not in "0123456789abcdef" for c in COMMIT):
-        raise RuntimeError("GITHUB_SHA is missing or not a hexadecimal commit")
+    if len(COMMIT) != 40 or any(c not in "0123456789abcdef" for c in COMMIT):
+        raise RuntimeError("GITHUB_SHA must be a full 40-character hexadecimal SHA-1")
     size = IPA.stat().st_size
     digest = sha256_file(IPA)
     print("IPA %s size=%d sha256=%s commit=%s" % (IPA.name, size, digest, COMMIT[:12]))

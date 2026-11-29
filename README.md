@@ -39,7 +39,13 @@ Only `fix/ts-remux-build239` may publish to AList. Pushes to `main`, `browser-re
 
 `latest.json` release notes are generated per build from git history: the baseline is the commit of the previously published build, looked up with a read-only token (`actions: read`) against the runs of `ios-build.yml` only, by run number, with the publish timestamp as fallback. Output is capped at eight lines including a "remaining commits" summary, and at 460 characters. The same file supplies both the receiver and the Bark message.
 
-After publishing, a verification step re-reads `latest.json` and requires `build`, `version`, and `commit` (the commit recorded at registration) to match the IPA that was just built. It then fetches the `itms-services` URL, requires HTTP 200 for the manifest, parses the plist, and checks the bundle identifier, bundle version, package URL, and package size. Only when every check passes is the build reported as published, in the log and in Bark; a successful upload step alone is not enough.
+After publishing, a verification step re-reads the release and checks three layers separately:
+
+- **Built IPA**: `CFBundleShortVersionString` equals `APP_VERSION`, `CFBundleVersion` equals `APP_BUILD`, `InternalGitCommit` equals `GITHUB_SHA`.
+- **latest.json**: `version`, `build`, and `commit` match the IPA exactly; `otaUrl` uses the `itms-services` scheme with `action=download-manifest`; both `ipa` and `manifest` are HTTPS URLs.
+- **OTA manifest** (fetched through the URL inside `otaUrl`): HTTP 200 and a parseable plist, `bundle-identifier` equal to `APP_BUNDLE_ID`, `bundle-version` equal to `APP_BUILD`, exactly one `software-package` asset; that asset's host **and** path match latest.json `ipa`, its host matches the manifest host, and the manifest URL matches latest.json `manifest` on host and path. AList signs each response with a per-request query string, so query parameters are deliberately ignored. The package URL must then answer 200/206 and report a total size equal to the local IPA, read from `Content-Length` or, when absent, from `Content-Range`.
+
+Only when all three layers pass is the build reported as published, in the log and in Bark; a successful upload step alone is not enough.
 
 ## Browser rewrite (branch: browser-rewrite)
 

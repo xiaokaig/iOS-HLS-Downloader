@@ -299,7 +299,9 @@ jobs:
                   request = urllib.request.Request(url, method=method, headers=headers or {})
                   try:
                       with urllib.request.urlopen(request, timeout=30) as response:
-                          return response.status, dict(response.headers), response.read()
+                          return (response.status,
+                                  {key.lower(): value for key, value in response.headers.items()},
+                                  response.read())
                   except urllib.error.HTTPError as exc:
                       last = exc
                       if exc.code not in (429, 500, 502, 503, 504):
@@ -390,30 +392,56 @@ jobs:
           if not package_url.startswith("https://"):
               raise SystemExit("manifest package url is not https: %r" % package_url)
           latest_ipa = str(data.get("ipa") or "")
-          if not latest_ipa.startswith("https://"):
-              raise SystemExit("latest.json ipa is not an https url")
-          # Signed AList URLs carry per-request signatures, so compare the object
-          # path rather than the whole query string.
-          if urllib.parse.urlsplit(package_url).path != urllib.parse.urlsplit(latest_ipa).path:
-              raise SystemExit("manifest package url %r does not match latest.json ipa %r"
-                               % (package_url, latest_ipa))
           latest_manifest = str(data.get("manifest") or "")
-          if latest_manifest and (urllib.parse.urlsplit(manifest_url).path
-                                  != urllib.parse.urlsplit(latest_manifest).path):
-              raise SystemExit("otaUrl manifest does not match latest.json manifest")
-          if urllib.parse.urlsplit(package_url).netloc != urllib.parse.urlsplit(manifest_url).netloc:
-              raise SystemExit("manifest and IPA are served from different hosts")
+          for label, value in (("latest.json ipa", latest_ipa),
+                               ("latest.json manifest", latest_manifest)):
+              if not value.startswith("https://"):
+                  raise SystemExit("%s is not an https url" % label)
 
+          def endpoint(url):
+              parts = urllib.parse.urlsplit(url)
+              # AList signs every response with a per-request query string, so only
+              # host and path identify the object.
+              return parts.netloc.lower(), parts.path
+
+          pkg_host, pkg_path = endpoint(package_url)
+          ipa_host, ipa_path = endpoint(latest_ipa)
+          man_host, man_path = endpoint(manifest_url)
+          expected_man_host, expected_man_path = endpoint(latest_manifest)
+
+          if pkg_host != ipa_host or pkg_path != ipa_path:
+              raise SystemExit("manifest package %s%s does not match latest.json ipa %s%s"
+                               % (pkg_host, pkg_path, ipa_host, ipa_path))
+          if pkg_host != man_host:
+              raise SystemExit("manifest package host %s does not match manifest host %s"
+                               % (pkg_host, man_host))
+          if man_host != expected_man_host or man_path != expected_man_path:
+              raise SystemExit("otaUrl manifest %s%s does not match latest.json manifest %s%s"
+                               % (man_host, man_path, expected_man_host, expected_man_path))
+
+          def content_length(headers):
+              value = headers.get("content-length") or ""
+              return int(value) if value.isdigit() else -1
+
+          def total_from_range(headers):
+              match = re.search(r"/(\d+)\s*$", headers.get("content-range") or "")
+              return int(match.group(1)) if match else -1
+
+          # Some AList/CDN responses omit Content-Length on HEAD; fall back to a
+          # one-byte ranged GET and read the total from Content-Range.
+          status, headers, size = None, {}, -1
           try:
               status, headers, _ = fetch(package_url, method="HEAD", attempts=2)
-              size = int(headers.get("Content-Length") or -1)
+              size = content_length(headers) if status == 200 else -1
           except urllib.error.HTTPError:
+              status, size = None, -1
+          if status is None or (status == 200 and size <= 0):
               try:
-                  status, headers, _ = fetch(package_url, headers={"Range": "bytes=0-0"}, attempts=2)
+                  status, headers, _ = fetch(package_url, headers={"Range": "bytes=0-0"},
+                                             attempts=2)
               except Exception as exc:  # noqa: BLE001
                   raise SystemExit("IPA download failed: %s" % exc)
-              match = re.search(r"/(\d+)\s*$", headers.get("Content-Range", ""))
-              size = int(match.group(1)) if match else -1
+              size = total_from_range(headers)
           if status not in (200, 206):
               raise SystemExit("IPA download returned HTTP %s" % status)
           if size != local_size:
