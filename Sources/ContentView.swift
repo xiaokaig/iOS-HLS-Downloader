@@ -621,9 +621,9 @@ struct ContentView: View {
                                         referrer: currentPageURL,
                                         downloadAction: (isHLS || isDirect) ? {
                                             if isHLS {
-                                                downloadQueue.enqueueHLS(url, cookies: cookies)
+                                                downloadQueue.enqueueHLS(url, cookies: cookies, fileName: currentPageTitle)
                                             } else {
-                                                downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL)
+                                                downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL, fileName: currentPageTitle)
                                             }
                                         } : nil
                                     )
@@ -1755,6 +1755,12 @@ struct ContentView: View {
         return url
     }
 
+    private var currentPageTitle: String? {
+        let title = browserController.webView?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let title, !title.isEmpty { return title }
+        return currentPageURL?.deletingPathExtension().lastPathComponent
+    }
+
     private var currentPageIsBookmarked: Bool {
         guard let url = currentPageURL else { return false }
         return library.isBookmarked(url)
@@ -1799,7 +1805,7 @@ struct ContentView: View {
     }
 
     private func startDirectVideoDownload(_ url: URL, cookies: [HTTPCookie]) {
-        downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL)
+        downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL, fileName: currentPageTitle)
         showingDownloads = true
     }
 
@@ -2225,7 +2231,7 @@ struct ContentView: View {
     }
 
     private func startDownload(_ url: URL, cookies: [HTTPCookie]) {
-        downloadQueue.enqueueHLS(url, cookies: cookies)
+        downloadQueue.enqueueHLS(url, cookies: cookies, fileName: currentPageTitle)
         showingDownloads = true
     }
 
