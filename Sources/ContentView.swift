@@ -59,15 +59,17 @@ private struct BrowserShortcutEditor: View {
     let shortcut: BrowserShortcut
     let onSave: (BrowserShortcut) -> Void
     let onDelete: (UUID) -> Void
+    let suggestions: [BrowserShortcut]
     @State private var title: String
     @State private var url: String
     @State private var icon: String
     @State private var isTVBox: Bool
 
-    init(shortcut: BrowserShortcut, onSave: @escaping (BrowserShortcut) -> Void, onDelete: @escaping (UUID) -> Void) {
+    init(shortcut: BrowserShortcut, suggestions: [BrowserShortcut] = [], onSave: @escaping (BrowserShortcut) -> Void, onDelete: @escaping (UUID) -> Void) {
         self.shortcut = shortcut
         self.onSave = onSave
         self.onDelete = onDelete
+        self.suggestions = suggestions
         _title = State(initialValue: shortcut.title)
         _url = State(initialValue: shortcut.url)
         _icon = State(initialValue: shortcut.icon)
@@ -78,6 +80,20 @@ private struct BrowserShortcutEditor: View {
         NavigationStack {
             Form {
                 TextField("名称", text: $title)
+                if !suggestions.isEmpty {
+                    Section("从现有页面或收藏添加") {
+                        Menu("选择已有页面 / 收藏") {
+                            ForEach(suggestions) { suggestion in
+                                Button(suggestion.title) {
+                                    title = suggestion.title
+                                    url = suggestion.url
+                                    icon = suggestion.icon
+                                    isTVBox = suggestion.isTVBox
+                                }
+                            }
+                        }
+                    }
+                }
                 Picker("入口类型", selection: $isTVBox) {
                     Text("网页").tag(false)
                     Text("TVBox").tag(true)
@@ -414,6 +430,13 @@ struct ContentView: View {
                                         }
                                         .buttonStyle(.plain)
                                         .onLongPressGesture { isEditingHomeShortcuts = true }
+                                        .draggable(shortcut.id.uuidString)
+                                        .dropDestination(for: String.self) { values, _ in
+                                            guard isEditingHomeShortcuts, let raw = values.first,
+                                                  let sourceID = UUID(uuidString: raw) else { return false }
+                                            moveHomeShortcut(sourceID, before: shortcut.id)
+                                            return true
+                                        }
                                     }
                                     ForEach(0..<max(0, 8 - homeShortcuts.count), id: \.self) { _ in
                                         Button {
@@ -445,7 +468,7 @@ struct ContentView: View {
                                     }
                                 }
                                 if isEditingHomeShortcuts {
-                                    Text("编辑模式：点击入口修改或删除，点击添加创建新入口。")
+                                    Text("编辑模式：长按后拖动排序；点击入口修改或删除，也可从已有标签和收藏中添加。")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
@@ -517,7 +540,7 @@ struct ContentView: View {
                 TVBoxSourceView(downloadQueue: downloadQueue, onOpenDownloads: { showingDownloads = true }, onOpenFiles: { showingFiles = true })
             }
             .sheet(item: $editingHomeShortcut) { shortcut in
-                BrowserShortcutEditor(shortcut: shortcut) { updated in
+                BrowserShortcutEditor(shortcut: shortcut, suggestions: shortcutSuggestions) { updated in
                     var items = homeShortcuts
                     if let index = items.firstIndex(where: { $0.id == updated.id }) {
                         items[index] = updated
@@ -1003,6 +1026,29 @@ struct ContentView: View {
               let decoded = try? JSONDecoder().decode([BrowserShortcut].self, from: data),
               !decoded.isEmpty else { return BrowserShortcut.defaults }
         return decoded
+    }
+
+    private var shortcutSuggestions: [BrowserShortcut] {
+        var values = tabManager.tabs.compactMap { tab -> BrowserShortcut? in
+            guard let url = URL(string: tab.url), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+            return BrowserShortcut(title: tab.title.isEmpty ? (url.host ?? "网页") : tab.title, icon: "globe", url: url.absoluteString, isTVBox: false)
+        }
+        values += library.bookmarks.compactMap { bookmark in
+            guard let url = URL(string: bookmark.url) else { return nil }
+            return BrowserShortcut(title: bookmark.title, icon: "bookmark", url: url.absoluteString, isTVBox: false)
+        }
+        var seen = Set<String>()
+        return values.filter { !$0.url.isEmpty && seen.insert($0.url).inserted }
+    }
+
+    private func moveHomeShortcut(_ sourceID: UUID, before targetID: UUID) {
+        var items = homeShortcuts
+        guard let source = items.firstIndex(where: { $0.id == sourceID }),
+              let target = items.firstIndex(where: { $0.id == targetID }), source != target else { return }
+        let moved = items.remove(at: source)
+        let destination = items.firstIndex(where: { $0.id == targetID }) ?? items.count
+        items.insert(moved, at: destination)
+        saveHomeShortcuts(items)
     }
 
     private func saveHomeShortcuts(_ shortcuts: [BrowserShortcut]) {
