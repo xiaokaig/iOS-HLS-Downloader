@@ -2,6 +2,28 @@ import SwiftUI
 import AVKit
 import UIKit
 
+private struct AVPlayerSurface: UIViewRepresentable {
+    let player: AVPlayer?
+
+    func makeUIView(context: Context) -> AVPlayerLayerContainer {
+        let view = AVPlayerLayerContainer()
+        view.playerLayer.videoGravity = .resizeAspect
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateUIView(_ uiView: AVPlayerLayerContainer, context: Context) {
+        if uiView.playerLayer.player !== player {
+            uiView.playerLayer.player = player
+        }
+    }
+}
+
+private final class AVPlayerLayerContainer: UIView {
+    override class var layerClass: AnyClass { AVPlayerLayer.self }
+    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+}
+
 struct HLSPlayerScreen: View {
     let url: URL
     var headers: [String: String] = [:]
@@ -93,6 +115,7 @@ struct HLSPlayerScreen: View {
     @State private var controlsVisible = true
     @State private var hideControlsTask: Task<Void, Never>?
     @State private var seekFeedback: String?
+    @State private var avIsPlaying = true
 
     private var usesVLC: Bool {
         ["ts", "mkv", "avi", "webm"].contains(currentURL.pathExtension.lowercased())
@@ -123,7 +146,7 @@ struct HLSPlayerScreen: View {
                     })
                     .id(currentURL.absoluteString)
                 } else {
-                    VideoPlayer(player: player)
+                    AVPlayerSurface(player: player)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -192,6 +215,8 @@ struct HLSPlayerScreen: View {
                     Spacer(minLength: 20)
                     if usesVLC {
                         vlcPlaybackControls
+                    } else {
+                        avPlaybackControls
                     }
                     HStack(alignment: .bottom, spacing: 14) {
                         bottomActions
@@ -390,6 +415,46 @@ struct HLSPlayerScreen: View {
         controlsVisible = true
         scheduleControlsHide()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { seekFeedback = nil }
+    }
+
+    private var avPlaybackControls: some View {
+        HStack(spacing: 10) {
+            Button {
+                if avIsPlaying {
+                    player?.pause()
+                    avIsPlaying = false
+                } else {
+                    player?.play()
+                    avIsPlaying = true
+                }
+                scheduleControlsHide()
+            } label: {
+                Image(systemName: avIsPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(.white.opacity(0.16), in: Circle())
+            }
+            .accessibilityLabel(avIsPlaying ? "暂停" : "播放")
+            Slider(
+                value: Binding(
+                    get: { min(lastKnownPlaybackPosition, max(1, lastKnownPlaybackDuration)) },
+                    set: { value in
+                        lastKnownPlaybackPosition = value
+                        player?.seek(to: CMTime(seconds: value, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                    }
+                ),
+                in: 0...max(1, lastKnownPlaybackDuration)
+            )
+            .tint(.white)
+            Text("\(formattedPlaybackTime(lastKnownPlaybackPosition)) / \(formattedPlaybackTime(lastKnownPlaybackDuration))")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.white)
+                .fixedSize()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func formattedPlaybackTime(_ value: Double) -> String {
@@ -702,6 +767,10 @@ struct HLSPlayerScreen: View {
         itemObservation = item.observe(\.status, options: [.initial, .new]) { observed, _ in
             DispatchQueue.main.async {
                 playerItemStatus = observed.status
+                if observed.status == .readyToPlay {
+                    let duration = observed.duration.seconds
+                    if duration.isFinite { lastKnownPlaybackDuration = duration }
+                }
                 if observed.status == .failed,
                    let filteredPlaylistURL,
                    let activePlayback,
@@ -733,6 +802,7 @@ struct HLSPlayerScreen: View {
                 }
             }
             player.play()
+            avIsPlaying = true
         } else {
             let newPlayer = AVPlayer(playerItem: item)
             timeControlObservation = newPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { observed, _ in
@@ -743,6 +813,7 @@ struct HLSPlayerScreen: View {
             newPlayer.allowsExternalPlayback = true
             player = newPlayer
             newPlayer.play()
+            avIsPlaying = true
         }
         if let player {
             periodicTimeObserver = player.addPeriodicTimeObserver(
