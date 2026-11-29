@@ -230,13 +230,18 @@ final class HLSDownloadManager: ObservableObject {
                 discontinuityOffsets.append(output.offsetInFile)
             }
             try await Task.detached(priority: .utility) {
+                // 先拿到「落盘前的明文」，逐片检查内容，再一次性写出去：
+                // 被拦截/签名过期时服务器常回 200 + 空内容或网页，这种片子拼进 TS
+                // 只会让 AVFoundation 在后面报 Cannot Open，问题被拖到很远的地方。
+                let clear: Data
                 if let segmentKeyData, let segmentIV {
                     let encrypted = try Self.readDownloadedBytes(item, range: segment.byteRange)
-                    let clear = try Self.decryptAES128(encrypted, key: segmentKeyData, iv: segmentIV)
-                    try output.write(contentsOf: clear)
+                    clear = try Self.decryptAES128(encrypted, key: segmentKeyData, iv: segmentIV)
                 } else {
-                    try Self.appendDownloadedFile(item, range: segment.byteRange, to: output)
+                    clear = try Self.readDownloadedBytes(item, range: segment.byteRange)
                 }
+                try Self.checkSegmentPayload(clear, sequence: segment.sequence, expectsTransportStream: !hasMap)
+                try output.write(contentsOf: clear)
             }.value
             progress = 0.75 + Double(index + 1) / Double(total) * 0.25
         }
@@ -672,6 +677,23 @@ final class HLSDownloadManager: ObservableObject {
         return text
     }
 
+    /// 逐片自检：空内容、或被拦截后回 200 的网页，都在这里当场报出来。
+    /// 这种片子拼进 TS 之后只会让 AVFoundation 报 Cannot Open，问题被拖到很远的地方。
+    nonisolated private static func checkSegmentPayload(_ data: Data, sequence: Int, expectsTransportStream: Bool) throws {
+        guard !data.isEmpty else {
+            throw NSError(domain: "HLSSegmentCheck", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "第 \(sequence) 片解密后是空内容（服务器回 0 字节或签名已过期）"
+            ])
+        }
+        guard expectsTransportStream, let first = data.first, first == 0x3C else { return }
+        let preview = (String(data: data.prefix(160), encoding: .utf8) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "\n", with: " ")
+        throw NSError(domain: "HLSSegmentCheck", code: 2, userInfo: [
+            NSLocalizedDescriptionKey: "第 \(sequence) 片是网页不是视频（被拦截或要求登录）：\(preview)"
+        ])
+    }
+
     /// 只读文件头和长度，用来判断写出来的 TS 本身是不是对齐的。
     nonisolated private static func auditTransportStream(_ url: URL) -> String {
         let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
@@ -900,9 +922,11 @@ final class HLSDownloadManager: ObservableObject {
             throw NSError(domain: "HLSRemuxValidation", code: 2, userInfo: [NSLocalizedDescriptionKey: "视频轨道时长明显短于文件总时长（视频 \(Int(max(0, videoDuration))) 秒 / 文件 \(Int(max(0, assetDuration))) 秒）"])
         }
         if let sourceURL {
+            // 源 TS 打不开是另一件事，不能让它把「输出 MP4 是否合格」的结论带偏：
+            // 读不到源音频轨就跳过音频比对，而不是直接判失败。
             let source = AVURLAsset(url: sourceURL)
-            let sourceAudioTracks = try await source.loadTracks(withMediaType: .audio)
-            if !sourceAudioTracks.isEmpty {
+            if let sourceAudioTracks = try? await source.loadTracks(withMediaType: .audio),
+               !sourceAudioTracks.isEmpty {
                 let outputAudioTracks = try await asset.loadTracks(withMediaType: .audio)
                 guard let audioTrack = outputAudioTracks.first else {
                     throw NSError(domain: "HLSRemuxValidation", code: 7, userInfo: [NSLocalizedDescriptionKey: "原始 TS 含音频，但 MP4 输出缺少音频轨道"])
