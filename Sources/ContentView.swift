@@ -213,6 +213,10 @@ struct ContentView: View {
     @State private var candidateCookies: [String: [HTTPCookie]] = [:]
     @State private var candidateMetadata: [String: String] = [:]
     @State private var candidateSizes: [String: Int64] = [:]
+    // 嗅探当下的页面标题与页面地址：下载时用它命名/当 Referer，
+    // 避免用户换页后再下载，文件名被当前页标题覆盖。
+    @State private var candidateTitles: [String: String] = [:]
+    @State private var candidatePages: [String: URL] = [:]
 
     // Direct download / quality picker
     @State private var directURL = ""
@@ -644,9 +648,9 @@ struct ContentView: View {
                                         referrer: currentPageURL,
                                         downloadAction: (isHLS || isDirect) ? {
                                             if isHLS {
-                                                downloadQueue.enqueueHLS(url, cookies: cookies, fileName: currentPageTitle, stripMarkedAds: hlsDownloadStripMarkedAds)
+                                                downloadQueue.enqueueHLS(url, cookies: cookies, fileName: downloadTitle(for: url), stripMarkedAds: hlsDownloadStripMarkedAds)
                                             } else {
-                                                downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL, fileName: currentPageTitle)
+                                                downloadQueue.enqueueDirect(url, cookies: cookies, referrer: downloadReferrer(for: url), fileName: downloadTitle(for: url))
                                             }
                                         } : nil
                                     )
@@ -675,6 +679,8 @@ struct ContentView: View {
                         candidateCookies.removeAll()
                         candidateMetadata.removeAll()
                         candidateSizes.removeAll()
+                        candidateTitles.removeAll()
+                        candidatePages.removeAll()
                     }.disabled(candidates.isEmpty)
                 }
             }
@@ -1660,6 +1666,15 @@ struct ContentView: View {
         }
     }
 
+    private func downloadTitle(for url: URL) -> String? {
+        if let sniffed = candidateTitles[candidateKey(url)], !sniffed.isEmpty { return sniffed }
+        return currentPageTitle
+    }
+
+    private func downloadReferrer(for url: URL) -> URL? {
+        candidatePages[candidateKey(url)] ?? currentPageURL
+    }
+
     private func candidateKey(_ url: URL) -> String {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
             return url.absoluteString
@@ -1678,6 +1693,11 @@ struct ContentView: View {
         AppDiagnostics.shared.log("SNIFF", "候选进入列表回调 url=\(AppDiagnostics.safeURL(url)) direct=\(isDirectVideoResponse)")
         let key = candidateKey(url)
         candidateCookies[key] = cookies
+        if let sniffTitle = browserController.webView?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sniffTitle.isEmpty {
+            candidateTitles[key] = sniffTitle
+        }
+        if let page = currentPageURL { candidatePages[key] = page }
         guard !candidates.contains(where: { candidateKey($0) == key }) else { return }
         candidates.insert(url, at: 0)
         let ext = url.pathExtension.lowercased()
@@ -1690,6 +1710,8 @@ struct ContentView: View {
                 candidateCookies.removeValue(forKey: removedKey)
                 candidateMetadata.removeValue(forKey: removedKey)
                 candidateSizes.removeValue(forKey: removedKey)
+                candidateTitles.removeValue(forKey: removedKey)
+                candidatePages.removeValue(forKey: removedKey)
             }
             candidates = Array(candidates.prefix(20))
         }
@@ -1699,7 +1721,7 @@ struct ContentView: View {
                 var request = URLRequest(url: url)
                 request.httpMethod = "HEAD"
                 request.timeoutInterval = 10
-                if let page = currentPageURL { request.setValue(page.absoluteString, forHTTPHeaderField: "Referer") }
+                if let page = candidatePages[key] ?? currentPageURL { request.setValue(page.absoluteString, forHTTPHeaderField: "Referer") }
                 if let host = url.host?.lowercased() {
                     let matching = cookies.filter { cookie in
                         let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
@@ -1848,7 +1870,7 @@ struct ContentView: View {
     }
 
     private func startDirectVideoDownload(_ url: URL, cookies: [HTTPCookie]) {
-        downloadQueue.enqueueDirect(url, cookies: cookies, referrer: currentPageURL, fileName: currentPageTitle)
+        downloadQueue.enqueueDirect(url, cookies: cookies, referrer: downloadReferrer(for: url), fileName: downloadTitle(for: url))
         showingDownloads = true
     }
 
@@ -2274,7 +2296,7 @@ struct ContentView: View {
     }
 
     private func startDownload(_ url: URL, cookies: [HTTPCookie]) {
-        downloadQueue.enqueueHLS(url, cookies: cookies, fileName: currentPageTitle, stripMarkedAds: hlsDownloadStripMarkedAds)
+        downloadQueue.enqueueHLS(url, cookies: cookies, fileName: downloadTitle(for: url), stripMarkedAds: hlsDownloadStripMarkedAds)
         showingDownloads = true
     }
 
