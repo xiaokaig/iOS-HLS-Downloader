@@ -1762,8 +1762,12 @@ struct ContentView: View {
     }
 
     private var addressBarDisplayValue: String {
-        let raw = currentPageURL?.absoluteString ?? browserAddress
-        if !browserController.isLoading && !addressBarFocused,
+        // While editing, the TextField must read back its own state. Reading
+        // WKWebView.url here would overwrite every keystroke with the old page URL.
+        let raw = addressBarFocused
+            ? browserAddress
+            : (currentPageURL?.absoluteString ?? browserAddress)
+        if !addressBarFocused && !browserController.isLoading,
            let title = browserController.webView?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
            !title.isEmpty { return title }
         if raw.hasPrefix("https://") { return String(raw.dropFirst(8)) }
