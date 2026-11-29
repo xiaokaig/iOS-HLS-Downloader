@@ -1291,6 +1291,15 @@ struct ContentView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(alistUploader.isUploading)
+                                if url.pathExtension.lowercased() == "ts" {
+                                    Button { packageExistingTS(url) } label: {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                            .font(.title3)
+                                            .frame(width: 34, height: 42)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("尝试封装为 MP4，保留原始 TS")
+                                }
                                 ShareLink(item: url) {
                                     Image(systemName: "square.and.arrow.up")
                                         .font(.title3)
