@@ -146,6 +146,8 @@ private struct BrowserShortcutEditor: View {
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @FocusState private var addressBarFocused: Bool
+    @State private var addressCopyFeedback: String?
     @StateObject private var downloader = HLSDownloadManager()
     @StateObject private var library = BrowserLibraryStore()
     @StateObject private var tabManager = BrowserTabManager()
@@ -283,6 +285,16 @@ struct ContentView: View {
                 Text("HLS 下载器 \(latest.version)（构建 \(latest.build)）已发布。\n\(latest.releaseNotes)")
             }
         }
+        .overlay(alignment: .top) {
+            if let addressCopyFeedback {
+                Text(addressCopyFeedback)
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 9)
+                    .background(.regularMaterial, in: Capsule())
+                    .padding(.top, 8)
+            }
+        }
         .alert("操作未完成", isPresented: Binding(
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
@@ -329,6 +341,11 @@ struct ContentView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .submitLabel(.go)
+                        .focused($addressBarFocused)
+                        .onChange(of: addressBarFocused) { focused in
+                            if focused { browserAddress = currentPageURL?.absoluteString ?? browserAddress }
+                        }
+                        .onLongPressGesture(minimumDuration: 0.65) { copyCurrentPageURL() }
                         .onSubmit(loadBrowserAddress)
                     if browserController.isLoading {
                         Button { browserController.stopLoading() } label: {
@@ -1716,9 +1733,20 @@ struct ContentView: View {
     }
 
     private var addressBarDisplayValue: String {
-        if browserAddress.hasPrefix("https://") { return String(browserAddress.dropFirst(8)) }
-        if browserAddress.hasPrefix("http://") { return String(browserAddress.dropFirst(7)) }
-        return browserAddress
+        let raw = currentPageURL?.absoluteString ?? browserAddress
+        if !browserController.isLoading && !addressBarFocused,
+           let title = browserController.webView?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty { return title }
+        if raw.hasPrefix("https://") { return String(raw.dropFirst(8)) }
+        if raw.hasPrefix("http://") { return String(raw.dropFirst(7)) }
+        return raw
+    }
+
+    private func copyCurrentPageURL() {
+        guard let url = currentPageURL else { return }
+        UIPasteboard.general.string = url.absoluteString
+        addressCopyFeedback = "已复制网页地址"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { addressCopyFeedback = nil }
     }
 
     private var currentPageURL: URL? {
