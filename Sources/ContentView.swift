@@ -63,7 +63,7 @@ private struct BrowserShortcutEditor: View {
     @State private var title: String
     @State private var url: String
     @State private var icon: String
-    @State private var isTVBox: Bool
+    @State private var shortcutType: String
 
     init(shortcut: BrowserShortcut, suggestions: [BrowserShortcut] = [], onSave: @escaping (BrowserShortcut) -> Void, onDelete: @escaping (UUID) -> Void) {
         self.shortcut = shortcut
@@ -73,7 +73,8 @@ private struct BrowserShortcutEditor: View {
         _title = State(initialValue: shortcut.title)
         _url = State(initialValue: shortcut.url)
         _icon = State(initialValue: shortcut.icon)
-        _isTVBox = State(initialValue: shortcut.isTVBox)
+        let initialType = shortcut.isTVBox ? "tvbox" : (shortcut.url.hasPrefix("app://") ? String(shortcut.url.dropFirst(6)) : "web")
+        _shortcutType = State(initialValue: initialType)
     }
 
     var body: some View {
@@ -88,17 +89,20 @@ private struct BrowserShortcutEditor: View {
                                     title = suggestion.title
                                     url = suggestion.url
                                     icon = suggestion.icon
-                                    isTVBox = suggestion.isTVBox
+                                    shortcutType = suggestion.isTVBox ? "tvbox" : (suggestion.url.hasPrefix("app://") ? String(suggestion.url.dropFirst(6)) : "web")
                                 }
                             }
                         }
                     }
                 }
-                Picker("入口类型", selection: $isTVBox) {
-                    Text("网页").tag(false)
-                    Text("TVBox").tag(true)
+                Picker("入口类型", selection: $shortcutType) {
+                    Text("网页").tag("web")
+                    Text("TVBox").tag("tvbox")
+                    Text("下载管理").tag("downloads")
+                    Text("已下载文件").tag("files")
+                    Text("书签").tag("bookmarks")
                 }
-                if !isTVBox {
+                if shortcutType == "web" {
                     TextField("网址", text: $url)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
@@ -119,19 +123,20 @@ private struct BrowserShortcutEditor: View {
                     Button("保存") {
                         let raw = url.trimmingCharacters(in: .whitespacesAndNewlines)
                         let normalized = raw.contains("://") ? raw : "https://" + raw
-                        let validURL = isTVBox || (URL(string: normalized).map {
+                        let validURL = shortcutType != "web" || (URL(string: normalized).map {
                             ["https", "http"].contains($0.scheme?.lowercased() ?? "") && $0.host != nil
                         } ?? false)
                         guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, validURL else { return }
                         var updated = shortcut
                         updated.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                        updated.icon = isTVBox ? "play.tv" : (icon.isEmpty ? "globe" : icon)
-                        updated.url = isTVBox ? "" : normalized
-                        updated.isTVBox = isTVBox
+                        let specialIcons = ["downloads": "arrow.down.circle", "files": "folder", "bookmarks": "bookmark"]
+                        updated.icon = shortcutType == "tvbox" ? "play.tv" : (shortcutType == "web" ? (icon.isEmpty ? "globe" : icon) : (specialIcons[shortcutType] ?? "square.grid.2x2"))
+                        updated.url = shortcutType == "tvbox" ? "" : (shortcutType == "web" ? normalized : "app://\(shortcutType)")
+                        updated.isTVBox = shortcutType == "tvbox"
                         onSave(updated)
                         dismiss()
                     }
-                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (!isTVBox && url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (shortcutType == "web" && url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
                 ToolbarItem(placement: .bottomBar) {
                     Button("删除此入口", role: .destructive) {
@@ -429,6 +434,12 @@ struct ContentView: View {
                                                 editingHomeShortcut = shortcut
                                             } else if shortcut.isTVBox {
                                                 showingTVBox = true
+                                            } else if shortcut.url == "app://downloads" {
+                                                showingDownloads = true
+                                            } else if shortcut.url == "app://files" {
+                                                showingFiles = true
+                                            } else if shortcut.url == "app://bookmarks" {
+                                                showingBookmarks = true
                                             } else if let url = URL(string: shortcut.url) {
                                                 browserAddress = url.absoluteString
                                                 browserController.load(url)
@@ -1044,7 +1055,12 @@ struct ContentView: View {
     }
 
     private var shortcutSuggestions: [BrowserShortcut] {
-        var values = tabManager.tabs.compactMap { tab -> BrowserShortcut? in
+        var values: [BrowserShortcut] = [
+            BrowserShortcut(title: "下载管理", icon: "arrow.down.circle", url: "app://downloads", isTVBox: false),
+            BrowserShortcut(title: "已下载文件", icon: "folder", url: "app://files", isTVBox: false),
+            BrowserShortcut(title: "书签", icon: "bookmark", url: "app://bookmarks", isTVBox: false)
+        ]
+        values += tabManager.tabs.compactMap { tab -> BrowserShortcut? in
             guard let url = URL(string: tab.url), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
             return BrowserShortcut(title: tab.title.isEmpty ? (url.host ?? "网页") : tab.title, icon: "globe", url: url.absoluteString, isTVBox: false)
         }
