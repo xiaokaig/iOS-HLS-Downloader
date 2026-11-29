@@ -446,7 +446,20 @@ final class HLSDownloadManager: ObservableObject {
             let vlcRemuxer = VLCTSRemuxer()
             do {
                 _ = try await vlcRemuxer.remux(source: urlAsset.url, destination: staged, timeout: 900)
-                try await Self.validateRemuxedVideo(staged)
+                // 封装收尾可能慢一拍：解析失败先别判死，给三次机会。
+                var validationError: Error?
+                for attempt in 0..<3 {
+                    do {
+                        try await Self.validateRemuxedVideo(staged)
+                        validationError = nil
+                        break
+                    } catch {
+                        if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                        validationError = error
+                        if attempt < 2 { try? await Task.sleep(nanoseconds: 800_000_000) }
+                    }
+                }
+                if let validationError { throw validationError }
                 try? FileManager.default.removeItem(at: destination)
                 try FileManager.default.moveItem(at: staged, to: destination)
                 return

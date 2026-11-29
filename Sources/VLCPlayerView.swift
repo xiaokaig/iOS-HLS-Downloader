@@ -117,10 +117,12 @@ final class VLCTSRemuxer: NSObject, VLCMediaPlayerDelegate {
     private var continuation: CheckedContinuation<URL, Error>?
     private var destination: URL?
     private var finished = false
+    private var finalizing = false
 
     func remux(source: URL, destination: URL, mux: String = "mp4", timeout: TimeInterval = 900) async throws -> URL {
         self.destination = destination
         self.finished = false
+        self.finalizing = false
         try? FileManager.default.removeItem(at: destination)
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             Task { @MainActor in
@@ -147,17 +149,12 @@ final class VLCTSRemuxer: NSObject, VLCMediaPlayerDelegate {
         guard !finished else { return }
         switch player.state {
         case .ended:
-            guard let destination,
-                  let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber,
-                  size.int64Value > 0 else {
-                finish(.failure(NSError(domain: "VLCRemux", code: 2, userInfo: [
-                    NSLocalizedDescriptionKey: "VLC 没有写出有效文件：sout 模块可能没有编进这个 MobileVLCKit"
-                ])))
-                player.stop()
-                return
-            }
-            finish(.success(destination))
+            // mp4 muxer 是在 stop 之后才写 moov 的：立刻读文件会拿到没有索引的半成品，
+            // 上面再包一层 AVURLAsset 就是 -11829 FileFailedToParse。这里先等大小稳定。
+            guard !finalizing else { return }
+            finalizing = true
             player.stop()
+            Task { @MainActor in await self.finishAfterSettle() }
         case .error:
             finish(.failure(NSError(domain: "VLCRemux", code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "VLC 播不开这个 TS，sout 封装失败"
@@ -166,6 +163,33 @@ final class VLCTSRemuxer: NSObject, VLCMediaPlayerDelegate {
         default:
             break
         }
+    }
+
+    /// 等 mp4 落盘收尾：大小连续 600ms 不再变化，才认为 moov 已经写完。
+    private func finishAfterSettle() async {
+        guard let destination else {
+            finish(.failure(NSError(domain: "VLCRemux", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "VLC 封装没有目标路径"
+            ])))
+            return
+        }
+        var lastSize: Int64 = -1
+        var stableTicks = 0
+        for _ in 0..<50 {                       // 最多等 10 秒
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if finished { return }
+            let size = ((try? FileManager.default.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber)?.int64Value ?? 0
+            if size > 0, size == lastSize { stableTicks += 1 } else { stableTicks = 0 }
+            lastSize = size
+            if stableTicks >= 3 { break }
+        }
+        guard lastSize > 0 else {
+            finish(.failure(NSError(domain: "VLCRemux", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "VLC 没有写出有效文件：sout 模块可能没有编进这个 MobileVLCKit"
+            ])))
+            return
+        }
+        finish(.success(destination))
     }
 
     private func finish(_ result: Result<URL, Error>) {
