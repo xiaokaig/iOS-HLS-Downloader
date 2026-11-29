@@ -277,6 +277,16 @@ final class HLSDownloadManager: ObservableObject {
         return finalURL
     }
 
+    func packageExistingTransportStream(_ sourceURL: URL) async throws -> URL {
+        guard sourceURL.pathExtension.lowercased() == "ts",
+              FileManager.default.fileExists(atPath: sourceURL.path) else {
+            throw HLSDownloadError.invalidResponse
+        }
+        let result = try await remuxTransportStream(sourceURL, discontinuityOffsets: [])
+        outputURL = result
+        return result
+    }
+
     func discardResumeCache() {
         if let directory = lastTaskDirectory {
             try? FileManager.default.removeItem(at: directory)
