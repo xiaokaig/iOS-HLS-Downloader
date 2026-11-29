@@ -411,19 +411,38 @@ final class HLSDownloadManager: ObservableObject {
             } catch {
                 let transcodeError = error
                 try? FileManager.default.removeItem(at: destination)
+                let summary = await Self.describeSource(sourceURL)
                 throw NSError(domain: "HLSRemuxFallback", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "AVFoundation 无损 MP4 封装失败：\(remuxError.localizedDescription)；AVFoundation 转码也失败：\(transcodeError.localizedDescription)。原始 TS 已保留。"
+                    NSLocalizedDescriptionKey: "AVFoundation 无损 MP4 封装失败：\(remuxError.localizedDescription)；AVFoundation 转码也失败：\(transcodeError.localizedDescription)。源流：\(summary)。原始 TS 已保留。"
                 ])
             }
         }
     }
 
     private func exportAssetToMP4(_ asset: AVAsset, destination: URL) async throws {
+        var errors: [String] = []
+        // 先试 AVAssetReader + AVAssetWriter 直通：不经过导出会话，
+        // 能绕开导出会话对该 TS 的拒绝（-11800，连 Passthrough 预设都不可用）。
+        if let urlAsset = asset as? AVURLAsset, urlAsset.url.isFileURL {
+            do {
+                try Self.passthroughRemux(sourceURL: urlAsset.url, destination: destination)
+                return
+            } catch {
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                errors.append("reader/writer 直通: \(error.localizedDescription)")
+                try? FileManager.default.removeItem(at: destination)
+            }
+        }
+
         let compatible = AVAssetExportSession.exportPresets(compatibleWith: asset)
         let presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality, AVAssetExportPresetMediumQuality]
             .filter { compatible.contains($0) }
-        guard !presets.isEmpty else { throw HLSDownloadError.invalidResponse }
-        var errors: [String] = []
+        guard !presets.isEmpty else {
+            let detail = errors.isEmpty ? "" : errors.joined(separator: " | ") + "；"
+            throw NSError(domain: "HLSRemuxExporter", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: detail + "AVFoundation 未提供任何可用的 MP4 导出预设"
+            ])
+        }
         for preset in presets {
             try Task.checkCancellation()
             try? FileManager.default.removeItem(at: destination)
@@ -461,6 +480,231 @@ final class HLSDownloadManager: ObservableObject {
         }
         throw NSError(domain: "HLSRemuxExporter", code: 3,
             userInfo: [NSLocalizedDescriptionKey: "AVFoundation MP4 export failed: " + errors.joined(separator: " | ")])
+    }
+
+    /// 直接把压缩样本从 TS 搬到 MP4，不重编码，也不经过 AVAssetExportSession。
+    private static func passthroughRemux(sourceURL: URL, destination: URL) async throws {
+        let asset = AVURLAsset(url: sourceURL)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        guard let videoTrack = videoTracks.first else {
+            throw remuxError("源文件没有视频轨道")
+        }
+        let videoFormats = try await videoTrack.load(.formatDescriptions)
+        let videoRange = try await videoTrack.load(.timeRange)
+        var startTime = videoRange.start
+        let audioTrack = (try await asset.loadTracks(withMediaType: .audio)).first
+        var audioFormats: [CMFormatDescription] = []
+        if let audioTrack {
+            audioFormats = try await audioTrack.load(.formatDescriptions)
+            // 两条轨起点可能差几十毫秒，取更早的那个，避免剪掉开头。
+            let audioStart = try await audioTrack.load(.timeRange).start
+            if CMTimeCompare(audioStart, startTime) < 0 { startTime = audioStart }
+        }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    try pumpRemux(
+                        asset: asset,
+                        videoTrack: videoTrack,
+                        videoHint: videoFormats.first,
+                        audioTrack: audioTrack,
+                        audioHint: audioFormats.first,
+                        startTime: startTime,
+                        destination: destination
+                    )
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+
+        let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { throw remuxError("直通写出的 MP4 为空") }
+    }
+
+    private static func pumpRemux(
+        asset: AVAsset,
+        videoTrack: AVAssetTrack,
+        videoHint: CMFormatDescription?,
+        audioTrack: AVAssetTrack?,
+        audioHint: CMFormatDescription?,
+        startTime: CMTime,
+        destination: URL
+    ) throws {
+        try? FileManager.default.removeItem(at: destination)
+        let reader = try AVAssetReader(asset: asset)
+        let writer = try AVAssetWriter(outputURL: destination, fileType: .mp4)
+
+        let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
+        videoOutput.alwaysCopiesSampleData = false
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: videoHint)
+        videoInput.expectsMediaDataInRealTime = false
+        guard reader.canAdd(videoOutput) else { throw remuxError("读取器不接受该视频轨") }
+        reader.add(videoOutput)
+        guard writer.canAdd(videoInput) else {
+            throw remuxError("写入器不接受该视频编码（\(describe(videoHint))），MP4 容器无法承载")
+        }
+        writer.add(videoInput)
+
+        var audioOutput: AVAssetReaderTrackOutput?
+        var audioInput: AVAssetWriterInput?
+        if let audioTrack {
+            let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: nil)
+            output.alwaysCopiesSampleData = false
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: audioHint)
+            input.expectsMediaDataInRealTime = false
+            // 音频装不进 MP4 就只搬视频，至少不整体失败。
+            if reader.canAdd(output), writer.canAdd(input) {
+                reader.add(output)
+                writer.add(input)
+                audioOutput = output
+                audioInput = input
+            }
+        }
+
+        guard writer.startWriting() else {
+            throw remuxError("无法开始写 MP4：\(writer.error?.localizedDescription ?? "未知原因")")
+        }
+        writer.startSession(atSourceTime: startTime)
+        guard reader.startReading() else {
+            writer.cancelWriting()
+            throw remuxError("无法读取源文件：\(reader.error?.localizedDescription ?? "未知原因")")
+        }
+
+        let queue = DispatchQueue(label: "app.hls.remux.pump")
+        let group = DispatchGroup()
+        var failure: Error?
+        let lock = NSLock()
+
+        func startPump(_ output: AVAssetReaderTrackOutput, _ input: AVAssetWriterInput) {
+            group.enter()
+            input.requestMediaDataWhenReady(on: queue) {
+                while input.isReadyForMoreMediaData {
+                    lock.lock()
+                    let stopped = failure != nil
+                    lock.unlock()
+                    if stopped {
+                        input.markAsFinished()
+                        group.leave()
+                        return
+                    }
+
+                    guard let sample = output.copyNextSampleBuffer() else {
+                        input.markAsFinished()
+                        group.leave()
+                        return
+                    }
+                    if !input.append(sample) {
+                        lock.lock()
+                        failure = remuxError("写入样本失败：\(writer.error?.localizedDescription ?? "未知原因")")
+                        lock.unlock()
+                        reader.cancelReading()
+                        input.markAsFinished()
+                        group.leave()
+                        return
+                    }
+                }
+            }
+        }
+
+        startPump(videoOutput, videoInput)
+        if let audioOutput, let audioInput { startPump(audioOutput, audioInput) }
+
+        // 兜底：写入器卡死时不能无限等，直接放弃这条路径交给后面的预设。
+        if group.wait(timeout: .now() + 900) == .timedOut {
+            reader.cancelReading()
+            writer.cancelWriting()
+            throw remuxError("直通超时（900 秒），写入器未完成")
+        }
+
+        lock.lock()
+        let pending = failure
+        lock.unlock()
+        if let pending {
+            reader.cancelReading()
+            writer.cancelWriting()
+            throw pending
+        }
+        if reader.status == .failed {
+            writer.cancelWriting()
+            throw remuxError("读取中途失败：\(reader.error?.localizedDescription ?? "未知原因")")
+        }
+
+        let done = DispatchSemaphore(value: 0)
+        writer.finishWriting { done.signal() }
+        done.wait()
+        guard writer.status == .completed else {
+            throw remuxError("MP4 写盘未完成（status=\(writer.status.rawValue)）：\(writer.error?.localizedDescription ?? "未知原因")")
+        }
+    }
+
+    private static func remuxError(_ message: String) -> NSError {
+        NSError(domain: "HLSRemuxReaderWriter", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
+    /// 供失败信息使用：把 codec/profile/分辨率/像素格式、采样率/声道压成一行。
+    private static func describeSource(_ url: URL) async -> String {
+        let asset = AVURLAsset(url: url)
+        var parts: [String] = []
+        if let video = (try? await asset.loadTracks(withMediaType: .video))?.first,
+           let format = try? await video.load(.formatDescriptions).first {
+            parts.append(describe(format))
+        }
+        if let audio = (try? await asset.loadTracks(withMediaType: .audio))?.first,
+           let format = try? await audio.load(.formatDescriptions).first {
+            parts.append(describe(format))
+        }
+        return parts.isEmpty ? "无法读取轨道信息" : parts.joined(separator: " + ")
+    }
+
+    private static func describe(_ format: CMFormatDescription?) -> String {
+        guard let format else { return "未知格式" }
+        let code = fourCC(CMFormatDescriptionGetMediaSubType(format))
+        switch CMFormatDescriptionGetMediaType(format) {
+        case kCMMediaType_Video:
+            let size = CMVideoFormatDescriptionGetDimensions(format)
+            let profile = describeVideoProfile(format)
+            return "\(code) \(size.width)x\(size.height)\(profile.isEmpty ? "" : " " + profile)"
+        case kCMMediaType_Audio:
+            if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee {
+                let rate = Int(asbd.mSampleRate.rounded())
+                return "\(code) \(rate)Hz \(Int(asbd.mChannelsPerFrame))ch"
+            }
+            return code
+        default:
+            return code
+        }
+    }
+
+    private static func describeVideoProfile(_ format: CMFormatDescription) -> String {
+        guard let extensions = CMFormatDescriptionGetExtensions(format) as? [String: Any] else { return "" }
+        let profileKey = kCMFormatDescriptionExtension_ProfileLevel as String
+        guard let level = extensions[profileKey] as? Int else { return "" }
+        let profile = (level >> 16) & 0xff
+        var parts: [String] = []
+        switch profile {
+        case 66: parts.append("Baseline")
+        case 77: parts.append("Main")
+        case 88: parts.append("Extended")
+        case 100: parts.append("High")
+        case 110: parts.append("High10")
+        case 122: parts.append("High422")
+        case 244: parts.append("High444")
+        default: parts.append("profile=\(profile)")
+        }
+        let levelIDC = level & 0xff
+        if levelIDC > 0 { parts.append("L\(Double(levelIDC) / 10.0)") }
+        return parts.joined(separator: " ")
+    }
+
+    private static func fourCC(_ value: FourCharCode) -> String {
+        let scalars = [24, 16, 8, 0].map { shift -> Character in
+            let byte = UInt8((value >> UInt32(shift)) & 0xff)
+            return (32...126).contains(byte) ? Character(UnicodeScalar(byte)) : "?"
+        }
+        return String(scalars)
     }
 
     private func transcodeTransportStream(_ sourceURL: URL, destination: URL) async throws -> URL {
