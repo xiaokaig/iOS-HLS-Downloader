@@ -14,8 +14,19 @@ struct TVBoxCatalogView: View {
     @State private var errorMessage: String?
     @State private var hasSearched = false
     @State private var page = 1
+    @AppStorage("tvboxHideEmptyCategories") private var hideEmptyCategories = true
+    @State private var emptyCategoryIDs: Set<String> = []
+    @State private var probeDone = 0
+    @State private var probeTotal = 0
 
     private var visibleVideos: [TVBoxVideo] { hasSearched ? searchResults : catalogVideos }
+
+    private var displayCategories: [TVBoxCategory] {
+        guard hideEmptyCategories else { return categories }
+        return categories.filter { !emptyCategoryIDs.contains($0.id) }
+    }
+
+    private var hiddenCategoryCount: Int { categories.filter { emptyCategoryIDs.contains($0.id) }.count }
 
     var body: some View {
         List {
@@ -50,13 +61,37 @@ struct TVBoxCatalogView: View {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 categoryButton(title: "全部", id: nil)
-                                ForEach(categories) { category in
+                                ForEach(displayCategories) { category in
                                     categoryButton(title: category.name, id: category.id)
                                 }
                             }
                             .padding(.vertical, 3)
                         }
                         .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+
+                        HStack(spacing: 6) {
+                            if probeTotal > 0 && probeDone < probeTotal {
+                                ProgressView().controlSize(.mini)
+                                Text("正在检查空分类 \(probeDone)/\(probeTotal)…")
+                            } else if !hideEmptyCategories {
+                                Image(systemName: "eye")
+                                Text("显示全部 \(categories.count) 个分类")
+                            } else if hiddenCategoryCount > 0 {
+                                Image(systemName: "line.3.horizontal.decrease.circle")
+                                Text("已隐藏 \(hiddenCategoryCount) 个空分类")
+                            } else {
+                                Image(systemName: "checkmark.circle")
+                                Text("分类都有片单")
+                            }
+                            Spacer()
+                            Toggle("隐藏空分类", isOn: $hideEmptyCategories)
+                                .labelsHidden()
+                                .onChange(of: hideEmptyCategories) { isOn in
+                                    if isOn { Task { await probeEmptyCategories() } }
+                                }
+                        }
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -113,7 +148,54 @@ struct TVBoxCatalogView: View {
         }
         .navigationTitle(site.name)
         .navigationBarTitleDisplayMode(.inline)
-        .task { await loadCatalog(categoryID: nil, page: 1) }
+        .task {
+            await loadCatalog(categoryID: nil, page: 1)
+            if let cached = TVBoxCategoryProbeCache.load(api: site.api) {
+                emptyCategoryIDs = cached
+            } else {
+                await probeEmptyCategories()
+            }
+        }
+    }
+
+    /// 逐个分类拉第一页，明确返回 0 条才判定为空；请求失败一律不算空，宁可多显示不错删。
+    @MainActor
+    private func probeEmptyCategories() async {
+        guard hideEmptyCategories, !categories.isEmpty, probeTotal == 0 else { return }
+        let targets = Array(categories.prefix(60))
+        probeTotal = targets.count
+        probeDone = 0
+        let found = await withTaskGroup(of: (String, Bool?).self) { group -> Set<String> in
+            var found: Set<String> = []
+            var done = 0
+            var index = 0
+            let limit = 4
+            while index < min(limit, targets.count) {
+                let id = targets[index].id
+                group.addTask { (id, await TVBoxAPIClient.categoryIsEmpty(site: site, categoryID: id)) }
+                index += 1
+            }
+            while let result = await group.next() {
+                done += 1
+                if let isEmpty = result.1, isEmpty { found.insert(result.0) }
+                let snapshot = found
+                let progress = done
+                await MainActor.run {
+                    emptyCategoryIDs = snapshot
+                    probeDone = progress
+                }
+                if index < targets.count {
+                    let id = targets[index].id
+                    group.addTask { (id, await TVBoxAPIClient.categoryIsEmpty(site: site, categoryID: id)) }
+                    index += 1
+                }
+            }
+            return found
+        }
+        emptyCategoryIDs = found
+        probeDone = 0
+        probeTotal = 0
+        TVBoxCategoryProbeCache.save(found, api: site.api)
     }
 
     private func categoryButton(title: String, id: String?) -> some View {
@@ -195,6 +277,23 @@ struct TVBoxCatalogView: View {
         } catch {
             errorMessage = "片单加载失败：\(error.localizedDescription)"
         }
+    }
+}
+
+private enum TVBoxCategoryProbeCache {
+    private static func key(_ api: String) -> String { "tvboxEmptyCategories.\(api)" }
+
+    /// 返回 nil 表示没有可用缓存（需要重新探测）；空集合是有效结果。
+    static func load(api: String) -> Set<String>? {
+        guard let dict = UserDefaults.standard.dictionary(forKey: key(api)),
+              let ids = dict["ids"] as? [String],
+              let stamp = dict["date"] as? Double else { return nil }
+        guard Date().timeIntervalSince1970 - stamp < 24 * 3600 else { return nil }
+        return Set(ids)
+    }
+
+    static func save(_ ids: Set<String>, api: String) {
+        UserDefaults.standard.set(["ids": Array(ids), "date": Date().timeIntervalSince1970], forKey: key(api))
     }
 }
 

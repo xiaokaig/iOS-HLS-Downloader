@@ -1579,26 +1579,13 @@ struct ContentView: View {
                         Label("重建浏览器", systemImage: "arrow.clockwise")
                     }
                 }
-                Section("完整诊断日志") {
-                    Text(AppDiagnostics.shared.recentText)
-                        .font(.system(size: 10, design: .monospaced))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .lineLimit(300)
-                    Button {
-                        UIPasteboard.general.string = AppDiagnostics.shared.copyRecent(maxLines: 200)
+                Section("诊断日志") {
+                    NavigationLink {
+                        AppDiagnosticsLogView()
                     } label: {
-                        Label("复制最近日志（最多200行）", systemImage: "doc.on.doc")
+                        Label("查看诊断日志", systemImage: "doc.text.magnifyingglass")
                     }
-                    ShareLink(item: AppDiagnostics.shared.exportURL()) {
-                        Label("导出日志文件", systemImage: "square.and.arrow.up")
-                    }
-                    Button {
-                        AppDiagnostics.shared.refresh()
-                    } label: {
-                        Label("刷新日志", systemImage: "arrow.clockwise")
-                    }
-                    Text("从应用启动开始记录，最多约 2MB；相同事件自动合并；复制仅包含最近 200 行。")
+                    Text("日志挪到二级页面，设置页不再读取全文；需要复制或导出时点进去。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -2402,5 +2389,58 @@ struct ContentView: View {
             }
         }
         refreshFiles()
+    }
+}
+
+/// 诊断日志二级页：只有点进来才读取日志正文，避免设置页每次开都加载几万字。
+struct AppDiagnosticsLogView: View {
+    @ObservedObject private var diagnostics = AppDiagnostics.shared
+    @State private var showFullLog = false
+
+    private var previewText: String {
+        let text = diagnostics.recentText
+        guard !showFullLog else { return text.isEmpty ? "暂无日志" : text }
+        guard !text.isEmpty else { return "暂无日志" }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        return lines.suffix(120).joined(separator: "\n")
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Button {
+                    UIPasteboard.general.string = diagnostics.copyRecent(maxLines: 200)
+                } label: {
+                    Label("复制最近 200 行", systemImage: "doc.on.doc")
+                }
+                ShareLink(item: diagnostics.exportURL()) {
+                    Label("导出日志文件", systemImage: "square.and.arrow.up")
+                }
+                Button {
+                    diagnostics.refresh()
+                } label: {
+                    Label("刷新日志", systemImage: "arrow.clockwise")
+                }
+            }
+
+            Section {
+                Text(previewText)
+                    .font(.system(size: 10, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(showFullLog ? "只看最近 120 行" : "加载完整日志") {
+                    showFullLog.toggle()
+                    if showFullLog { diagnostics.refresh() }
+                }
+                .font(.caption)
+            } header: {
+                Text(showFullLog ? "完整日志" : "最近 120 行")
+            } footer: {
+                Text("从应用启动开始记录，最多约 2MB；相同事件自动合并；复制仅包含最近 200 行。")
+            }
+        }
+        .navigationTitle("诊断日志")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { diagnostics.refresh() }
     }
 }

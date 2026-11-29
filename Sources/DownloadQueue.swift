@@ -343,13 +343,15 @@ final class DownloadQueueManager: ObservableObject {
         for item in items where item.state == .downloading {
             item.state = .paused
             item.status = "系统后台时间到期，已暂停"
+            item.runner?.cancel()
             if let direct = item.directManager {
                 direct.pause()
-                activeIDs.remove(item.id)
-                activeURLs.remove(item.sourceURL.absoluteString)
-            } else {
-                item.runner?.cancel()
             }
+            // 不管挂的是哪种下载器，都要把占位放开；以前只有直链分支释放，
+            // HLS 的 id 会一直挂在 activeIDs 里，回前台后 pump() 认为它还在跑，
+            // 队列就永久卡在“排队中”。
+            activeIDs.remove(item.id)
+            activeURLs.remove(item.sourceURL.absoluteString)
         }
         if backgroundTaskID != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundTaskID)

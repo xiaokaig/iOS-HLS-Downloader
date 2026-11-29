@@ -201,20 +201,28 @@ final class VLCTSRemuxer: NSObject, VLCMediaPlayerDelegate {
         finish(.success(destination))
     }
 
-    /// 尾部 8 MB 里找 moov box（VLC 的 mp4 muxer 把索引放在文件末尾）。
+    /// 头部或尾部 8 MB 里出现 moov 就算索引已写完。
+    /// VLC 有时把 moov 写在文件头（ftyp 紧跟 moov），只扫尾部会漏判成“容器不完整”。
     private static func containsMoov(_ url: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
         defer { try? handle.close() }
         let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        guard size > 0 else { return false }
         let window: Int64 = 8 * 1024 * 1024
-        let start = size > window ? size - window : 0
-        do {
-            try handle.seek(toOffset: UInt64(start))
-            guard let tail = try handle.readToEnd() else { return false }
-            return tail.range(of: Data("moov".utf8)) != nil
-        } catch {
-            return false
+        var windows: [(offset: UInt64, length: Int64)] = [(0, min(size, window))]
+        if size > window { windows.append((UInt64(size - window), window)) }
+        for range in windows {
+            do {
+                try handle.seek(toOffset: range.offset)
+                if let chunk = try handle.read(upToCount: Int(range.length)),
+                   chunk.range(of: Data("moov".utf8)) != nil {
+                    return true
+                }
+            } catch {
+                continue
+            }
         }
+        return false
     }
 
     private func finish(_ result: Result<URL, Error>) {

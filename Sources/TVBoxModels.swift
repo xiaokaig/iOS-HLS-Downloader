@@ -207,6 +207,16 @@ enum TVBoxAPIClient {
         return CatalogResult(categories: categories, videos: videos)
     }
 
+    /// 只判定分类里有没有片单：成功且返回 0 条才算空，网络/解析失败返回 nil 表示“不知道”。
+    static func categoryIsEmpty(site: TVBoxSite, categoryID: String) async -> Bool? {
+        do {
+            let result = try await catalog(site: site, categoryID: categoryID, page: 1)
+            return result.videos.isEmpty
+        } catch {
+            return nil
+        }
+    }
+
     static func search(site: TVBoxSite, keyword: String, page: Int = 1) async throws -> [TVBoxVideo] {
         guard site.type == 0 || site.type == 1 else { throw TVBoxSourceError.unsupportedSite }
         let term = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -218,24 +228,106 @@ enum TVBoxAPIClient {
     static func detail(site: TVBoxSite, video: TVBoxVideo) async throws -> TVBoxVideoDetail {
         guard site.type == 0 || site.type == 1 else { throw TVBoxSourceError.unsupportedSite }
         let data = try await request(site: site, parameters: [("ac", "detail"), ("ids", video.id)])
-        let records = try decodeRecords(data)
-        guard let record = records.first else { throw TVBoxSourceError.invalidResponse }
-        let resolvedVideo = makeVideo(record) ?? video
-        let from = string(record, keys: ["vod_play_from", "play_from", "vod_playfrom"])
-        let rawURLs = string(record, keys: ["vod_play_url", "play_url", "vod_playurl"])
-        let sourceNames = from.components(separatedBy: "$$$")
-        let sourceLists = rawURLs.components(separatedBy: "$$$")
-        let sources = sourceLists.enumerated().map { index, raw -> TVBoxPlaySource in
-            let name = index < sourceNames.count && !sourceNames[index].isEmpty ? sourceNames[index] : "线路 \(index + 1)"
-            let episodes = raw.components(separatedBy: "#").enumerated().compactMap { episodeIndex, item -> TVBoxEpisode? in
-                let parts = item.components(separatedBy: "$")
-                guard let address = parts.last, address.contains("://") else { return nil }
-                let episodeName = parts.count > 1 ? parts.dropLast().joined(separator: "$") : "第 \(episodeIndex + 1) 集"
-                return TVBoxEpisode(id: "\(index)-\(episodeIndex)-\(address)", name: episodeName, url: address)
+        let records = (try? decodeRecords(data)) ?? []
+        let resolvedVideo = records.first.flatMap(makeVideo) ?? video
+
+        // JSON CMS：vod_play_from / vod_play_url 用 $$$ 和 # 分隔。
+        var sources: [TVBoxPlaySource] = []
+        if let record = records.first {
+            let from = string(record, keys: ["vod_play_from", "play_from", "vod_playfrom"])
+            let rawURLs = string(record, keys: ["vod_play_url", "play_url", "vod_playurl"])
+            if !rawURLs.isEmpty {
+                let sourceNames = from.components(separatedBy: "$$$")
+                sources = rawURLs.components(separatedBy: "$$$").enumerated().compactMap { index, raw in
+                    let name = index < sourceNames.count && !sourceNames[index].isEmpty ? sourceNames[index] : "线路 \(index + 1)"
+                    return makePlaySource(name: name, raw: raw, index: index)
+                }.filter { !$0.episodes.isEmpty }
             }
-            return TVBoxPlaySource(id: "\(index)-\(name)", name: name, episodes: episodes)
-        }.filter { !$0.episodes.isEmpty }
+        }
+        // XML CMS（MacCMS）：线路在 <dl><dd flag="线路名">第1集$地址#…</dd></dl> 里。
+        if sources.isEmpty {
+            sources = xmlPlaySources(data)
+        }
+        guard !sources.isEmpty else { throw TVBoxSourceError.invalidResponse }
         return TVBoxVideoDetail(video: resolvedVideo, playSources: sources)
+    }
+
+    private static func makePlaySource(name: String, raw: String, index: Int) -> TVBoxPlaySource {
+        let decoded = raw.replacingOccurrences(of: "\r", with: "")
+        let episodes = decoded.components(separatedBy: "#").enumerated().compactMap { episodeIndex, item -> TVBoxEpisode? in
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let parts = trimmed.components(separatedBy: "$")
+            guard let address = parts.last?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  ["http", "https"].contains(URL(string: address)?.scheme?.lowercased() ?? "") else { return nil }
+            let episodeName = parts.count > 1 ? parts.dropLast().joined(separator: "$") : "第 \(episodeIndex + 1) 集"
+            return TVBoxEpisode(id: "\(index)-\(episodeIndex)-\(address)", name: episodeName, url: address)
+        }
+        return TVBoxPlaySource(id: "\(index)-\(name)", name: name, episodes: episodes)
+    }
+
+    /// 解析 XML CMS 的播放线路；带 flag 的 dd 优先，没有 flag 时按单线路处理。
+    static func xmlPlaySources(_ data: Data) -> [TVBoxPlaySource] {
+        guard let text = xmlText(data) else { return [] }
+        let flagged = regexMatches(pattern: "<dd[^>]*flag=[\"']([^\"']*)[\"'][^>]*>(.*?)</dd>", in: text)
+        var sources: [TVBoxPlaySource] = []
+        for (index, groups) in flagged.enumerated() {
+            let name = decodeEntities(groups[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = decodeEntities(stripCDATA(groups[2]))
+            let source = makePlaySource(name: name.isEmpty ? "线路 \(index + 1)" : name, raw: raw, index: index)
+            if !source.episodes.isEmpty { sources.append(source) }
+        }
+        if !sources.isEmpty { return sources }
+
+        let bare = regexMatches(pattern: "<dd[^>]*>(.*?)</dd>", in: text)
+        for (index, groups) in bare.enumerated() {
+            let raw = decodeEntities(stripCDATA(groups[1]))
+            let source = makePlaySource(name: "线路 \(index + 1)", raw: raw, index: index)
+            if !source.episodes.isEmpty { sources.append(source) }
+        }
+        return sources
+    }
+
+    static func xmlCategories(_ data: Data) -> [TVBoxCategory] {
+        guard let text = xmlText(data) else { return [] }
+        return regexMatches(pattern: "<ty[^>]*id=[\"']([^\"']*)[\"'][^>]*>([^<]*)</ty>", in: text).enumerated().compactMap { index, groups in
+            let name = decodeEntities(groups[2]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty else { return nil }
+            let id = groups[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            return TVBoxCategory(id: id.isEmpty ? String(index + 1) : id, name: name)
+        }
+    }
+
+    private static func xmlText(_ data: Data) -> String? {
+        if let text = String(data: data, encoding: .utf8) { return text }
+        if let text = String(data: data, encoding: .isoLatin1) { return text }
+        return nil
+    }
+
+    private static func stripCDATA(_ value: String) -> String {
+        value.replacingOccurrences(of: "<![CDATA[", with: "")
+            .replacingOccurrences(of: "]]>", with: "")
+    }
+
+    private static func decodeEntities(_ value: String) -> String {
+        var result = stripCDATA(value)
+        let pairs = [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&nbsp;", " "), ("&amp;", "&")]
+        for (entity, replacement) in pairs {
+            result = result.replacingOccurrences(of: entity, with: replacement)
+        }
+        return result
+    }
+
+    private static func regexMatches(pattern: String, in text: String) -> [[String]] {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]) else { return [] }
+        let full = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.matches(in: text, options: [], range: full).map { match in
+            (0..<match.numberOfRanges).map { index in
+                guard index < match.numberOfRanges,
+                      let range = Range(match.range(at: index), in: text) else { return "" }
+                return String(text[range])
+            }
+        }
     }
 
     private static func request(site: TVBoxSite, parameters: [(String, String)]) async throws -> Data {
@@ -258,15 +350,19 @@ enum TVBoxAPIClient {
     }
 
     private static func decodeCategories(_ data: Data) -> [TVBoxCategory] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-        let dataObject = root["data"] as? [String: Any]
-        let raw = (root["class"] as? [[String: Any]]) ?? (dataObject?["class"] as? [[String: Any]]) ?? []
-        return raw.enumerated().compactMap { index, item in
-            let id = stringValue(item["type_id"] ?? item["id"] ?? item["typeId"])
-            let name = stringValue(item["type_name"] ?? item["name"] ?? item["typeName"])
-            guard !name.isEmpty else { return nil }
-            return TVBoxCategory(id: id.isEmpty ? String(index + 1) : id, name: name)
+        if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let dataObject = root["data"] as? [String: Any]
+            let raw = (root["class"] as? [[String: Any]]) ?? (dataObject?["class"] as? [[String: Any]]) ?? []
+            let categories = raw.enumerated().compactMap { index, item -> TVBoxCategory? in
+                let id = stringValue(item["type_id"] ?? item["id"] ?? item["typeId"])
+                let name = stringValue(item["type_name"] ?? item["name"] ?? item["typeName"])
+                guard !name.isEmpty else { return nil }
+                return TVBoxCategory(id: id.isEmpty ? String(index + 1) : id, name: name)
+            }
+            if !categories.isEmpty { return categories }
         }
+        // XML CMS：<class><ty id="1">电影</ty>…</class>
+        return xmlCategories(data)
     }
 
     private static func decodeVideos(_ data: Data) throws -> [TVBoxVideo] {

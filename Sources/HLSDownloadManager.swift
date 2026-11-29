@@ -269,7 +269,10 @@ final class HLSDownloadManager: ObservableObject {
             do {
                 finalURL = try await remuxTransportStream(destination, discontinuityOffsets: discontinuityOffsets)
             } catch {
-                conversionWarning = "MP4 完整性验证/转换失败，已保留原始 TS 文件：\(error.localizedDescription)"
+                // 取消（后台时间到期、用户暂停）不是“转换失败”，往上抛让队列按暂停处理，
+                // 否则用户看到的是一句假的“转换失败、已保留 TS”。
+                if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                conversionWarning = "MP4 完整性验证/转换失败，已保留原始 TS 文件：\(Self.detail(of: error))"
             }
         }
         outputURL = finalURL

@@ -51,6 +51,7 @@ enum HLSPlaybackAdFilter {
         let firstRetainedSequence = parsed.segments.first(where: { !$0.isAd })?.sequence ?? parsed.mediaSequence
         var pendingSegmentTags: [String] = []
         var carryDiscontinuity = false
+        var hasEmittedSegment = false
         for line in lines {
             if line.hasPrefix("#EXTINF:") {
                 pendingSegmentTags.append(line)
@@ -59,12 +60,19 @@ enum HLSPlaybackAdFilter {
                     throw HLSParserError.invalidURL
                 }
                 if !adURLs.contains(absoluteURL.absoluteString) {
-                    if carryDiscontinuity && !pendingSegmentTags.contains("#EXT-X-DISCONTINUITY") {
+                    // 开头那段广告被删掉后，第一个保留分片前面不能挂 EXT-X-DISCONTINUITY：
+                    // 播放列表首个分片前带断点属于非法用法，AVPlayer 会直接卡在加载态。
+                    if carryDiscontinuity, hasEmittedSegment, !pendingSegmentTags.contains("#EXT-X-DISCONTINUITY") {
                         output.append("#EXT-X-DISCONTINUITY")
                     }
-                    output.append(contentsOf: pendingSegmentTags)
+                    if hasEmittedSegment {
+                        output.append(contentsOf: pendingSegmentTags)
+                    } else {
+                        output.append(contentsOf: pendingSegmentTags.filter { $0 != "#EXT-X-DISCONTINUITY" })
+                    }
                     output.append(absoluteURL.absoluteString)
                     carryDiscontinuity = false
+                    hasEmittedSegment = true
                 } else if pendingSegmentTags.contains("#EXT-X-DISCONTINUITY") {
                     carryDiscontinuity = true
                 }

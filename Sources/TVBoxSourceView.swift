@@ -197,7 +197,7 @@ struct TVBoxSourceView: View {
                         if let spider = parsedSource.spiderReference, !spider.isEmpty {
                             Text("Spider：\(spider)").font(.caption).foregroundStyle(.secondary)
                         }
-                        Text("标准 XML/JSON CMS 支持分类片单、搜索、详情和直链播放。Spider、扩展 API、直播及解析器暂不执行。")
+                        Text("标准 XML/JSON CMS 支持分类片单、搜索、详情和直链播放。Spider、扩展 API、直播及解析器暂不执行，已自动排在列表末尾。")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                     .padding(16)
@@ -207,26 +207,36 @@ struct TVBoxSourceView: View {
                         HStack {
                             Text("站点列表").font(.headline)
                             Spacer()
-                            Text("\(parsedSource.sites.count) 个站点").font(.caption).foregroundStyle(.secondary)
+                            Text("\(supportedSites.count) 个可用").font(.caption).foregroundStyle(.secondary)
                         }
-                        ForEach(parsedSource.sites) { site in
-                            if (site.type == 0 || site.type == 1) && site.searchable {
-                                NavigationLink {
-                                    TVBoxCatalogView(site: site, onPlay: { playback in
-                                        activeResumePosition = 0
-                                        activePlayback = playback
-                                        TVBoxPlaybackHistory.shared.record(playback, position: 0, duration: 0)
-                                    })
-                                } label: {
-                                    siteRow(site, enabled: true)
-                                        .padding(12)
-                                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-                                }
-                                .buttonStyle(.plain)
-                            } else {
+                        ForEach(supportedSites) { site in
+                            NavigationLink {
+                                TVBoxCatalogView(site: site, onPlay: { playback in
+                                    activeResumePosition = 0
+                                    activePlayback = playback
+                                    TVBoxPlaybackHistory.shared.record(playback, position: 0, duration: 0)
+                                })
+                            } label: {
+                                siteRow(site, enabled: true)
+                                    .padding(12)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        if !unsupportedSites.isEmpty {
+                            HStack(spacing: 6) {
+                                Image(systemName: "nosign").font(.caption2)
+                                Text("暂不支持 \(unsupportedSites.count) 个站点（Spider / 扩展 API / 不可搜索），已置底")
+                                    .font(.caption2)
+                                Spacer()
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 6)
+                            ForEach(unsupportedSites) { site in
                                 siteRow(site, enabled: false)
                                     .padding(12)
                                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+                                    .opacity(0.72)
                             }
                         }
                     }
@@ -275,6 +285,18 @@ struct TVBoxSourceView: View {
                 .background(.black)
             }
         }
+    }
+
+    private var supportedSites: [TVBoxSite] {
+        (parsedSource?.sites ?? []).filter(isSupportedSite)
+    }
+
+    private var unsupportedSites: [TVBoxSite] {
+        (parsedSource?.sites ?? []).filter { !isSupportedSite($0) }
+    }
+
+    private func isSupportedSite(_ site: TVBoxSite) -> Bool {
+        (site.type == 0 || site.type == 1) && site.searchable
     }
 
     private func sourceMetric(_ title: String, value: String) -> some View {
