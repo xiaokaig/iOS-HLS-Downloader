@@ -3,6 +3,7 @@ import SwiftUI
 @MainActor
 struct AppUpdateView: View {
     @StateObject private var updateService = AppUpdateService()
+    @AppStorage("updateManifestURLOverride") private var manifestOverride = ""
 
     var body: some View {
         List {
@@ -52,6 +53,17 @@ struct AppUpdateView: View {
                     }
                 }
                 .disabled(updateService.isChecking)
+            }
+            Section {
+                TextField("留空则用内置地址", text: $manifestOverride)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .font(.caption)
+            } header: {
+                Text("更新源")
+            } footer: {
+                Text("AList 分享重建后 ID 会变，在这里填新地址即可，不用重新打包。")
             }
         }
         .navigationTitle("检查更新")

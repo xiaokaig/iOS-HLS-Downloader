@@ -42,6 +42,7 @@ struct HLSPlayerScreen: View {
     @State private var downloadFeedback: String?
     @AppStorage("hlsStripMarkedAds") private var stripMarkedAds = true
     @AppStorage("hlsDownloadStripMarkedAds") private var stripAdsOnDownload = true
+    @AppStorage("hlsDeleteSourceAfterManualConvert") private var deleteSourceAfterManualConvert = false
 
     init(
         url: URL,
@@ -487,6 +488,7 @@ struct HLSPlayerScreen: View {
                 Menu {
                     Toggle("播放时跳过广告片段", isOn: $stripMarkedAds)
                     Toggle("下载时跳过广告分片", isOn: $stripAdsOnDownload)
+                    Toggle("手动转换后删除源 TS", isOn: $deleteSourceAfterManualConvert)
                 } label: {
                     Label(stripMarkedAds ? "去广告已开" : "去广告已关", systemImage: "scissors")
                         .font(.system(size: 12, weight: .semibold))

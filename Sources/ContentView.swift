@@ -170,6 +170,7 @@ struct ContentView: View {
     @AppStorage("browserZoomLevel") private var browserZoomLevel = 1.0
     @AppStorage("hlsSniffingEnabled") private var hlsSniffingEnabled = true
     @AppStorage("hlsDownloadStripMarkedAds") private var hlsDownloadStripMarkedAds = true
+    @AppStorage("hlsDeleteSourceAfterManualConvert") private var deleteSourceAfterManualConvert = false
     @AppStorage("videoSniffingEnabled") private var videoSniffingEnabled = true
     @AppStorage("adRedirectBlockingEnabled") private var adRedirectBlockingEnabled = false
     @AppStorage("popupBlockingEnabled") private var popupBlockingEnabled = false
@@ -2331,6 +2332,9 @@ struct ContentView: View {
             let packager = HLSDownloadManager()
             do {
                 _ = try await packager.packageExistingTransportStream(url)
+                if deleteSourceAfterManualConvert {
+                    try? FileManager.default.removeItem(at: url)
+                }
                 refreshFiles()
             } catch {
                 errorMessage = "TS 封装失败：\(error.localizedDescription)"

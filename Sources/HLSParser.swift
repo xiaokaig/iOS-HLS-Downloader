@@ -129,19 +129,61 @@ enum HLSParser {
             return HLSPlaylist(variants: variants.sorted { $0.bandwidth > $1.bandwidth }, segments: [], mediaSequence: mediaSequence, isEndList: isEndList)
         }
         guard !segments.isEmpty else { throw HLSParserError.emptyPlaylist }
-        let markedSegments = markLikelyLeadingAdSegments(segments)
+        let markedSegments = markLikelyAdSegments(segments)
         return HLSPlaylist(variants: [], segments: markedSegments, mediaSequence: mediaSequence, isEndList: isEndList)
     }
 
-    private static func markLikelyLeadingAdSegments(_ segments: [HLSSegment]) -> [HLSSegment] {
-        // Never infer ads from CDN/host changes. Legitimate HLS streams commonly
-        // switch CDN hosts for failover, bitrate variants, or signed segment URLs.
-        // Only explicit HLS ad markers and unmistakable ad URL tokens are safe
-        // enough to remove without risking loss of programme content.
+    private static func markLikelyAdSegments(_ segments: [HLSSegment]) -> [HLSSegment] {
+        // 只按“明确证据”判广告，不单凭 CDN/host 变化下结论——正文换 CDN 很常见。
+        // 这里的两条证据都带互证：加密状态 + 目录身份 + 时长占比。
         let adTokens = ["advert", "/ad/", "/ads/", "preroll", "pre-roll", "vast", "commercial", "promo"]
-        return segments.map { segment in
+        var adIndices = Set<Int>()
+        for (index, segment) in segments.enumerated() {
             let address = segment.url.absoluteString.lowercased()
-            return HLSSegment(
+            if adTokens.contains(where: { address.contains($0) }) { adIndices.insert(index) }
+        }
+        guard segments.count > 1 else { return applying(adIndices, to: segments) }
+
+        // 按 EXT-X-DISCONTINUITY 切块，逐块判定
+        var blocks: [[Int]] = []
+        for (index, segment) in segments.enumerated() {
+            if segment.startsDiscontinuity || blocks.isEmpty { blocks.append([]) }
+            blocks[blocks.count - 1].append(index)
+        }
+        func duration(_ block: [Int]) -> Double { block.reduce(0) { $0 + segments[$1].duration } }
+        func encryptedFraction(_ block: [Int]) -> Double {
+            guard !block.isEmpty else { return 0 }
+            return Double(block.filter { segments[$0].key != nil }.count) / Double(block.count)
+        }
+        func signature(_ index: Int) -> String {
+            let url = segments[index].url
+            return (url.host ?? "") + url.deletingLastPathComponent().path
+        }
+
+        let total = segments.reduce(0) { $0 + $1.duration }
+        if let body = blocks.max(by: { duration($0) < duration($1) }) {
+            let bodySignature = body.first.map(signature) ?? ""
+            let bodyEncrypted = encryptedFraction(body)
+            for block in blocks where block.count >= 2 && block != body {
+                let blockDuration = duration(block)
+                let blockSignature = block.first.map(signature) ?? ""
+                // 硬证据：整块明文，而正文是加密的——这类站的广告就是明文挂另一台 CDN
+                if encryptedFraction(block) == 0, bodyEncrypted > 0.5 {
+                    adIndices.formUnion(block)
+                    continue
+                }
+                // 软证据：≤30 秒的短插播 + 目录身份不同 + 只占全长一小段
+                if blockDuration <= 30, blockSignature != bodySignature, total >= blockDuration * 3 {
+                    adIndices.formUnion(block)
+                }
+            }
+        }
+        return applying(adIndices, to: segments)
+    }
+
+    private static func applying(_ adIndices: Set<Int>, to segments: [HLSSegment]) -> [HLSSegment] {
+        segments.enumerated().map { index, segment in
+            HLSSegment(
                 id: segment.id,
                 sequence: segment.sequence,
                 url: segment.url,
@@ -150,7 +192,7 @@ enum HLSParser {
                 key: segment.key,
                 map: segment.map,
                 startsDiscontinuity: segment.startsDiscontinuity,
-                isAd: segment.isAd || adTokens.contains(where: { address.contains($0) })
+                isAd: segment.isAd || adIndices.contains(index)
             )
         }
     }

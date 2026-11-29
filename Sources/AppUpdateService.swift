@@ -17,7 +17,15 @@ final class AppUpdateService: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var status = "点击按钮检查最新版本"
 
-    private let manifestURL = URL(string: "https://alist.xiaokaig.top/sp/Os4q5ImL?type=preview")!
+    /// 内置的 AList 分享地址；分享一旦重建 ID 就变，所以在「检查更新」页留了覆盖入口，
+    /// 不必为了换个地址重新打包。
+    private static let defaultManifestURL = "https://alist.xiaokaig.top/sp/Os4q5ImL?type=preview"
+
+    private var manifestURL: URL {
+        let override = (UserDefaults.standard.string(forKey: "updateManifestURLOverride") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return URL(string: override.isEmpty ? Self.defaultManifestURL : override) ?? URL(string: Self.defaultManifestURL)!
+    }
 
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知"
