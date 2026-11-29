@@ -92,6 +92,7 @@ struct HLSPlayerScreen: View {
     @State private var dragOffset: CGFloat = 0
     @State private var controlsVisible = true
     @State private var hideControlsTask: Task<Void, Never>?
+    @State private var seekFeedback: String?
 
     private var usesVLC: Bool {
         ["ts", "mkv", "avi", "webm"].contains(currentURL.pathExtension.lowercased())
@@ -137,6 +138,14 @@ struct HLSPlayerScreen: View {
                     if controlsVisible { scheduleControlsHide() }
                     else { hideControlsTask?.cancel() }
                 }
+            )
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 28)
+                    .onEnded { value in
+                        guard abs(value.translation.width) > 55,
+                              abs(value.translation.width) > abs(value.translation.height) * 1.25 else { return }
+                        seekBySwipe(value.translation.width)
+                    }
             )
 
             if isPreparingFilteredPlaylist {
@@ -197,7 +206,15 @@ struct HLSPlayerScreen: View {
             }
         }
         .overlay(alignment: .bottom) {
-            if let downloadFeedback {
+            if let seekFeedback {
+                Text(seekFeedback)
+                    .font(.headline.monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 11)
+                    .background(.black.opacity(0.76), in: Capsule())
+                    .padding(.bottom, 72)
+            } else if let downloadFeedback {
                 Text(downloadFeedback)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.white)
@@ -353,6 +370,25 @@ struct HLSPlayerScreen: View {
             .padding(.vertical, 8)
             .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
         }
+    }
+
+    private func seekBySwipe(_ translation: CGFloat) {
+        let delta = Double(translation) * 0.25
+        let current = usesVLC ? lastKnownPlaybackPosition : (player?.currentTime().seconds ?? lastKnownPlaybackPosition)
+        let duration = usesVLC ? lastKnownPlaybackDuration : (player?.currentItem?.duration.seconds ?? lastKnownPlaybackDuration)
+        guard duration.isFinite, duration > 0 else { return }
+        let target = min(max(0, current + delta), duration)
+        if usesVLC {
+            vlcSeekRequest = target
+            lastKnownPlaybackPosition = target
+        } else {
+            player?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        }
+        let signed = delta >= 0 ? "+" : "−"
+        seekFeedback = "\(signed)\(formattedPlaybackTime(abs(delta)))  ·  \(formattedPlaybackTime(target))"
+        controlsVisible = true
+        scheduleControlsHide()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { seekFeedback = nil }
     }
 
     private func formattedPlaybackTime(_ value: Double) -> String {
