@@ -1002,7 +1002,7 @@ struct BrowserView: UIViewRepresentable {
                 guard let value = message.body as? String, let url = URL(string: value),
                       ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return }
                 if isPopupBlockingEnabled {
-                    AppDiagnostics.shared.log("ADBLOCK", "已拦截 window.open 弹窗 url=\\(AppDiagnostics.safeURL(url))")
+                    AppDiagnostics.shared.log("ADBLOCK", "已拦截 window.open 弹窗 url=\(AppDiagnostics.safeURL(url))")
                     return
                 }
                 AppDiagnostics.shared.log("TAB", "window.open 已转入应用标签 url=\\(AppDiagnostics.safeURL(url))")

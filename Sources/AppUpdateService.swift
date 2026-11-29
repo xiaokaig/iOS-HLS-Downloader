@@ -64,12 +64,12 @@ final class AppUpdateService: ObservableObject {
             var ota = string(["otaUrl", "ota_url"])
             if ota == nil, let manifest = string(["manifest", "manifestUrl", "manifest_url"]) {
                 var components = URLComponents()
-                components.scheme = "itms-services"
-                components.queryItems = [
-                    URLQueryItem(name: "action", value: "download-manifest"),
-                    URLQueryItem(name: "url", value: manifest)
-                ]
-                ota = components.string
+                components.scheme = "https"
+                components.host = "ota-placeholder.invalid"
+                components.queryItems = [URLQueryItem(name: "url", value: manifest)]
+                if let query = components.percentEncodedQuery {
+                    ota = "itms-services://?action=download-manifest&\(query)"
+                }
             }
             guard let ota, URL(string: ota)?.scheme?.lowercased() == "itms-services" else {
                 throw URLError(.cannotParseResponse)

@@ -210,7 +210,6 @@ struct ContentView: View {
     @State private var directURL = ""
     @State private var directFileURL = ""
     @State private var selectedFileCategory: DownloadFileCategory = .all
-    @AppStorage("lastPromptedUpdateBuild") private var lastPromptedUpdateBuild = 0
     @State private var didCheckAppUpdateThisLaunch = false
     @State private var showingAppUpdatePrompt = false
     @State private var pendingURL: URL?
@@ -258,9 +257,7 @@ struct ContentView: View {
                 didCheckAppUpdateThisLaunch = true
                 Task {
                     await appUpdateService.checkForUpdates()
-                    if appUpdateService.hasUpdate, let latest = appUpdateService.latest,
-                       lastPromptedUpdateBuild != latest.build {
-                        lastPromptedUpdateBuild = latest.build
+                    if appUpdateService.hasUpdate {
                         showingAppUpdatePrompt = true
                     }
                 }
@@ -278,7 +275,7 @@ struct ContentView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .alert("发现新版本", isPresented: $showingAppUpdatePrompt) {
+        .confirmationDialog("发现新版本", isPresented: $showingAppUpdatePrompt, titleVisibility: .visible) {
             Button("立即更新") { appUpdateService.openOTA() }
             Button("稍后", role: .cancel) {}
         } message: {

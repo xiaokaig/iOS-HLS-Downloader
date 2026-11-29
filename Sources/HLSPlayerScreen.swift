@@ -377,7 +377,8 @@ struct HLSPlayerScreen: View {
         let current = usesVLC ? lastKnownPlaybackPosition : (player?.currentTime().seconds ?? lastKnownPlaybackPosition)
         let duration = usesVLC ? lastKnownPlaybackDuration : (player?.currentItem?.duration.seconds ?? lastKnownPlaybackDuration)
         guard duration.isFinite, duration > 0 else { return }
-        let target = min(max(0, current + delta), duration)
+        let safeCurrent = current.isFinite ? current : 0
+        let target = min(max(0, safeCurrent + delta), duration)
         if usesVLC {
             vlcSeekRequest = target
             lastKnownPlaybackPosition = target
