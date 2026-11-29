@@ -1,172 +1,144 @@
 #!/usr/bin/env python3
-import base64
+"""通过 Tailscale 把 IPA 分块推送到 Debian 上的 ipa-receiver（断点续传）。
+
+环境变量：
+  IPA_UPLOAD_BASE     接收服务地址，默认 http://100.122.31.99:8130
+  IPA_UPLOAD_TOKEN    上传凭据（GitHub Secret，勿打印）
+  IPA_PATH            构建产出的 IPA 路径
+  APP_VERSION / APP_BUILD / RELEASE_NOTES
+  GITHUB_OUTPUT       输出 ota_url / latest_url 供后续步骤使用
+
+行为要点：
+- 真分块：8 MiB 一片，按服务端 offset 追加；中断后重新登记同一构建，服务端返回
+  已接收偏移量，从断点继续（不是重传整个文件）。
+- 校验：服务端在 complete 阶段核对总大小与 SHA-256。
+- 发布：IPA 校验通过后才发布；发布失败可单独重试，无需重新编译。
+- 不删除任何旧版本目录/文件；不含旧脚本里的 retention 清理逻辑。
+"""
+import hashlib
 import json
 import os
-import plistlib
-import re
 import sys
 import time
-import socket
 import urllib.error
-import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
-from xml.etree import ElementTree as ET
 
-BASE = os.environ.get("ALIST_BASE_URL", "https://alist.xiaokaig.top").rstrip("/")
-TOKEN = os.environ["ALIST_TOKEN"]
-ROOT = "/iOS-HLS-Downloader"
+BASE = (os.environ.get("IPA_UPLOAD_BASE") or "http://100.122.31.99:8130").rstrip("/")
+TOKEN = os.environ["IPA_UPLOAD_TOKEN"]
 VERSION = os.environ["APP_VERSION"]
 BUILD = int(os.environ["APP_BUILD"])
 IPA = Path(os.environ["IPA_PATH"])
-BUNDLE_ID = "app.giraffe8913.agate4338"
-TITLE = "HLS 下载器"
-NOTES = os.environ.get("RELEASE_NOTES", "修复去广告误拦截、下载空文件和播放器控制栏问题；新增 App 内检查更新。")
+NOTES = os.environ.get("RELEASE_NOTES", "")[:500]
 OUT = Path(os.environ["GITHUB_OUTPUT"])
 
-def open_with_retry(request, timeout, attempts=5):
-    """Retry transient DNS/network failures from hosted CI runners."""
+CHUNK = 8 * 1024 * 1024
+TIMEOUT = 300
+
+
+def request(method, path, body=None, headers=None, attempts=6):
+    url = BASE + path
+    last = None
     for attempt in range(attempts):
+        req = urllib.request.Request(url, data=body, method=method)
+        req.add_header("Authorization", "Bearer " + TOKEN)
+        req.add_header("User-Agent", "publish-alist/2.0")
+        for key, value in (headers or {}).items():
+            req.add_header(key, value)
         try:
-            return urllib.request.urlopen(request, timeout=timeout)
-        except urllib.error.URLError as exc:
-            reason = getattr(exc, "reason", None)
-            transient = isinstance(reason, (socket.gaierror, TimeoutError, ConnectionError, OSError))
-            if not transient or attempt == attempts - 1:
-                raise
-            delay = min(2 ** attempt, 16)
-            print(f"Temporary network/DNS failure ({exc}); retrying in {delay}s ({attempt + 1}/{attempts - 1})", file=sys.stderr)
-            time.sleep(delay)
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                raw = resp.read()
+                return resp.status, json.loads(raw.decode() or "{}")
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            try:
+                parsed = json.loads(payload.decode() or "{}")
+            except Exception:
+                parsed = {"error": payload[:200].decode("utf-8", "replace")}
+            # 4xx（鉴权/校验/偏移冲突）不重试，交给上层处理
+            if 400 <= exc.code < 500:
+                return exc.code, parsed
+            last = "HTTP %d: %s" % (exc.code, parsed)
+        except Exception as exc:
+            last = "%s: %s" % (type(exc).__name__, exc)
+        delay = min(2 ** attempt, 20)
+        print("retry in %ds (%d/%d) after: %s" % (delay, attempt + 1, attempts, last),
+              file=sys.stderr)
+        time.sleep(delay)
+    raise RuntimeError("giving up after %d attempts: %s" % (attempts, last))
 
-def api(path, payload=None, method="POST", data=None, headers=None):
-    body = json.dumps(payload).encode() if payload is not None else data
-    req_headers = {
-        "Authorization": TOKEN,
-        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    }
-    if payload is not None:
-        req_headers["Content-Type"] = "application/json"
-    if headers:
-        req_headers.update(headers)
-    req = urllib.request.Request(BASE + "/api/" + path, data=body, headers=req_headers, method=method)
-    try:
-        with open_with_retry(req, timeout=180) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"AList API {path} HTTP {exc.code}: {exc.read()[:500]!r}") from exc
-    try:
-        result = json.loads(raw)
-    except Exception as exc:
-        raise RuntimeError(f"AList API {path} returned non-JSON response") from exc
-    if result.get("code", 200) not in (0, 200):
-        raise RuntimeError(f"AList API {path} failed: {result}")
-    return result
 
-def mkdir(path):
-    try:
-        api("fs/mkdir", {"path": path})
-    except Exception as exc:
-        # Existing directories are acceptable; confirm via listing before continuing.
-        if "exist" not in str(exc).lower() and "already" not in str(exc).lower():
-            raise
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
-def upload(path, file_path):
-    payload = Path(file_path).read_bytes()
-    req = urllib.request.Request(
-        BASE + "/api/fs/put",
-        data=payload,
-        headers={
-            "Authorization": TOKEN,
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "File-Path": urllib.parse.quote(path, safe="/"),
-            "As-Task": "false",
-            "Content-Type": "application/octet-stream",
-        },
-        method="PUT",
-    )
-    try:
-        with open_with_retry(req, timeout=600) as response:
-            body = response.read()
-    except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"AList upload {path} HTTP {exc.code}: {exc.read()[:500]!r}") from exc
-    result = json.loads(body or b"{}")
-    if result.get("code", 200) not in (0, 200):
-        raise RuntimeError(f"AList upload {path} failed: {result}")
 
-def raw_url(path):
-    result = api("fs/get", {"path": path, "password": ""})
-    value = (result.get("data") or {}).get("raw_url")
-    if not value or not value.startswith("https://"):
-        raise RuntimeError(f"AList did not return a public HTTPS raw_url for {path}")
-    return value
+def main():
+    if not IPA.is_file() or IPA.stat().st_size < 1_000_000:
+        raise RuntimeError("IPA missing or unexpectedly small: %s" % IPA)
+    size = IPA.stat().st_size
+    digest = sha256_file(IPA)
+    print("IPA %s size=%d sha256=%s" % (IPA.name, size, digest))
 
-if not IPA.is_file() or IPA.stat().st_size < 1_000_000:
-    raise RuntimeError("IPA is missing or unexpectedly small")
+    body = json.dumps({
+        "version": VERSION,
+        "build": BUILD,
+        "size": size,
+        "sha256": digest,
+        "release_notes": NOTES,
+    }).encode()
+    status, payload = request("POST", "/v1/ipas", body,
+                              {"Content-Type": "application/json"})
+    if status != 200 or not payload.get("ok"):
+        raise RuntimeError("register failed: HTTP %s %s" % (status, payload))
+    upload_id = payload["upload_id"]
+    received = int(payload.get("received", 0))
+    print("upload_id=%s resumed_at=%d/%d (reused=%s)"
+          % (upload_id, received, size, payload.get("reused")))
 
-version_dir = f"{ROOT}/versions/{VERSION}-{BUILD}"
-mkdir(ROOT)
-mkdir(f"{ROOT}/versions")
-mkdir(version_dir)
+    while received < size:
+        with open(IPA, "rb") as fh:
+            fh.seek(received)
+            chunk = fh.read(CHUNK)
+        end = received + len(chunk) - 1
+        status, payload = request(
+            "PUT", "/v1/ipas/%s/chunk?offset=%d" % (upload_id, received), chunk,
+            {"Content-Type": "application/octet-stream",
+             "Content-Range": "bytes %d-%d/%d" % (received, end, size)})
+        if status == 409:
+            received = int(payload.get("received", 0))
+            print("offset conflict, server at %d" % received)
+            continue
+        if status != 200 or not payload.get("ok"):
+            raise RuntimeError("chunk failed: HTTP %s %s" % (status, payload))
+        received = int(payload["received"])
+        print("  %d/%d (%.1f%%)" % (received, size, 100.0 * received / size))
 
-ipa_path = f"{version_dir}/HLSDownloader.ipa"
-manifest_path = f"{version_dir}/manifest.plist"
-upload(ipa_path, IPA)
-ipa_raw = raw_url(ipa_path)
+    status, payload = request("POST", "/v1/ipas/%s/complete" % upload_id)
+    if status != 200 or not payload.get("ok"):
+        raise RuntimeError("verify failed: HTTP %s %s" % (status, payload))
+    print("verified sha256=%s" % payload.get("sha256"))
 
-# AList's /i/ OTA endpoint encodes encodeURIComponent(raw_url) + "/" + basename.
-encoded = urllib.parse.quote(ipa_raw, safe="") + "/HLSDownloader.ipa"
-token = base64.b64encode(encoded.encode()).decode()
-ota_url = f"itms-services://?action=download-manifest&url={BASE}/i/{token}.plist"
+    status, payload = request("POST", "/v1/ipas/%s/publish" % upload_id)
+    if status != 200 or not payload.get("ok"):
+        raise RuntimeError(
+            "publish failed (IPA kept on Debian, retry with "
+            "`sudo /opt/ipa-receiver/bin/ipa-receiverctl publish %s`): HTTP %s %s"
+            % (upload_id, status, payload))
+    ota = payload["ota_url"]
+    latest = payload.get("latest_url", "")
+    print("publish: dir=%s" % payload.get("version_dir"))
+    print("OTA=%s" % ota)
 
-manifest = {
-    "items": [{
-        "assets": [{"kind": "software-package", "url": ipa_raw}],
-        "metadata": {
-            "bundle-identifier": BUNDLE_ID,
-            "bundle-version": str(BUILD),
-            "kind": "software",
-            "title": TITLE,
-        },
-    }]
-}
-manifest_file = Path("build/manifest.plist")
-manifest_file.parent.mkdir(parents=True, exist_ok=True)
-manifest_file.write_bytes(plistlib.dumps(manifest, fmt=plistlib.FMT_XML))
-upload(manifest_path, manifest_file)
-manifest_raw = raw_url(manifest_path)
+    with OUT.open("a", encoding="utf-8") as fh:
+        fh.write("ota_url=%s\n" % ota)
+        fh.write("latest_url=%s\n" % latest)
+        fh.write("upload_id=%s\n" % upload_id)
+    return 0
 
-latest = {
-    "version": VERSION,
-    "build": BUILD,
-    "releaseNotes": NOTES,
-    "ipa": ipa_raw,
-    "manifest": manifest_raw,
-    "otaUrl": ota_url,
-    "publishedAt": datetime.now(timezone.utc).isoformat(),
-}
-latest_file = Path("build/latest.json")
-latest_file.write_text(json.dumps(latest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-# Publish latest only after the IPA and manifest uploads and HTTPS raw URL checks pass.
-upload(f"{ROOT}/latest.json", latest_file)
-
-# Keep the two newest version folders. Cleanup is best-effort and never rolls back publication.
-try:
-    listing = api("fs/list", {"path": f"{ROOT}/versions", "password": "", "page": 1, "per_page": 100, "refresh": True})
-    entries = (listing.get("data") or {}).get("content") or []
-    dirs = [e.get("name", "") for e in entries if e.get("is_dir") and re.fullmatch(r"\\d+\\.\\d+\\.\\d+-\\d+", e.get("name", ""))]
-    dirs.sort(key=lambda name: int(name.rsplit("-", 1)[-1]), reverse=True)
-    for name in dirs[2:]:
-        try:
-            api("fs/remove", {"dir": f"{ROOT}/versions", "names": [name]})
-        except Exception as cleanup_error:
-            print(f"WARNING: could not remove old version {name}: {cleanup_error}", file=sys.stderr)
-except Exception as cleanup_error:
-    print(f"WARNING: version retention cleanup skipped: {cleanup_error}", file=sys.stderr)
-
-with OUT.open("a", encoding="utf-8") as handle:
-    handle.write(f"ota_url={ota_url}\n")
-    handle.write(f"latest_url={BASE}/d/iOS-HLS-Downloader/latest.json\n")
-print(f"Published {VERSION} ({BUILD})")
-print(f"OTA={ota_url}")
+if __name__ == "__main__":
+    sys.exit(main())

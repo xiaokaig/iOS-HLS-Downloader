@@ -8,6 +8,7 @@ on:
 permissions:
   contents: read
   actions: write
+  id-token: write   # 供 tailscale/github-action 以 GitHub OIDC 换取临时节点身份
 
 concurrency:
   group: ios-release-v2-${{ github.ref }}
@@ -169,13 +170,22 @@ jobs:
           echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_ENV"
           echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_OUTPUT"
 
-      - name: Publish IPA and latest version to AList
+      - name: Join tailnet (temporary, OIDC federated identity)
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:ci-ipa
+          ping: 100.122.31.99
+
+      - name: Push IPA to Debian receiver over Tailscale
         id: publish
         env:
-          ALIST_TOKEN: ${{ secrets.ALIST_TOKEN }}
+          IPA_UPLOAD_BASE: ${{ secrets.IPA_UPLOAD_BASE }}
+          IPA_UPLOAD_TOKEN: ${{ secrets.IPA_UPLOAD_TOKEN }}
         run: |
           set -euo pipefail
-          echo "STAGE=上传 AList 并发布版本信息" >> "$GITHUB_ENV"
+          echo "STAGE=通过 Tailscale 推送 IPA 到 Debian 接收服务" >> "$GITHUB_ENV"
           python3 scripts/publish_alist.py
 
       - name: Remove old unsigned GitHub IPA artifacts
