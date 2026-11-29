@@ -165,7 +165,9 @@ final class VLCTSRemuxer: NSObject, VLCMediaPlayerDelegate {
         }
     }
 
-    /// 等 mp4 落盘收尾：大小连续 600ms 不再变化，才认为 moov 已经写完。
+    /// 等 mp4 落盘收尾：先等大小稳定，再等到 moov 真的出现。
+    /// 大文件（800 MB 级）光 mdat 冲刷就要好几秒，只看大小稳定会抢跑，
+    /// 拿到的是没有索引的半成品，外面就是 -11829 FileFailedToParse。
     private func finishAfterSettle() async {
         guard let destination else {
             finish(.failure(NSError(domain: "VLCRemux", code: 4, userInfo: [
@@ -175,13 +177,14 @@ final class VLCTSRemuxer: NSObject, VLCMediaPlayerDelegate {
         }
         var lastSize: Int64 = -1
         var stableTicks = 0
-        for _ in 0..<50 {                       // 最多等 10 秒
-            try? await Task.sleep(nanoseconds: 200_000_000)
+        var sawMoov = false
+        for _ in 0..<200 {                      // 最多等 60 秒
+            try? await Task.sleep(nanoseconds: 300_000_000)
             if finished { return }
             let size = ((try? FileManager.default.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber)?.int64Value ?? 0
             if size > 0, size == lastSize { stableTicks += 1 } else { stableTicks = 0 }
             lastSize = size
-            if stableTicks >= 3 { break }
+            if stableTicks >= 4, Self.containsMoov(destination) { sawMoov = true; break }
         }
         guard lastSize > 0 else {
             finish(.failure(NSError(domain: "VLCRemux", code: 2, userInfo: [
@@ -189,7 +192,29 @@ final class VLCTSRemuxer: NSObject, VLCMediaPlayerDelegate {
             ])))
             return
         }
+        guard sawMoov else {
+            finish(.failure(NSError(domain: "VLCRemux", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: "VLC 写出 \(lastSize) B 但 60 秒内没等到 moov，容器不完整"
+            ])))
+            return
+        }
         finish(.success(destination))
+    }
+
+    /// 尾部 8 MB 里找 moov box（VLC 的 mp4 muxer 把索引放在文件末尾）。
+    private static func containsMoov(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        let window: Int64 = 8 * 1024 * 1024
+        let start = size > window ? size - window : 0
+        do {
+            try handle.seek(toOffset: UInt64(start))
+            guard let tail = try handle.readToEnd() else { return false }
+            return tail.range(of: Data("moov".utf8)) != nil
+        } catch {
+            return false
+        }
     }
 
     private func finish(_ result: Result<URL, Error>) {

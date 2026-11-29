@@ -257,8 +257,14 @@ final class HLSDownloadManager: ObservableObject {
         var finalURL = destination
         if !hasMap {
             let hasDiscontinuity = mediaPlaylist.segments.contains(where: \.startsDiscontinuity)
+            var breakText = ""
+            if hasDiscontinuity {
+                let leading = mediaPlaylist.segments.prefix { !$0.startsDiscontinuity }
+                let seconds = leading.reduce(0) { $0 + $1.duration }
+                if seconds > 0 { breakText = "（约 \(Self.timecode(seconds)) 处）" }
+            }
             status = hasDiscontinuity
-                ? "检测到 HLS 时间线断点，正在尝试 MP4 转封装并加强校验…"
+                ? "检测到 HLS 时间线断点\(breakText)，正在尝试 MP4 转封装并加强校验…"
                 : "正在尝试 MP4 转封装…"
             do {
                 finalURL = try await remuxTransportStream(destination, discontinuityOffsets: discontinuityOffsets)
@@ -268,6 +274,11 @@ final class HLSDownloadManager: ObservableObject {
         }
         outputURL = finalURL
         preserveDestination = true
+        // 转封装成功就把中间产物 TS 清掉，只留 MP4；失败才保留 TS 供重试。
+        if finalURL != destination, finalURL.pathExtension.lowercased() == "mp4",
+           destination.pathExtension.lowercased() == "ts" {
+            try? FileManager.default.removeItem(at: destination)
+        }
         try? FileManager.default.removeItem(at: taskDirectory)
         let adSummary = stripMarkedAds && markedAdCount > 0 ? "（已跳过 \(markedAdCount) 个广告分片）" : ""
         if finalURL.pathExtension.lowercased() == "mp4" {
@@ -445,10 +456,10 @@ final class HLSDownloadManager: ObservableObject {
                 .appendingPathComponent("VLCRemux-\(UUID().uuidString).mp4")
             let vlcRemuxer = VLCTSRemuxer()
             do {
-                _ = try await vlcRemuxer.remux(source: urlAsset.url, destination: staged, timeout: 900)
-                // 封装收尾可能慢一拍：解析失败先别判死，给三次机会。
+                _ = try await vlcRemuxer.remux(source: urlAsset.url, destination: staged, timeout: 1800)
+                // 大文件收尾慢：解析失败先别判死，多给几轮时间。
                 var validationError: Error?
-                for attempt in 0..<3 {
+                for attempt in 0..<8 {
                     do {
                         try await Self.validateRemuxedVideo(staged)
                         validationError = nil
@@ -456,7 +467,7 @@ final class HLSDownloadManager: ObservableObject {
                     } catch {
                         if error is CancellationError || Task.isCancelled { throw CancellationError() }
                         validationError = error
-                        if attempt < 2 { try? await Task.sleep(nanoseconds: 800_000_000) }
+                        if attempt < 7 { try? await Task.sleep(nanoseconds: 1_000_000_000) }
                     }
                 }
                 if let validationError { throw validationError }
@@ -466,6 +477,7 @@ final class HLSDownloadManager: ObservableObject {
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 errors.append("VLC 直封: \(Self.detail(of: error))")
+                errors.append("VLC 产物: \(Self.auditMP4(staged))")
                 try? FileManager.default.removeItem(at: staged)
             }
         }
@@ -707,6 +719,34 @@ final class HLSDownloadManager: ObservableObject {
         ])
     }
 
+    /// VLC 产物自检：有 ftyp 但没有 moov，就是索引没写完。
+    nonisolated private static func auditMP4(_ url: URL) -> String {
+        let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
+        guard size > 0, let handle = try? FileHandle(forReadingFrom: url) else {
+            return size == 0 ? "没有产物（0 B）" : "\(size) B，打不开"
+        }
+        defer { try? handle.close() }
+        var headText = ""
+        do {
+            if let head = try handle.read(upToCount: 24) {
+                headText = String(data: head, encoding: .ascii)?
+                    .replacingOccurrences(of: "\0", with: ".") ?? ""
+            }
+        } catch {}
+        var tags: [String] = []
+        let window: Int64 = 8 * 1024 * 1024
+        let start = size > window ? size - window : 0
+        do {
+            try handle.seek(toOffset: UInt64(start))
+            if let tail = try handle.readToEnd() {
+                for tag in ["ftyp", "moov", "mdat", "mvhd", "free"] where tail.range(of: Data(tag.utf8)) != nil {
+                    tags.append(tag)
+                }
+            }
+        } catch {}
+        return "\(size) B，头部「\(headText)」，尾部 8 MB 含 [\(tags.joined(separator: ","))]"
+    }
+
     /// 只读文件头和长度，用来判断写出来的 TS 本身是不是对齐的。
     nonisolated private static func auditTransportStream(_ url: URL) -> String {
         let size = ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
@@ -729,7 +769,80 @@ final class HLSDownloadManager: ObservableObject {
             pids.append(String(format: "0x%04X", pid))
             index += 1
         }
-        return "\(size) B，188 整除余 \(size % 188)，首字节 \(firstByte)，前三个 PID \(pids.joined(separator: ","))"
+        return "\(size) B，188 整除余 \(size % 188)，首字节 \(firstByte)，前三个 PID \(pids.joined(separator: ","))，节目流 \(Self.describeProgramStreams(url))"
+    }
+
+    /// 自己解 PAT/PMT 拿到 stream_type：AVFoundation 读不了 TS，
+    /// 这里就不能靠它判断编码，否则换成 HEVC 片源都看不出来。
+    nonisolated private static func describeProgramStreams(_ url: URL) -> String {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return "未知" }
+        defer { try? handle.close() }
+        var buffer = Data()
+        do {
+            if let head = try handle.read(upToCount: 2 * 1024 * 1024) { buffer = head }
+        } catch {
+            return "未知"
+        }
+        var pmtPID: Int?
+        var streams: [String] = []
+        var offset = 0
+        while offset + 188 <= buffer.count {
+            let packet = buffer.subdata(in: offset..<(offset + 188))
+            offset += 188
+            guard packet[0] == 0x47 else { continue }
+            let payloadStart = packet[1] & 0x40 != 0
+            let pid = (Int(packet[1] & 0x1f) << 8) | Int(packet[2])
+            let adaptation = (packet[3] >> 4) & 0x03
+            guard adaptation == 1 || adaptation == 3, payloadStart else { continue }
+            var start = 4
+            if adaptation == 3 {
+                start += 1 + Int(packet[4])
+            }
+            guard start + 4 < 188 else { continue }
+            let payload = packet.subdata(in: start..<188)
+            let pointer = Int(payload[0])
+            let base = 1 + pointer
+            guard base + 12 < payload.count else { continue }
+            let tableID = payload[base]
+            if pid == 0, tableID == 0x00, pmtPID == nil {
+                pmtPID = (Int(payload[base + 10] & 0x1f) << 8) | Int(payload[base + 11])
+            } else if let target = pmtPID, pid == target, tableID == 0x02 {
+                let programInfoLength = (Int(payload[base + 10] & 0x0f) << 8) | Int(payload[base + 11])
+                let sectionLength = (Int(payload[base + 1] & 0x0f) << 8) | Int(payload[base + 2])
+                let sectionEnd = min(base + 3 + sectionLength - 4, payload.count)
+                var cursor = base + 12 + programInfoLength
+                while cursor + 5 <= sectionEnd {
+                    let streamType = payload[cursor]
+                    let esPID = (Int(payload[cursor + 1] & 0x1f) << 8) | Int(payload[cursor + 2])
+                    let esInfoLength = (Int(payload[cursor + 3] & 0x0f) << 8) | Int(payload[cursor + 4])
+                    streams.append("\(String(format: "0x%04X", esPID))=\(streamTypeName(streamType))")
+                    cursor += 5 + esInfoLength
+                }
+                if !streams.isEmpty { break }
+            }
+        }
+        return streams.isEmpty ? "PMT 未解析" : streams.joined(separator: ",")
+    }
+
+    /// mm:ss / h:mm:ss，用在断点位置提示里。
+    nonisolated private static func timecode(_ seconds: Double) -> String {
+        let total = Int(seconds.rounded())
+        let h = total / 3600, m = (total % 3600) / 60, s = total % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%02d:%02d", m, s)
+    }
+
+    nonisolated private static func streamTypeName(_ type: UInt8) -> String {
+        switch type {
+        case 0x1B: return "H.264"
+        case 0x24: return "HEVC"
+        case 0x02: return "MPEG-2"
+        case 0x0F: return "AAC(ADTS)"
+        case 0x11: return "AAC(LATM)"
+        case 0x03, 0x04: return "MP3/MPEG-Audio"
+        case 0x81: return "AC-3"
+        case 0x87: return "E-AC-3"
+        default: return String(format: "0x%02X", type)
+        }
     }
 
     /// 供失败信息使用：把 codec/profile/分辨率/像素格式、采样率/声道压成一行。

@@ -386,6 +386,16 @@ struct DownloadQueueRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(1)
                     Text("\(item.fileCategory.rawValue) · \(item.status)").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                    if let host = item.sourceURL.host {
+                        Text(host).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                    }
+                }
+                .contextMenu {
+                    Button {
+                        UIPasteboard.general.string = item.sourceURL.absoluteString
+                    } label: {
+                        Label("复制源地址", systemImage: "link")
+                    }
                 }
                 Spacer()
                 Text(item.state.rawValue).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
@@ -398,6 +408,13 @@ struct DownloadQueueRow: View {
             if let warning = item.conversionWarning {
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption2).foregroundStyle(.orange)
+                    .contextMenu {
+                        Button {
+                            UIPasteboard.general.string = warning
+                        } label: {
+                            Label("复制错误信息", systemImage: "doc.on.doc")
+                        }
+                    }
             }
             HStack {
                 if item.state == .downloading {

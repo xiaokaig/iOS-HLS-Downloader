@@ -311,6 +311,10 @@ struct ContentView: View {
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
         )) {
+            Button("复制错误信息") {
+                UIPasteboard.general.string = errorMessage ?? ""
+                errorMessage = nil
+            }
             Button("好", role: .cancel) { errorMessage = nil }
         } message: {
             Text(errorMessage ?? "")
