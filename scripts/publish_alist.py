@@ -33,10 +33,10 @@ NOTES = os.environ.get("RELEASE_NOTES", "")[:500]
 OUT = Path(os.environ["GITHUB_OUTPUT"])
 
 CHUNK = 8 * 1024 * 1024
-TIMEOUT = 300
+TIMEOUT = 60
 
 
-def request(method, path, body=None, headers=None, attempts=6):
+def request(method, path, body=None, headers=None, attempts=3):
     url = BASE + path
     last = None
     for attempt in range(attempts):
@@ -61,7 +61,7 @@ def request(method, path, body=None, headers=None, attempts=6):
             last = "HTTP %d: %s" % (exc.code, parsed)
         except Exception as exc:
             last = "%s: %s" % (type(exc).__name__, exc)
-        delay = min(2 ** attempt, 20)
+        delay = min(2 ** attempt, 4)
         print("retry in %ds (%d/%d) after: %s" % (delay, attempt + 1, attempts, last),
               file=sys.stderr)
         time.sleep(delay)
@@ -95,6 +95,8 @@ def main():
     if status != 200 or not payload.get("ok"):
         raise RuntimeError("register failed: HTTP %s %s" % (status, payload))
     upload_id = payload["upload_id"]
+    if not upload_id:
+        raise RuntimeError("register response missing upload_id")
     received = int(payload.get("received", 0))
     print("upload_id=%s resumed_at=%d/%d (reused=%s)"
           % (upload_id, received, size, payload.get("reused")))
@@ -114,7 +116,10 @@ def main():
             continue
         if status != 200 or not payload.get("ok"):
             raise RuntimeError("chunk failed: HTTP %s %s" % (status, payload))
-        received = int(payload["received"])
+        next_received = int(payload["received"])
+        if next_received <= received or next_received > size:
+            raise RuntimeError("receiver returned invalid upload offset: %d (previous %d, total %d)" % (next_received, received, size))
+        received = next_received
         print("  %d/%d (%.1f%%)" % (received, size, 100.0 * received / size))
 
     status, payload = request("POST", "/v1/ipas/%s/complete" % upload_id)
