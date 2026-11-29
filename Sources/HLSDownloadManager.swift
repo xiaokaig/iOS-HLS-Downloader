@@ -397,7 +397,7 @@ final class HLSDownloadManager: ObservableObject {
 
             status = "正在合并 MP4 时间线…"
             try await Self.mergeMP4Segments(chunkMP4s, destination: destination)
-            try await Self.validateRemuxedVideo(destination)
+            try await Self.validateRemuxedVideo(destination, sourceURL: sourceURL)
             return destination
         } catch {
             if error is CancellationError || Task.isCancelled { throw CancellationError() }
