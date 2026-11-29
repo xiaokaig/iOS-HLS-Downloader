@@ -439,18 +439,12 @@ jobs:
           ENCODED_TITLE="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$TITLE")"
           ENCODED_BODY="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$BODY")"
           ENCODED_URL="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1],safe=""))' "$OPEN_URL")"
-          # GitHub macOS runners can briefly lose DNS resolution.
-          for attempt in $(seq 1 12); do
-            if python3 -c 'import socket; socket.getaddrinfo("api.day.app", 443)' >/dev/null 2>&1; then
-              break
-            fi
-            echo "Bark DNS not ready ($attempt/12); retrying in 5s."
-            sleep 5
-          done
+          # 发一次就够：Bark 正常一次就通；DNS 拿不到时重试也只是空等。
+          # 通知失败不影响构建结论，直接吞掉退出码。
           curl --fail --silent --show-error \
-            --retry 12 --retry-delay 5 --retry-max-time 180 --retry-all-errors \
-            --connect-timeout 10 --max-time 30 \
-            "https://api.day.app/$BARK_KEY/$ENCODED_TITLE/$ENCODED_BODY?url=$ENCODED_URL"
+            --connect-timeout 8 --max-time 20 \
+            "https://api.day.app/$BARK_KEY/$ENCODED_TITLE/$ENCODED_BODY?url=$ENCODED_URL" \
+            || echo "Bark 通知未送达（已忽略，不影响构建结论）"
 
       - name: Clean signing material
         if: always()
