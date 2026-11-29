@@ -17,7 +17,7 @@ final class AppUpdateService: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var status = "点击按钮检查最新版本"
 
-    private let manifestURL = URL(string: "https://alist.xiaokaig.top/d/iOS-HLS-Downloader/latest.json")!
+    private let manifestURL = URL(string: "https://alist.xiaokaig.top/sp/Os4q5ImL?type=preview")!
 
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知"
