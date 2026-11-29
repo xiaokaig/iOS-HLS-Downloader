@@ -170,6 +170,50 @@ jobs:
           echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_ENV"
           echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_OUTPUT"
 
+      - name: Preserve signed IPA artifact
+        if: always() && steps.ipa.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: HLSDownloader-${{ env.APP_VERSION }}-${{ env.APP_BUILD }}-signed-ipa
+          path: ${{ env.IPA_PATH }}
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Diagnose GitHub OIDC claims (safe)
+        id: oidc-diagnostic
+        env:
+          OIDC_AUDIENCE: ${{ secrets.TS_AUDIENCE }}
+        run: |
+          set -euo pipefail
+          echo "STAGE=检查 GitHub OIDC 身份声明" >> "$GITHUB_ENV"
+          test -n "$OIDC_AUDIENCE" || { echo "TS_AUDIENCE is empty"; exit 1; }
+          OIDC_RESPONSE="$(python3 - "$ACTIONS_ID_TOKEN_REQUEST_URL" "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$OIDC_AUDIENCE" <<'PY'
+          import json, sys, urllib.parse, urllib.request
+          url, request_token, audience = sys.argv[1:4]
+          parts = urllib.parse.urlsplit(url)
+          query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+          query.append(("audience", audience))
+          url = urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query), parts.fragment))
+          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + request_token, "Accept": "application/json"})
+          with urllib.request.urlopen(req, timeout=20) as response:
+              print(response.read().decode("utf-8"))
+          PY
+          )"
+          OIDC_RESPONSE="$OIDC_RESPONSE" python3 - <<'PY'
+          import base64, json, os
+          response = json.loads(os.environ["OIDC_RESPONSE"])
+          token = response["value"]
+          payload = token.split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+          claims = json.loads(base64.urlsafe_b64decode(payload))
+          safe = {key: claims.get(key) for key in ("iss", "aud", "sub")}
+          print("GitHub OIDC claims (only iss/aud/sub; token redacted):")
+          print(json.dumps(safe, ensure_ascii=False, indent=2))
+          if not all(safe.values()):
+              raise SystemExit("OIDC token missing one or more required claims")
+          PY
+
       - name: Join tailnet (temporary, OIDC federated identity)
         uses: tailscale/github-action@v4
         with:
