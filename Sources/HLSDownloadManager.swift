@@ -425,7 +425,7 @@ final class HLSDownloadManager: ObservableObject {
         // 能绕开导出会话对该 TS 的拒绝（-11800，连 Passthrough 预设都不可用）。
         if let urlAsset = asset as? AVURLAsset, urlAsset.url.isFileURL {
             do {
-                try Self.passthroughRemux(sourceURL: urlAsset.url, destination: destination)
+                try await Self.passthroughRemux(sourceURL: urlAsset.url, destination: destination)
                 return
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
@@ -679,9 +679,11 @@ final class HLSDownloadManager: ObservableObject {
     }
 
     nonisolated private static func describeVideoProfile(_ format: CMFormatDescription) -> String {
-        guard let extensions = CMFormatDescriptionGetExtensions(format) as? [String: Any] else { return "" }
-        let profileKey = kCMFormatDescriptionExtension_ProfileLevel as String
-        guard let level = extensions[profileKey] as? Int else { return "" }
+        // iOS 26 SDK 没暴露 ProfileLevel 的 Swift 常量，按后缀从扩展字典里取；
+        // 取不到就只报 codec，不影响转封装主流程。
+        guard let extensions = CMFormatDescriptionGetExtensions(format) as? [String: Any],
+              let level = extensions.first(where: { $0.key.hasSuffix("ProfileLevel") })?.value as? Int
+        else { return "" }
         let profile = (level >> 16) & 0xff
         var parts: [String] = []
         switch profile {
