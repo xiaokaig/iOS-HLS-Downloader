@@ -349,7 +349,6 @@ final class HLSDownloadManager: ObservableObject {
                 let remuxer = VLCTSRemuxer()
                 let result = try await remuxer.remux(source: sourceURL, destination: destination)
                 try await Self.validateRemuxedVideo(result)
-                try? FileManager.default.removeItem(at: sourceURL)
                 return result
             }
 
@@ -374,7 +373,6 @@ final class HLSDownloadManager: ObservableObject {
             status = "正在合并 MP4 时间线…"
             try await Self.mergeMP4Segments(chunkMP4s, destination: destination)
             try await Self.validateRemuxedVideo(destination)
-            try? FileManager.default.removeItem(at: sourceURL)
             return destination
         } catch {
             try? FileManager.default.removeItem(at: destination)
