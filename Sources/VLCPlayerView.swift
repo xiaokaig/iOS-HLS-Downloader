@@ -133,7 +133,7 @@ final class VLCTSRemuxer: NSObject, VLCMediaPlayerDelegate {
             guard let destination,
                   let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber,
                   size.int64Value > 0 else {
-                finish(.failure(NSError(domain: "VLCRemux", code: 2, userInfo: [NSLocalizedDescriptionKey: "VLC 未生成有效 MP4 文件"])))
+                finish(.failure(NSError(domain: "VLCRemux", code: 2, userInfo: [NSLocalizedDescriptionKey: "VLC 未生成有效封装文件"])))
                 return
             }
             finish(.success(destination))

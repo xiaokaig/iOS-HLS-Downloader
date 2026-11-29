@@ -403,7 +403,8 @@ final class HLSDownloadManager: ObservableObject {
                 do {
                     let remuxer = VLCTSRemuxer()
                     let mkv = try await remuxer.remux(source: sourceURL, destination: mkvDestination, mux: "matroska")
-                    let size = (try? FileManager.default.attributesOfItem(atPath: mkv.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    let attributes = try FileManager.default.attributesOfItem(atPath: mkv.path)
+                    let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
                     guard size > 0 else { throw HLSDownloadError.emptyDownload }
                     return mkv
                 } catch {
