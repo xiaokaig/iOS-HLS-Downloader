@@ -30,6 +30,46 @@ final class AppUpdateService: ObservableObject {
         return latest.build > currentBuild
     }
 
+    /// latest.json 的 publishedAt 是 UTC（形如 2026-11-29T18:43:39.138809+00:00），
+    /// 界面统一按北京时间显示；解析不出来时原样返回，不让这一行变空。
+    var publishedAtText: String? {
+        guard let raw = latest?.publishedAt?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        guard let date = Self.parseISO8601(raw) else { return raw }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
+    private static func parseISO8601(_ raw: String) -> Date? {
+        let withFractionalSeconds = ISO8601DateFormatter()
+        withFractionalSeconds.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = withFractionalSeconds.date(from: raw) { return date }
+
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        if let date = plain.date(from: raw) { return date }
+
+        // ISO8601DateFormatter 对小数秒位数敏感，六位小数（服务端格式）先裁到三位再试。
+        if let normalized = normalizeFractionalSeconds(raw),
+           let date = withFractionalSeconds.date(from: normalized) {
+            return date
+        }
+        return nil
+    }
+
+    private static func normalizeFractionalSeconds(_ raw: String) -> String? {
+        guard let dot = raw.firstIndex(of: ".") else { return nil }
+        let start = raw.index(after: dot)
+        guard let end = raw[start...].firstIndex(where: { $0 == "+" || $0 == "-" || $0 == "Z" }) else { return nil }
+        let fraction = raw[start..<end]
+        guard !fraction.isEmpty, fraction.allSatisfy({ $0.isNumber }) else { return nil }
+        let padded = String((fraction + "000").prefix(3))
+        return String(raw[..<start]) + padded + String(raw[end...])
+    }
+
     func checkForUpdates() async {
         guard !isChecking else { return }
         isChecking = true

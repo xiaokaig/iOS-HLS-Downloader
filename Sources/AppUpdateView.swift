@@ -17,7 +17,7 @@ struct AppUpdateView: View {
                     if !latest.releaseNotes.isEmpty {
                         Text(latest.releaseNotes).font(.subheadline).textSelection(.enabled)
                     }
-                    if let publishedAt = latest.publishedAt, !publishedAt.isEmpty {
+                    if let publishedAt = updateService.publishedAtText {
                         LabeledContent("发布时间", value: publishedAt)
                     }
                     if updateService.hasUpdate {
