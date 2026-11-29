@@ -41,7 +41,10 @@ def open_with_retry(request, timeout, attempts=5):
 
 def api(path, payload=None, method="POST", data=None, headers=None):
     body = json.dumps(payload).encode() if payload is not None else data
-    req_headers = {"Authorization": TOKEN}
+    req_headers = {
+        "Authorization": TOKEN,
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
     if payload is not None:
         req_headers["Content-Type"] = "application/json"
     if headers:
@@ -75,6 +78,7 @@ def upload(path, file_path):
         data=payload,
         headers={
             "Authorization": TOKEN,
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "File-Path": urllib.parse.quote(path, safe="/"),
             "As-Task": "false",
             "Content-Type": "application/octet-stream",
