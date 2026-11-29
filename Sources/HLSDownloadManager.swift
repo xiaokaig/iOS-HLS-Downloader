@@ -267,6 +267,8 @@ final class HLSDownloadManager: ObservableObject {
         let adSummary = stripMarkedAds && markedAdCount > 0 ? "（已跳过 \(markedAdCount) 个广告分片）" : ""
         if finalURL.pathExtension.lowercased() == "mp4" {
             status = "下载完成（MP4）\(adSummary)"
+        } else if finalURL.pathExtension.lowercased() == "mkv" {
+            status = "下载完成（MKV，原始 TS 已保留）\(adSummary)"
         } else if conversionWarning?.contains("时间线断点") == true {
             status = "下载完成（TS，保留原始时间线）\(adSummary)"
         } else if conversionWarning != nil {
@@ -393,10 +395,23 @@ final class HLSDownloadManager: ObservableObject {
                 try await Self.validateRemuxedVideo(transcoded)
                 return transcoded
             } catch {
+                let mp4Error = error
                 try? FileManager.default.removeItem(at: destination)
-                throw NSError(domain: "HLSRemuxFallback", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "无损封装失败：\(remuxError.localizedDescription)；MP4 转码也失败：\(error.localizedDescription)。原始 TS 已保留。"
-                ])
+                status = "MP4 转码失败，正在尝试 MKV 封装…"
+                let mkvDestination = sourceURL.deletingPathExtension().appendingPathExtension("mkv")
+                try? FileManager.default.removeItem(at: mkvDestination)
+                do {
+                    let remuxer = VLCTSRemuxer()
+                    let mkv = try await remuxer.remux(source: sourceURL, destination: mkvDestination, mux: "matroska")
+                    let size = (try? FileManager.default.attributesOfItem(atPath: mkv.path)[.size] as? NSNumber)?.int64Value ?? 0
+                    guard size > 0 else { throw HLSDownloadError.emptyDownload }
+                    return mkv
+                } catch {
+                    try? FileManager.default.removeItem(at: mkvDestination)
+                    throw NSError(domain: "HLSRemuxFallback", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: "MP4 无损封装失败：\(remuxError.localizedDescription)；MP4 转码失败：\(mp4Error.localizedDescription)；MKV 封装失败：\(error.localizedDescription)。原始 TS 已保留。"
+                    ])
+                }
             }
         }
     }

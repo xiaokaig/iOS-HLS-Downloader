@@ -114,13 +114,13 @@ final class VLCTSRemuxer: NSObject, VLCMediaPlayerDelegate {
     private var continuation: CheckedContinuation<URL, Error>?
     private var destination: URL?
 
-    func remux(source: URL, destination: URL) async throws -> URL {
+    func remux(source: URL, destination: URL, mux: String = "mp4") async throws -> URL {
         self.destination = destination
         return try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
             player.delegate = self
             let media = VLCMedia(url: source)
-            media.addOptions(["sout": "#standard{access=file,mux=mp4,dst=\(destination.path)}", "sout-keep": NSNull()])
+            media.addOptions(["sout": "#standard{access=file,mux=\(mux),dst=\(destination.path)}", "sout-keep": NSNull()])
             player.media = media
             player.play()
         }
