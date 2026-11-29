@@ -856,7 +856,7 @@ struct ContentView: View {
                                         }
                                 }
                                 Button {
-                                    tabManager.close(tab.id)
+                                    closeTab(tab.id)
                                 } label: {
                                     Image(systemName: "xmark.circle.fill").font(.title3).symbolRenderingMode(.palette)
                                         .foregroundStyle(.white, .gray)
@@ -877,11 +877,11 @@ struct ContentView: View {
                             showingTabOverview = false
                         }
                         .contextMenu {
-                            Button("关闭标签页", role: .destructive) { tabManager.close(tab.id) }
+                            Button("关闭标签页", role: .destructive) { closeTab(tab.id) }
                             Button("关闭其他标签页") { tabManager.closeOthers(keeping: tab.id) }
                         }
                         .gesture(DragGesture(minimumDistance: 30).onEnded { value in
-                            if abs(value.translation.width) > 80 { tabManager.close(tab.id) }
+                            if abs(value.translation.width) > 80 { closeTab(tab.id) }
                         })
                     }
                     Button {
@@ -1816,6 +1816,17 @@ struct ContentView: View {
         if raw.hasPrefix("https://") { return String(raw.dropFirst(8)) }
         if raw.hasPrefix("http://") { return String(raw.dropFirst(7)) }
         return raw
+    }
+
+    /// 关掉最后一个标签页时不能留在原来那个页面：重建的空标签会复用已有 WebView 的当前状态，
+    /// 看起来像“刷新”。这里显式把地址栏清空并让新标签直接显示起始页。
+    private func closeTab(_ id: UUID) {
+        let closingLastTab = tabManager.tabs.count <= 1
+        tabManager.close(id)
+        guard closingLastTab else { return }
+        addressBarFocused = false
+        browserAddress = ""
+        tabManager.activeController.showStartPage()
     }
 
     private func copyCurrentPageURL() {
