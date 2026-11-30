@@ -307,14 +307,24 @@ struct ContentView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
-        .confirmationDialog("发现新版本", isPresented: $showingAppUpdatePrompt, titleVisibility: .visible) {
-            Button("立即更新") { appUpdateService.openOTA() }
-            Button("稍后", role: .cancel) {}
-        } message: {
-            if let latest = appUpdateService.latest {
-                Text("HLS 下载器 \(latest.version)（构建 \(latest.build)）已发布。\n\(latest.releaseNotes)")
+        .overlay {
+            if showingAppUpdatePrompt, let latest = appUpdateService.latest {
+                AppUpdatePromptCard(
+                    version: latest.version,
+                    build: latest.build,
+                    releaseNotes: latest.releaseNotes,
+                    publishedAt: appUpdateService.publishedAtText,
+                    onUpdate: {
+                        showingAppUpdatePrompt = false
+                        appUpdateService.openOTA()
+                    },
+                    onLater: { showingAppUpdatePrompt = false }
+                )
+                .transition(.opacity)
+                .zIndex(10)
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: showingAppUpdatePrompt)
         .overlay(alignment: .top) {
             if let addressCopyFeedback {
                 Text(addressCopyFeedback)
