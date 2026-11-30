@@ -200,6 +200,8 @@ struct ContentView: View {
     @State private var isLoadingAListDirectories = false
     @State private var pendingAListUploadURL: URL?
     @State private var menuEditMode: EditMode = .inactive
+    /// 新标签打开时的动作：链接新窗口=由内到外放大（Edge 式），+ 号=从底部升起（Safari/Edge 式），普通切标签=淡入。
+    @State private var tabTransitionStyle: TabTransitionStyle = .fade
     @State private var showingBrowserCandidates = false
     @State private var showingBrowsingHistory = false
     @State private var showingBookmarks = false
@@ -421,7 +423,10 @@ struct ContentView: View {
                 }
 
                 ZStack {
-                    BrowserView(
+                    // 每次换标签换一个 identity，靠 transition 做「新标签打开」的动作；
+                    // 外层再包一层 ZStack，动画期间新旧两帧重叠在同一格里，不会挤动工具栏。
+                    ZStack {
+                        BrowserView(
                         address: browserAddress,
                         controller: browserController,
                         onCapture: addCandidate,
@@ -439,9 +444,7 @@ struct ContentView: View {
                             }
                         },
                         onNewTab: { url in
-                            tabManager.addTab(url: url)
-                            browserAddress = url?.absoluteString ?? ""
-                            showingTabOverview = false
+                            openNewTabFromLink(url)
                         },
                         isSniffingEnabled: hlsSniffingEnabled,
                         isVideoSniffingEnabled: videoSniffingEnabled,
@@ -454,7 +457,6 @@ struct ContentView: View {
                         stripMobilePrefix: browserStripMobilePrefix,
                         zoomLevel: browserZoomLevel
                     )
-                    .id(tabManager.activeTabID.uuidString + browserController.webViewID.uuidString)
                     // 冷启动时网页是空的，先藏起来，等页面真正开始呈现再淡入。
                     .opacity(browserController.isColdStarting ? 0 : 1)
                     .animation(.easeOut(duration: 0.22), value: browserController.isColdStarting)
@@ -557,9 +559,13 @@ struct ContentView: View {
                         }
                         .background(Color(uiColor: .systemBackground))
                     }
+                    }
+                    .id(tabManager.activeTabID.uuidString + browserController.webViewID.uuidString)
+                    .transition(tabTransition)
                 }
                 .animation(.easeInOut(duration: 0.22), value: browserController.isColdStarting)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
 
                 HStack(spacing: 0) {
                     browserTool("chevron.left", disabled: !browserController.canGoBack) { browserController.goBack() }
@@ -947,8 +953,7 @@ struct ContentView: View {
                         .overlay(RoundedRectangle(cornerRadius: 16).stroke(tab.id == tabManager.activeTabID ? Color.blue.opacity(0.5) : .clear, lineWidth: 1))
                         .contentShape(RoundedRectangle(cornerRadius: 16))
                         .onTapGesture {
-                            tabManager.activate(tab.id)
-                            browserAddress = tab.url
+                            switchTab(tab)
                             showingTabOverview = false
                         }
                         .contextMenu {
@@ -960,9 +965,7 @@ struct ContentView: View {
                         })
                     }
                     Button {
-                        tabManager.addTab()
-                        browserAddress = ""
-                        showingTabOverview = false
+                        openBlankTab()
                     } label: {
                         VStack(spacing: 12) {
                             Image(systemName: "plus").font(.system(size: 28, weight: .medium))
@@ -1595,6 +1598,57 @@ struct ContentView: View {
         }
     }
 
+    private enum TabTransitionStyle {
+        case linkZoom
+        case plusSlide
+        case fade
+    }
+
+    private var tabTransition: AnyTransition {
+        switch tabTransitionStyle {
+        case .linkZoom:
+            return .asymmetric(
+                insertion: .scale(scale: 0.86, anchor: .center).combined(with: .opacity),
+                removal: .scale(scale: 0.98).combined(with: .opacity)
+            )
+        case .plusSlide:
+            return .asymmetric(
+                insertion: .move(edge: .bottom).combined(with: .opacity),
+                removal: .opacity
+            )
+        case .fade:
+            return .opacity
+        }
+    }
+
+    private func openNewTabFromLink(_ url: URL?) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        tabTransitionStyle = .linkZoom
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            tabManager.addTab(url: url)
+            browserAddress = url?.absoluteString ?? ""
+            showingTabOverview = false
+        }
+    }
+
+    private func openBlankTab() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        tabTransitionStyle = .plusSlide
+        withAnimation(.spring(response: 0.36, dampingFraction: 0.9)) {
+            tabManager.addTab()
+            browserAddress = ""
+            showingTabOverview = false
+        }
+    }
+
+    private func switchTab(_ tab: BrowserTab) {
+        tabTransitionStyle = .fade
+        withAnimation(.easeInOut(duration: 0.18)) {
+            tabManager.activate(tab.id)
+            browserAddress = tab.url
+        }
+    }
+
     private var sniffingSummary: String {
         [
             hlsSniffingEnabled ? "HLS 嗅探开" : "HLS 嗅探关",
@@ -2127,6 +2181,10 @@ struct ContentView: View {
             .replacingOccurrences(of: "http://", with: "")
         let host = raw.split(separator: "/").first.map(String.init) ?? "新标签页"
         return VStack(spacing: 14) {
+            ProgressView(value: browserController.showsNavigationProgress ? browserController.estimatedProgress : 0)
+                .progressViewStyle(.linear)
+                .tint(.blue)
+                .frame(width: 140)
             ProgressView()
                 .controlSize(.large)
             Text(host)
@@ -2146,6 +2204,7 @@ struct ContentView: View {
     /// 看起来像“刷新”。这里显式把地址栏清空并让新标签直接显示起始页。
     private func closeTab(_ id: UUID) {
         let closingLastTab = tabManager.tabs.count <= 1
+        tabTransitionStyle = .fade
         tabManager.close(id)
         guard closingLastTab else { return }
         addressBarFocused = false
