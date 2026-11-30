@@ -141,6 +141,52 @@ final class DownloadQueueManager: ObservableObject {
     var activeCount: Int { activeIDs.count }
     var queuedCount: Int { items.filter { $0.state == .queued }.count }
 
+    /// 入队时就把重名处理掉：同名任务或同名文件已存在时补「(1)」「(2)」。
+    /// 队列里一眼就能看出这是第几份，不用等下载完去文件列表里发现多出来一个。
+    func proposedFileName(_ requested: String) -> String {
+        let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return requested }
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let pathURL = URL(fileURLWithPath: trimmed)
+        let ext = pathURL.pathExtension
+        let stem = pathURL.deletingPathExtension().lastPathComponent
+
+        func isTaken(_ candidate: String) -> Bool {
+            let conflict = items.contains { item in
+                guard item.state != .cancelled, item.title == candidate else { return false }
+                // 已完成且文件已被删掉的名字可以继续用
+                if item.state == .completed, let output = item.outputURL,
+                   !FileManager.default.fileExists(atPath: output.path) {
+                    return false
+                }
+                return true
+            }
+            if conflict { return true }
+            return FileManager.default.fileExists(atPath: documents.appendingPathComponent(candidate).path)
+        }
+
+        guard isTaken(trimmed) else { return trimmed }
+
+        // 名字本身已经带「(n)」且被占了，就接着往后数：X (1).zip → X (2).zip，
+        // 不要叠成 X (1) (1).zip。
+        var baseStem = stem
+        var index = 1
+        if stem.hasSuffix(")"), let open = stem.lastIndex(of: "("),
+           let existing = Int(stem[stem.index(after: open)..<stem.index(before: stem.endIndex)]) {
+            let prefix = String(stem[..<open]).trimmingCharacters(in: .whitespaces)
+            if !prefix.isEmpty {
+                baseStem = prefix
+                index = existing + 1
+            }
+        }
+        while index < 1000 {
+            let candidate = ext.isEmpty ? "\(baseStem) (\(index))" : "\(baseStem) (\(index)).\(ext)"
+            if !isTaken(candidate) { return candidate }
+            index += 1
+        }
+        return trimmed
+    }
+
     @discardableResult
     func enqueueHLS(_ url: URL, cookies: [HTTPCookie] = [], fileName: String? = nil, stripMarkedAds: Bool = true) -> DownloadQueueItem {
         if let existing = items.first(where: { $0.sourceURL == url && [.queued, .downloading, .paused].contains($0.state) }) {
@@ -154,7 +200,7 @@ final class DownloadQueueManager: ObservableObject {
             }
             return existing
         }
-        let item = DownloadQueueItem(kind: .hls(url, cookies, fileName, stripMarkedAds))
+        let item = DownloadQueueItem(kind: .hls(url, cookies, fileName.map { proposedFileName($0) }, stripMarkedAds))
         items.insert(item, at: 0)
         pump()
         return item
@@ -173,7 +219,7 @@ final class DownloadQueueManager: ObservableObject {
             }
             return existing
         }
-        let item = DownloadQueueItem(kind: .direct(url, cookies, referrer, fileName))
+        let item = DownloadQueueItem(kind: .direct(url, cookies, referrer, fileName.map { proposedFileName($0) }))
         items.insert(item, at: 0)
         pump()
         return item

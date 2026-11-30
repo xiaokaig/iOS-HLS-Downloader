@@ -97,7 +97,7 @@ final class HLSDownloadManager: ObservableObject {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var filename = "\(safeBase).\(ext)"
         var destination = documents.appendingPathComponent(filename)
-        var suffix = 2
+        var suffix = 1
         while FileManager.default.fileExists(atPath: destination.path) {
             filename = "\(safeBase) (\(suffix)).\(ext)"
             destination = documents.appendingPathComponent(filename)

@@ -6,12 +6,17 @@ struct BrowserTab: Identifiable {
     let controller: BrowserController
     var url: String
     var title: String
+    /// 这个标签是点网页里的 target=_blank 链接临时开出来的：
+    /// 如果那次导航结果是文件（zip/ipa），确认下载后可以把这个「载着下载的标签」直接关掉。
+    var openedAsLinkTarget: Bool
 
-    init(id: UUID = UUID(), url: String = "", title: String = "起始页", controller: BrowserController) {
+    init(id: UUID = UUID(), url: String = "", title: String = "起始页",
+         controller: BrowserController, openedAsLinkTarget: Bool = false) {
         self.id = id
         self.url = url
         self.title = title
         self.controller = controller
+        self.openedAsLinkTarget = openedAsLinkTarget
     }
 }
 
@@ -70,9 +75,10 @@ final class BrowserTabManager: ObservableObject {
     var activeController: BrowserController { activeTab.controller }
 
     @discardableResult
-    func addTab(url: URL? = nil, activate: Bool = true) -> UUID {
+    func addTab(url: URL? = nil, activate: Bool = true, fromLink: Bool = false) -> UUID {
         let value = url?.absoluteString ?? ""
-        let tab = BrowserTab(url: value, title: url?.host ?? "起始页", controller: BrowserController())
+        let tab = BrowserTab(url: value, title: url?.host ?? "起始页", controller: BrowserController(),
+                             openedAsLinkTarget: fromLink)
         // 带地址的新标签：立刻进入加载态，界面不会先显示一帧起始页。
         if let url { tab.controller.beginColdNavigation(to: url) }
         tabs.append(tab)

@@ -222,9 +222,19 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         var destination = documents.appendingPathComponent(safeName)
         if FileManager.default.fileExists(atPath: destination.path) {
+            // 同名文件已在：用「主名 (1)」这种一眼看得懂的序号，别塞 UUID。
             let stem = destination.deletingPathExtension().lastPathComponent
             let ext = destination.pathExtension
-            destination = documents.appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(8)).\(ext)")
+            var index = 1
+            while index < 1000 {
+                let candidate = ext.isEmpty ? "\(stem) (\(index))" : "\(stem) (\(index)).\(ext)"
+                let url = documents.appendingPathComponent(candidate)
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    destination = url
+                    break
+                }
+                index += 1
+            }
         }
 
         do {

@@ -171,6 +171,8 @@ struct ContentView: View {
     /// 转下载待确认：主文档是文件时先弹改名框，点「下载」才入队。
     @State private var pendingFileDownload: BrowserFileDownload?
     @State private var fileDownloadName = ""
+    /// 预填的名字是不是因为重名被自动改过，决定确认框里那行说明怎么写。
+    @State private var fileDownloadRenamed = false
     /// 入队后的轻提示，带「查看」直接跳到下载列表。
     @State private var downloadToast: DownloadToastMessage?
     @State private var showingFiles = false
@@ -654,7 +656,11 @@ struct ContentView: View {
                 Button("下载") { confirmPendingFileDownload() }
                 Button("取消", role: .cancel) { pendingFileDownload = nil }
             } message: {
-                Text(pendingFileDownload.map { "来自 \($0.host)，可以改个名字再下载。" } ?? "")
+                if let request = pendingFileDownload {
+                    Text(fileDownloadRenamed
+                         ? "已有同名文件，名字里自动加了序号。来自 \(request.host)。"
+                         : "来自 \(request.host)，可以改个名字再下载。")
+                }
             }
             .sheet(isPresented: $showingFiles) { filesTab }
             .sheet(isPresented: $showingAListDirectoryPicker) { alistDirectoryPicker }
@@ -1671,7 +1677,7 @@ struct ContentView: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         tabTransitionStyle = .linkZoom
         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-            tabManager.addTab(url: url)
+            tabManager.addTab(url: url, fromLink: true)
             browserAddress = url?.absoluteString ?? ""
             showingTabOverview = false
         }
@@ -2029,19 +2035,31 @@ struct ContentView: View {
             "DOWNLOAD",
             "转下载待确认：\(request.suggestedFileName) 来自 \(request.host) 空标签=\(request.isBlankTab)"
         )
-        fileDownloadName = request.suggestedFileName
+        // 预填时就带上「(1)」：同名文件已经在时就该在这一步看出来，而不是等下载完去列表里数。
+        let proposed = downloadQueue.proposedFileName(request.suggestedFileName)
+        fileDownloadRenamed = proposed != request.suggestedFileName
+        fileDownloadName = proposed
         pendingFileDownload = request
-        // 关的是「触发下载的那个空标签」，不是当前激活的标签：后台标签也可能加载到文件。
+        // 关的是「触发下载的那个标签」，不是当前激活的标签：后台标签也可能加载到文件。
         // 放在下一轮执行：先让确认框稳定出现，再换掉底下的 WebView。
-        if request.isBlankTab,
-           tabManager.tabs.count > 1,
-           let blankTab = tabManager.tabs.first(where: { $0.controller === request.controller }) {
-            let blankTabID = blankTab.id
+        if tabManager.tabs.count > 1,
+           let downloadTab = tabManager.tabs.first(where: { $0.controller === request.controller }),
+           shouldCloseDownloadTab(downloadTab, request: request) {
+            let blankTabID = downloadTab.id
             DispatchQueue.main.async {
                 guard tabManager.tabs.contains(where: { $0.id == blankTabID }) else { return }
                 tabManager.close(blankTabID)
             }
         }
+    }
+
+    /// 只关「纯粹为这次下载开出来」的标签。
+    /// 只看「没显示过内容」不够：网盘页常常先 commit 一个 HTML 再 JS 跳转到文件，
+    /// 那种标签也算白开一张，但 hasPresentedContent 已经是 true 了。
+    private func shouldCloseDownloadTab(_ tab: BrowserTab, request: BrowserFileDownload) -> Bool {
+        if request.isBlankTab { return true }
+        // 点链接新开、且之后没再翻过别的页面（有返回历史说明用户还在用它）
+        return tab.openedAsLinkTarget && !tab.controller.canGoBack
     }
 
     private func confirmPendingFileDownload() {
