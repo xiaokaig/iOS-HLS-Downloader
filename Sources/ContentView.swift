@@ -182,9 +182,6 @@ struct ContentView: View {
     @AppStorage("adBlockSummary") private var adBlockSummary = ""
     @State private var showingAddAdRule = false
     @State private var newAdRule = ""
-    @State private var showingAddSubscription = false
-    @State private var newSubscriptionName = ""
-    @State private var newSubscriptionURL = ""
     @AppStorage("defaultSearchEngine") private var defaultSearchEngine = "bing"
     @AppStorage("browserHomePage") private var browserHomePage = "start"
     @AppStorage("restoreTabsOnLaunch") private var restoreTabsOnLaunch = true
@@ -1688,6 +1685,8 @@ struct ContentView: View {
     }
 
     /// 规则仓库与规则引擎都是单例：仓库管订阅文件和合并文本，引擎管解析与匹配。
+    /// 这里只做只读引用，**不订阅**：订阅页已经有自己的 `AdSubscriptionsPage`，
+    /// 由它单独观察这两个单例，进度变化才不会让整个浏览器视图树跟着重算。
     private var adStore: AdBlockStore { AdBlockStore.shared }
     private var adRuleEngine: AdRuleEngine { AdRuleEngine.shared }
 
@@ -1798,7 +1797,7 @@ struct ContentView: View {
                     }
                 }
                 NavigationLink {
-                    adSubscriptionsPage
+                    AdSubscriptionsPage()
                 } label: {
                     HStack {
                         Text("规则订阅")
@@ -1849,80 +1848,6 @@ struct ContentView: View {
             Button("取消", role: .cancel) { newAdRule = "" }
         } message: {
             Text("一行一条：||域名^ 拦截请求，域名##选择器 隐藏元素。")
-        }
-    }
-
-    private var adSubscriptionsPage: some View {
-        List {
-            Section {
-                Picker("自动更新", selection: $adRulesAutoUpdate) {
-                    Text("从不").tag("never")
-                    Text("每天").tag("daily")
-                    Text("每周").tag("weekly")
-                }
-            }
-            Section {
-                ForEach(adStore.subscriptions) { subscription in
-                    Toggle(isOn: Binding(
-                        get: { subscription.enabled },
-                        set: { adStore.setEnabled($0, id: subscription.id) }
-                    )) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(subscription.name)
-                            Text(adStore.lastUpdatedText(for: subscription))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .contextMenu {
-                        if !subscription.isBuiltin {
-                            Button("删除这个订阅", role: .destructive) {
-                                adStore.removeSubscription(id: subscription.id)
-                            }
-                        }
-                    }
-                }
-                Button("添加订阅") { showingAddSubscription = true }
-            } header: {
-                Text("规则订阅")
-            } footer: {
-                Text(adStore.status)
-            }
-        }
-        .navigationTitle("规则订阅")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    Task { await adStore.refreshAll() }
-                } label: {
-                    if adStore.isRefreshing {
-                        ProgressView()
-                    } else {
-                        Text("更新")
-                    }
-                }
-                .disabled(adStore.isRefreshing)
-            }
-        }
-        .alert("添加订阅", isPresented: $showingAddSubscription) {
-            TextField("名称（可留空）", text: $newSubscriptionName)
-            TextField("https://example.com/rules.txt", text: $newSubscriptionURL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-            Button("添加") {
-                if adStore.addSubscription(name: newSubscriptionName, url: newSubscriptionURL) {
-                    newSubscriptionName = ""
-                    newSubscriptionURL = ""
-                } else {
-                    errorMessage = "订阅地址无效，需要 http(s) 链接。"
-                }
-            }
-            Button("取消", role: .cancel) {
-                newSubscriptionName = ""
-                newSubscriptionURL = ""
-            }
         }
     }
 
@@ -2561,9 +2486,7 @@ struct ContentView: View {
         case "weekly": interval = 7 * 24 * 60 * 60
         default: return
         }
-        Task { @MainActor in
-            await AdBlockStore.shared.refreshIfNeeded(interval: interval)
-        }
+        AdBlockStore.shared.refreshIfNeeded(interval: interval)
     }
 
     private func startDirectFileURLDownload() {

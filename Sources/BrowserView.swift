@@ -337,6 +337,18 @@ final class BrowserController: ObservableObject {
         AppDiagnostics.shared.log("WEBKIT", "\(stage) url=\(AppDiagnostics.safeURL(view.url)) loading=\(view.isLoading)")
     }
 
+    /// WebKit 真正开始发请求（didStartProvisionalNavigation）。
+    /// 「用户点下去 → 这里」的空档就是 WebView / 内容进程的启动成本，单独记一条，
+    /// 用来判断预热有没有效果；同时把计时基准挪到这里，后面的 elapsed 才是真实网络耗时。
+    func markProvisionalStart(_ view: WKWebView) {
+        if let started = navigationStartedAt {
+            let gap = String(format: "%.2f", Date().timeIntervalSince(started))
+            AppDiagnostics.shared.log("WEBKIT", "请求已发出 导航启动耗时 \(gap) 秒 url=\(AppDiagnostics.safeURL(view.url))")
+        }
+        navigationStartedAt = Date()
+        recordStage("开始加载", view: view)
+    }
+
     func recordError(_ error: Error, stage: String, view: WKWebView) {
         let value = error as NSError
         if value.domain == NSURLErrorDomain && value.code == NSURLErrorCancelled {
@@ -350,13 +362,16 @@ final class BrowserController: ObservableObject {
         let failedURL = value.userInfo[NSURLErrorFailingURLStringErrorKey] as? String
         diagnostic = "阶段：\(stage)\n耗时：\(elapsed)\n地址：\(view.url?.absoluteString ?? "未知")\n失败地址：\(failedURL ?? "未提供")\n错误域：\(value.domain)\n错误码：\(value.code)\n描述：\(value.localizedDescription)"
         requestedKey = nil
+        navigationStartedAt = nil
         finishProgress()
-        AppDiagnostics.shared.log("ERROR", "stage=\(stage) elapsed=\(elapsed) domain=\(value.domain) code=\(value.code) description=\(value.localizedDescription) url=\(AppDiagnostics.safeURL(view.url))")
+        // failedURL 必须一起打：这次报错的是主文档本身还是子资源，全靠它区分。
+        AppDiagnostics.shared.log("ERROR", "stage=\(stage) elapsed=\(elapsed) domain=\(value.domain) code=\(value.code) description=\(value.localizedDescription) url=\(AppDiagnostics.safeURL(view.url)) failedURL=\(failedURL ?? "未提供")")
         update(view)
     }
 
     func navigationFinished(_ view: WKWebView) {
         requestedKey = nil
+        navigationStartedAt = nil
         diagnostic = "阶段：加载完成\n地址：\(view.url?.absoluteString ?? "未知")"
         finishProgress()
         update(view)
@@ -663,6 +678,41 @@ struct BrowserView: UIViewRepresentable {
         return adRuleEngine.hasRuleLists
     }
 
+    /// 规则组换过之后：规则已经装进 WebView，这里只决定要不要立刻重载当前页面。
+    /// 页面正在播放媒体（视频/音频未暂停）时不动它——重载会把播放打断；规则对后续导航有效，
+    /// 下次打开页面自然就带上了。首次安装规则、空白页或起始页照旧立即生效。
+    private func reloadAfterRulesChangedIfIdle(_ webView: WKWebView) {
+        guard let target = webView.url else { return }
+        // 只要有一个媒体元素没暂停就算「在播」：缓冲区 readyState 低也算，宁可少刷新一次，
+        // 也不要把正在缓冲/播放的视频打断。
+        let script = """
+        (function () {
+          var nodes = document.querySelectorAll('video,audio');
+          for (var i = 0; i < nodes.length; i++) {
+            var media = nodes[i];
+            if (!media.paused && !media.ended) return true;
+          }
+          return false;
+        })();
+        """
+        webView.evaluateJavaScript(script) { result, error in
+            // 这段时间里页面已经换了，就别再拿旧判断去重载新页面。
+            guard webView.url == target else { return }
+            if let error {
+                // 读不到播放状态就不知道会不会打断播放，宁可不刷新：规则已经装好，下次导航自然生效。
+                AppDiagnostics.shared.log("ADBLOCK", "读取播放状态失败，跳过本次强制刷新，等下次导航生效：\(error.localizedDescription)")
+                return
+            }
+            let playing = (result as? Bool) ?? false
+            if playing {
+                AppDiagnostics.shared.log("ADBLOCK", "规则已更新，页面正在播放媒体，跳过强制刷新，规则下次导航生效")
+            } else {
+                AppDiagnostics.shared.log("ADBLOCK", "规则已更新，重载当前页面让规则立即生效")
+                webView.reload()
+            }
+        }
+    }
+
     func makeCoordinator() -> Coordinator {
         if let existing = controller.retainedCoordinator as? Coordinator {
             existing.onCapture = onCapture
@@ -810,7 +860,7 @@ struct BrowserView: UIViewRepresentable {
         // 放在挂载之后：引擎编译完成时要靠这里的 webView 触发一次重载，让新规则立刻生效。
         if installContentRules(in: webView.configuration.userContentController, coordinator: context.coordinator),
            webView.url != nil {
-            webView.reload()
+            reloadAfterRulesChangedIfIdle(webView)
         }
 
         // The address field is presentation state, never a navigation command.
@@ -1028,7 +1078,7 @@ struct BrowserView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            controller.recordStage("开始加载", view: webView)
+            controller.markProvisionalStart(webView)
             controller.update(webView)
         }
 

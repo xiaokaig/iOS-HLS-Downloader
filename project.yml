@@ -34,6 +34,10 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # 浏览器要能打开只有 http 的站点。只放开 WKWebView 里的明文加载，
+        # App 自身的 URLSession 仍然强制 HTTPS（-1022 就是这里默认策略拦掉的）。
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoadsInWebContent: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.giraffe8913.agate4338

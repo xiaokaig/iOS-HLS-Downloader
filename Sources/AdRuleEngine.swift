@@ -19,6 +19,9 @@ final class AdRuleEngine: ObservableObject {
     @Published private(set) var lastCompileSeconds: Double = 0
     /// 触发降级（超出时间预算，只加载已编译的部分）。
     @Published private(set) var degraded = false
+    /// 编译进度：已编译好的规则组数 / 总组数，供订阅页画进度条。
+    @Published private(set) var compiledGroups = 0
+    @Published private(set) var totalGroups = 0
 
     private struct Inputs: Equatable {
         var text: String
@@ -52,31 +55,49 @@ final class AdRuleEngine: ObservableObject {
         guard next != inputs else { return }
         inputs = next
         ruleVersion += 1
-        degraded = false
-        domainCount = 0
-        compiledLists = []
-        compiledVersion = -1
+        let target = ruleVersion
+        // 新规则解析完成前，旧域名集合与已编译的规则组继续生效，不清空：
+        // 以前这里立刻 domains = [] / compiledVersion = -1，解析那几百毫秒里导航层等于完全不拦。
+        // 域名和新列表要等解析（以及编译）完成、且版本号仍是本轮时才一次性替换。
+        compiledGroups = 0
+        totalGroups = 0
         cosmeticSource = nil
         cosmeticSourceVersion = -1
-        domains = Self.parseDomains(
-            from: text,
-            includeBuiltIn: includeBuiltIn,
-            limit: full ? Self.fullLimit : Self.regularLimit
-        )
-        domainCount = domains.count
-        AppDiagnostics.shared.log(
-            "ADBLOCK",
-            "规则解析：\(domains.count) 个域名（完整模式=\(full)，内建=\(includeBuiltIn)，资源拦截=\(resourceRules)）"
-        )
-        guard resourceRules else {
-            // 只做导航拦截：不编译内容拦截器，页面打开速度完全不受规则条数影响。
-            compiledLists = []
-            compiledVersion = ruleVersion
-            isCompiling = false
-            degraded = false
-            return
+        // 解析上万条规则要几百毫秒，以前在主线程上做，正好撞上首帧和首次导航，这里挪到后台队列。
+        // 解析期间 isBlocked 继续用上一份 domains，不会出现「规则真空」；解析结果带回主线程、
+        // 且版本号仍是本轮时，才整体替换。
+        let limit = full ? Self.fullLimit : Self.regularLimit
+        let started = Date()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let parsed = Self.parseDomains(from: text, includeBuiltIn: includeBuiltIn, limit: limit)
+            DispatchQueue.main.async {
+                guard let self, target == self.ruleVersion else { return }
+                self.domains = parsed
+                self.domainCount = parsed.count
+                let seconds = String(format: "%.2f", Date().timeIntervalSince(started))
+                AppDiagnostics.shared.log(
+                    "ADBLOCK",
+                    "规则解析：\(parsed.count) 个域名（完整模式=\(full)，内建=\(includeBuiltIn)，资源拦截=\(resourceRules)，用时 \(seconds) 秒）"
+                )
+                guard resourceRules else {
+                    // 只做导航拦截：不编译内容拦截器，页面打开速度完全不受规则条数影响。
+                    self.compiledLists = []
+                    self.compiledVersion = self.ruleVersion
+                    self.isCompiling = false
+                    self.degraded = false
+                    return
+                }
+                self.scheduleCompile(target: target)
+            }
         }
-        compile()
+    }
+
+    /// 编译放到首帧之后：冷启动时内容进程正在拉起，规则编译会和它抢 CPU。
+    private func scheduleCompile(target: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, target == self.ruleVersion else { return }
+            self.compile()
+        }
     }
 
     // MARK: - 匹配
@@ -85,14 +106,17 @@ final class AdRuleEngine: ObservableObject {
         guard !domains.isEmpty else { return false }
         let normalized = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
         guard normalized.contains(".") else { return false }
+        // 先把整串主机名到一级域名的所有后缀列出来，白名单优先判断。
+        // 以前是一层一层「查白名单、不中就查广告库」，导致 chat.deepseek.com 这种子域
+        // 在广告库里先命中，永远走不到 deepseek.com 的白名单。
+        var suffixes: [String] = []
         var labels = normalized.split(separator: ".")
         while labels.count >= 2 {
-            let candidate = labels.joined(separator: ".")
-            if Self.neverBlock.contains(candidate) { return false }
-            if domains.contains(candidate) { return true }
+            suffixes.append(labels.joined(separator: "."))
             labels.removeFirst()
         }
-        return false
+        if suffixes.contains(where: { adNeverBlock.contains($0) }) { return false }
+        return suffixes.contains(where: { domains.contains($0) })
     }
 
     // MARK: - 分发
@@ -130,6 +154,8 @@ final class AdRuleEngine: ObservableObject {
             Array(list[$0..<min($0 + Self.chunkSize, list.count)])
         }
         isCompiling = true
+        compiledGroups = 0
+        totalGroups = chunks.count
         let started = Date()
         compile(chunks, index: 0, accumulated: [], target: target, started: started, forcedPartial: false)
     }
@@ -162,6 +188,7 @@ final class AdRuleEngine: ObservableObject {
                     self.isCompiling = false
                     return
                 }
+                self.compiledGroups = index + 1
                 self.compile(
                     chunks,
                     index: index + 1,
@@ -178,6 +205,7 @@ final class AdRuleEngine: ObservableObject {
         compiledLists = lists
         compiledVersion = target
         isCompiling = false
+        compiledGroups = totalGroups
         degraded = partial
         lastCompileSeconds = Date().timeIntervalSince(started)
         let seconds = String(format: "%.1f", lastCompileSeconds)
@@ -232,8 +260,8 @@ final class AdRuleEngine: ObservableObject {
 
     /// 只收「纯域名」规则。带 `$` 修饰符、路径、通配、正则的都跳过：
     /// 菜单里无法用裸 if-domain 精确表达它们，硬降级会误杀整站（百度、DeepSeek 都被拦过）。
-    static func parseDomains(from text: String, includeBuiltIn: Bool, limit: Int) -> Set<String> {
-        var domains = includeBuiltIn ? builtInAdDomains : []
+    nonisolated static func parseDomains(from text: String, includeBuiltIn: Bool, limit: Int) -> Set<String> {
+        var domains = includeBuiltIn ? adBuiltinDomains : []
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             if domains.count >= limit { break }
             var line = rawLine.trimmingCharacters(in: .whitespaces).lowercased()
@@ -256,7 +284,7 @@ final class AdRuleEngine: ObservableObject {
         return domains
     }
 
-    private static func normalizedDomain(_ raw: String) -> String? {
+    nonisolated private static func normalizedDomain(_ raw: String) -> String? {
         var value = raw
         if let cut = value.firstIndex(where: { "^/|*~?#".contains($0) }) {
             value = String(value[..<cut])
@@ -265,7 +293,7 @@ final class AdRuleEngine: ObservableObject {
         return value.isEmpty ? nil : value
     }
 
-    static func isValidAdDomain(_ domain: String) -> Bool {
+    nonisolated static func isValidAdDomain(_ domain: String) -> Bool {
         guard domain.utf8.count <= 253, domain.contains(".") else { return false }
         let labels = domain.split(separator: ".", omittingEmptySubsequences: false)
         return labels.count >= 2 && labels.allSatisfy { label in
@@ -307,15 +335,21 @@ final class AdRuleEngine: ObservableObject {
         """
     }
 
-    /// 兜底白名单：这些主力站点即便被规则命中也不拦，避免解析口径问题再次误伤。
-    private static let neverBlock: Set<String> = [
-        "baidu.com", "deepseek.com", "github.com", "apple.com", "icloud.com",
-        "bilibili.com", "zhihu.com", "weibo.com", "qq.com", "weixin.qq.com",
-        "taobao.com", "tmall.com", "jd.com", "alipay.com", "xiaokaig.top",
-        "doubao.com", "douyin.com", "youtube.com"
-    ]
+}
 
-    private static let builtInAdDomains: Set<String> = [
+// MARK: - 规则数据
+
+/// 兜底白名单：这些主力站点即便被规则命中也不拦，避免解析口径问题再次误伤。
+/// 放在类型外面是为了让后台解析线程也能直接读，不必回到主 actor。
+private let adNeverBlock: Set<String> = [
+    "baidu.com", "deepseek.com", "github.com", "apple.com", "icloud.com",
+    "bilibili.com", "zhihu.com", "weibo.com", "qq.com", "weixin.qq.com",
+    "taobao.com", "tmall.com", "jd.com", "alipay.com", "xiaokaig.top",
+    "doubao.com", "douyin.com", "youtube.com"
+]
+
+/// 内置的常见广告域名，即使用户一条订阅都没下载，也有基础拦截。
+private let adBuiltinDomains: Set<String> = [
         "doubleclick.net",
         "googlesyndication.com",
         "googleadservices.com",
@@ -329,5 +363,4 @@ final class AdRuleEngine: ObservableObject {
         "exoclick.com",
         "trafficjunky.net",
         "adsterra.com"
-    ]
-}
+]
