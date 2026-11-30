@@ -174,14 +174,16 @@ struct ContentView: View {
     @AppStorage("videoSniffingEnabled") private var videoSniffingEnabled = true
     @AppStorage("adRedirectBlockingEnabled") private var adRedirectBlockingEnabled = false
     @AppStorage("popupBlockingEnabled") private var popupBlockingEnabled = false
-    @AppStorage("customAdDomains") private var customAdDomains = ""
-    @AppStorage("subscribedAdDomains") private var subscribedAdDomains = ""
-    @AppStorage("subscribedAdCosmeticRules") private var subscribedAdCosmeticRules = ""
+    @AppStorage("adBlockBuiltinEnabled") private var adBlockBuiltinEnabled = true
+    @AppStorage("adBlockFullRules") private var adBlockFullRules = false
+    @AppStorage("adBlockRulesMerged") private var adRulesMerged = ""
     @AppStorage("adRulesAutoUpdate") private var adRulesAutoUpdate = "never"
-    @AppStorage("adRulesLastUpdatedAt") private var adRulesLastUpdatedAt = 0.0
-    @AppStorage("adRulesSkippedCount") private var adRulesSkippedCount = 0
-    @State private var isRefreshingAdRules = false
-    @State private var adRulesStatus = "尚未更新订阅规则"
+    @AppStorage("adBlockSummary") private var adBlockSummary = ""
+    @State private var showingAddAdRule = false
+    @State private var newAdRule = ""
+    @State private var showingAddSubscription = false
+    @State private var newSubscriptionName = ""
+    @State private var newSubscriptionURL = ""
     @AppStorage("defaultSearchEngine") private var defaultSearchEngine = "bing"
     @AppStorage("browserHomePage") private var browserHomePage = "start"
     @AppStorage("browserCustomHomeURL") private var browserCustomHomeURL = ""
@@ -361,7 +363,10 @@ struct ContentView: View {
                             .submitLabel(.go)
                             .focused($addressBarFocused)
                             .onChange(of: addressBarFocused) { focused in
-                                if focused { browserAddress = currentPageURL?.absoluteString ?? browserAddress }
+                                // 进入编辑时也按同一套格式回填，避免出现 https://host/ 这种多余斜杠。
+                                if focused, let url = currentPageURL {
+                                    browserAddress = Self.addressText(url.absoluteString)
+                                }
                             }
                             .onSubmit {
                                 // Submitting ends the edit session, so subsequent navigation
@@ -443,12 +448,23 @@ struct ContentView: View {
                         isVideoSniffingEnabled: videoSniffingEnabled,
                         isAdRedirectBlockingEnabled: adRedirectBlockingEnabled,
                         isPopupBlockingEnabled: popupBlockingEnabled,
-                        customAdDomains: customAdDomains + "\n" + subscribedAdCosmeticRules,
+                        adRulesText: adRulesMerged,
+                        usesBuiltInAdRules: adBlockBuiltinEnabled,
+                        usesFullAdRules: adBlockFullRules,
                         isDesktopMode: browserDesktopMode,
                         stripMobilePrefix: browserStripMobilePrefix,
                         zoomLevel: browserZoomLevel
                     )
                     .id(tabManager.activeTabID.uuidString + browserController.webViewID.uuidString)
+                    // 冷启动时网页是空的，先藏起来，等页面真正开始呈现再淡入。
+                    .opacity(browserController.isColdStarting ? 0 : 1)
+                    .animation(.easeOut(duration: 0.22), value: browserController.isColdStarting)
+
+                    if browserController.isColdStarting {
+                        coldStartPlaceholder
+                            .transition(.opacity)
+                            .allowsHitTesting(false)
+                    }
 
                     if browserController.isShowingStartPage {
                         ScrollView {
@@ -543,6 +559,7 @@ struct ContentView: View {
                         .background(Color(uiColor: .systemBackground))
                     }
                 }
+                .animation(.easeInOut(duration: 0.22), value: browserController.isColdStarting)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 HStack(spacing: 0) {
@@ -1434,194 +1451,68 @@ struct ContentView: View {
     private var settingsTab: some View {
         NavigationStack {
             List {
-                Section("浏览器设置") {
-                    Toggle("HLS 视频嗅探", isOn: $hlsSniffingEnabled)
-                    Toggle("普通视频嗅探（MP4 等）", isOn: $videoSniffingEnabled)
-                    Text(videoSniffingEnabled ? "已开启：识别 MP4、M4V、MOV、WebM 直链及 video/* 响应。" : "已关闭：不检测普通视频直链，不影响 HLS 嗅探。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Label("网页视频使用网站自己的播放器", systemImage: "play.rectangle")
-                        .font(.subheadline)
-                    Text("已启用 WKWebView 内联播放和 playsinline 兼容处理。嗅探只记录候选地址，不会拦截网页播放器或自动接管播放；需要下载时仍可从视频嗅探页单独操作。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text(hlsSniffingEnabled ? "已开启：浏览网页时自动检测 HLS 视频地址。" : "已关闭：不注入 HLS 嗅探脚本，普通网页仍可正常浏览。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Toggle("广告域名拦截", isOn: $adRedirectBlockingEnabled)
-                    Text("开启后拦截内置、自定义及订阅域名的网页请求和顶层跳转。默认关闭。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Toggle("弹窗 / 新窗口拦截", isOn: $popupBlockingEnabled)
-                    Text("阻止网页通过 window.open 或新窗口链接打开页面。默认关闭。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("主页") {
-                    Picker("主页内容", selection: $browserHomePage) {
-                        Text("起始页").tag("start")
-                        Text("自定义网址").tag("custom")
-                    }
-                    if browserHomePage == "custom" {
-                        TextField("https://example.com", text: $browserCustomHomeURL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .keyboardType(.URL)
-                    }
-                    Text("点击浏览器底部的主页按钮时打开此页面。起始页仅提供搜索和常用网站快捷入口。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                Section("地址栏与搜索") {
-                    Picker("默认搜索引擎", selection: $defaultSearchEngine) {
-                        Text("必应").tag("bing")
-                        Text("百度").tag("baidu")
-                        Text("Google").tag("google")
-                        Text("DuckDuckGo").tag("duckduckgo")
-                    }
-                }
-                Section("ABP 自定义规则") {
-                    Text("支持常用 Adblock Plus 规则：||example.com^ 拦截域名请求；@@||example.com^ 例外规则暂不转换；example.com##.ad 隐藏网页元素。复杂正则和高级选项会按兼容能力处理。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    TextEditor(text: $customAdDomains)
-                        .font(.system(.footnote, design: .monospaced))
-                        .frame(minHeight: 130)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    HStack {
-                        Text("每行一条规则")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("清空自定义规则", role: .destructive) { customAdDomains = "" }
-                            .font(.caption)
-                    }
-                }
-                Section("广告规则订阅") {
-                    Picker("自动更新", selection: $adRulesAutoUpdate) {
-                        Text("从不").tag("never")
-                        Text("每天").tag("daily")
-                        Text("每周").tag("weekly")
-                    }
-                    Text("订阅 EasyList、EasyList China、CJX's Annoyance、EasyPrivacy、EasyList Warning Removal 和老毛子规则。域名请求规则分批编译，网页元素隐藏规则单独注入；并非所有 ABP 高级语法都能由 WebKit 完整支持。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(subscribedAdDomains.isEmpty && subscribedAdCosmeticRules.isEmpty ? "未下载订阅规则" : "\(subscribedAdDomains.components(separatedBy: .newlines).filter { !$0.isEmpty }.count) 个域名 · \(subscribedAdCosmeticRules.components(separatedBy: .newlines).filter { !$0.isEmpty }.count) 条元素规则")
-                                .font(.subheadline.weight(.medium))
-                            Text(adRulesStatus + " · 未转换规则：\(adRulesSkippedCount)").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            refreshAdRules()
-                        } label: {
-                            if isRefreshingAdRules { ProgressView() }
-                            else { Label("更新全部", systemImage: "arrow.clockwise") }
-                        }.disabled(isRefreshingAdRules)
-                    }
-                    if !subscribedAdDomains.isEmpty || !subscribedAdCosmeticRules.isEmpty {
-                        Button("清除订阅规则", role: .destructive) {
-                            subscribedAdDomains = ""
-                            subscribedAdCosmeticRules = ""
-                            adRulesStatus = "已清除订阅规则"
-                        }
-                    }
-                }
-                Section("AList 上传") {
-                    TextField("AList 地址，例如 https://alist.example.com", text: $alistBaseURL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                    TextField("AList 用户名", text: $alistUsername)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("AList 密码", text: $alistPassword)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("二步验证码（如启用）", text: $alistOTPCode)
-                        .keyboardType(.numberPad)
-                    Toggle("上传时选择目录", isOn: $alistChooseDirectoryOnUpload)
-                    Button {
-                        returnToFilesAfterAListPicker = false
-                        pendingAListUploadURL = nil
-                        alistDirectoryPath = alistTargetDirectory.isEmpty ? "/" : alistTargetDirectory
-                        showingAListDirectoryPicker = true
+                Section {
+                    NavigationLink {
+                        downloadSettingsPage
                     } label: {
-                        HStack {
-                            Label("固定上传目录", systemImage: "folder")
-                            Spacer()
-                            Text(alistTargetDirectory.isEmpty ? "/" : alistTargetDirectory)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                        }
+                        settingsRow("下载与转封装", "分片 6 路并发 · 输出到 App 文稿目录", "arrow.down.circle")
                     }
-                    .buttonStyle(.plain)
-                    Text("关闭时直接上传到记住的目录；开启后每次上传前可浏览并选择 AList 文件夹，选择结果会自动记住。")
-                        .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Button {
-                            testAListConnection()
-                        } label: {
-                            if isTestingAList { ProgressView() }
-                            else { Label("测试连接并保存", systemImage: "checkmark.icloud") }
-                        }
-                        .disabled(isTestingAList || alistBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || alistUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || effectiveAListPassword.isEmpty)
-                        Spacer()
-                        Button("清除密码", role: .destructive) {
-                            AListCredentialStore.deletePassword()
-                            alistPassword = ""
-                            alistSettingsStatus = "已清除本机保存的密码"
-                        }
-                        .font(.caption)
+                    NavigationLink {
+                        sniffingSettingsPage
+                    } label: {
+                        settingsRow("嗅探与拦截", sniffingSummary, "dot.radiowaves.left.and.right")
                     }
-                    Text(alistSettingsStatus)
-                        .font(.caption).foregroundStyle(.secondary)
-                    Text("上传使用 AList 原生 PUT /api/fs/put 接口。账号密码仅保存在本机钥匙串；上传时重新登录获取临时 Token。目标目录需事先存在并具有写入权限。")
-                        .font(.caption).foregroundStyle(.secondary)
+                } header: {
+                    Text("下载")
                 }
-                Section("下载通知") {
+                Section {
+                    NavigationLink {
+                        browsingSettingsPage
+                    } label: {
+                        settingsRow("主页与搜索", browsingSummary, "safari")
+                    }
+                    NavigationLink {
+                        adFilterSettingsPage
+                    } label: {
+                        settingsRow("广告过滤", adFilterSummary, "shield.lefthalf.filled")
+                    }
+                    NavigationLink {
+                        BrowserDataView(library: library)
+                    } label: {
+                        settingsRow("清除浏览器数据", "Cookie、网站存储、缓存与历史", "trash")
+                    }
+                } header: {
+                    Text("浏览")
+                }
+                Section {
+                    NavigationLink {
+                        alistSettingsPage
+                    } label: {
+                        settingsRow("AList 上传", alistSummary, "icloud.and.arrow.up")
+                    }
                     Button {
                         downloadQueue.requestNotificationPermission()
                     } label: {
-                        Label("允许下载完成通知", systemImage: "bell.badge")
+                        HStack(spacing: 12) {
+                            settingsIcon("bell.badge")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("下载完成通知").foregroundStyle(.primary)
+                                Text("点按申请通知权限").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                        }
                     }
-                    Text("授权后，下载完成时会发送本地通知。")
-                        .font(.caption).foregroundStyle(.secondary)
+                } header: {
+                    Text("服务")
                 }
-                Section("当前加载状态") {
-                    Text(browserController.diagnostic)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
-                        browserController.rebuildWebView()
-                    } label: {
-                        Label("重建浏览器", systemImage: "arrow.clockwise")
-                    }
-                }
-                Section("诊断日志") {
+                Section {
                     NavigationLink {
-                        AppDiagnosticsLogView()
+                        diagnosticsSettingsPage
                     } label: {
-                        Label("查看诊断日志", systemImage: "doc.text.magnifyingglass")
+                        settingsRow("运行状态与日志", "诊断日志 · 重建浏览器", "stethoscope")
                     }
-                    Text("日志挪到二级页面，设置页不再读取全文；需要复制或导出时点进去。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Section("下载设置") {
-                    LabeledContent("分片并发", value: "6 路")
-                    LabeledContent("失败重试", value: "最多 3 次")
-                    LabeledContent("输出位置", value: "App 文稿目录")
-                }
-                Section("支持情况") {
-                    Label("HLS VOD 播放列表", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.primary)
-                    Label("AES-128 加密", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.primary)
-                    Label("TS 兼容播放（VLC）", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(.primary)
-                    Label("TS 无损封装 MP4（尽力尝试）", systemImage: "checkmark.circle")
-                        .foregroundStyle(.primary)
-                    Label("直播 / DRM / SAMPLE-AES", systemImage: "xmark.circle")
-                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("诊断")
                 }
                 Section("关于") {
                     LabeledContent("应用", value: "HLS 下载器")
@@ -1634,6 +1525,363 @@ struct ContentView: View {
             }
             .navigationTitle("设置")
         }
+    }
+
+    private func settingsIcon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(Color.accentColor)
+            .frame(width: 26, height: 26)
+            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func settingsRow(_ title: String, _ subtitle: String, _ icon: String) -> some View {
+        HStack(spacing: 12) {
+            settingsIcon(icon)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var sniffingSummary: String {
+        [
+            hlsSniffingEnabled ? "HLS 嗅探开" : "HLS 嗅探关",
+            videoSniffingEnabled ? "普通视频开" : "普通视频关",
+            adRedirectBlockingEnabled ? "广告拦截开" : "广告拦截关",
+            popupBlockingEnabled ? "弹窗拦截开" : "弹窗拦截关",
+        ].joined(separator: " · ")
+    }
+
+    private var browsingSummary: String {
+        let home: String
+        if browserHomePage == "custom" {
+            home = browserCustomHomeURL.isEmpty ? "自定义主页未填写" : "自定义主页"
+        } else {
+            home = "起始页"
+        }
+        let engines = ["bing": "必应", "baidu": "百度", "google": "Google", "duckduckgo": "DuckDuckGo"]
+        return "\(home) · \(engines[defaultSearchEngine] ?? defaultSearchEngine)"
+    }
+
+    private var adFilterSummary: String {
+        guard adRedirectBlockingEnabled else { return "已关闭" }
+        return adBlockSummary.isEmpty ? "未下载订阅规则" : adBlockSummary
+    }
+
+    /// 规则仓库是单例；这里只做入口，不需要单独持有观察对象。
+    private var adStore: AdBlockStore { AdBlockStore.shared }
+
+    private var alistSummary: String {
+        let base = alistBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty else { return "未配置服务器" }
+        let host = URL(string: base)?.host ?? base
+        return "\(host) · \(alistUsername.isEmpty ? "未登录" : alistUsername)"
+    }
+
+    private var downloadSettingsPage: some View {
+        List {
+            Section("下载") {
+                LabeledContent("分片并发", value: "6 路")
+                LabeledContent("失败重试", value: "最多 3 次")
+                LabeledContent("输出位置", value: "App 文稿目录")
+            }
+            Section {
+                Label("HLS VOD 播放列表", systemImage: "checkmark.circle.fill")
+                Label("AES-128 加密", systemImage: "checkmark.circle.fill")
+                Label("TS 兼容播放（VLC）", systemImage: "checkmark.circle.fill")
+                Label("TS 无损封装 MP4（尽力尝试）", systemImage: "checkmark.circle")
+                Label("直播 / DRM / SAMPLE-AES", systemImage: "xmark.circle")
+                    .foregroundStyle(.secondary)
+            } header: {
+                Text("支持情况")
+            }
+        }
+        .navigationTitle("下载与转封装")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var sniffingSettingsPage: some View {
+        List {
+            Section {
+                Toggle("HLS 视频嗅探", isOn: $hlsSniffingEnabled)
+                Toggle("普通视频嗅探（MP4 等）", isOn: $videoSniffingEnabled)
+            } header: {
+                Text("嗅探")
+            }
+            Section {
+                Toggle("广告域名拦截", isOn: $adRedirectBlockingEnabled)
+                Toggle("弹窗 / 新窗口拦截", isOn: $popupBlockingEnabled)
+            } header: {
+                Text("拦截")
+            }
+        }
+        .navigationTitle("嗅探与拦截")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var browsingSettingsPage: some View {
+        List {
+            Section("主页") {
+                Picker("主页内容", selection: $browserHomePage) {
+                    Text("起始页").tag("start")
+                    Text("自定义网址").tag("custom")
+                }
+                if browserHomePage == "custom" {
+                    TextField("https://example.com", text: $browserCustomHomeURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                }
+            }
+            Section("地址栏与搜索") {
+                Picker("默认搜索引擎", selection: $defaultSearchEngine) {
+                    Text("必应").tag("bing")
+                    Text("百度").tag("baidu")
+                    Text("Google").tag("google")
+                    Text("DuckDuckGo").tag("duckduckgo")
+                }
+            }
+        }
+        .navigationTitle("主页与搜索")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var adFilterSettingsPage: some View {
+        List {
+            Section {
+                Toggle("广告拦截", isOn: $adRedirectBlockingEnabled)
+                Toggle("启用内建规则", isOn: $adBlockBuiltinEnabled)
+                Toggle("完整规则", isOn: $adBlockFullRules)
+            } footer: {
+                Text("默认最多编译 12,000 条域名规则和 3,000 条元素规则，避免首次加载卡死；订阅规则下载不受影响。")
+            }
+            Section {
+                NavigationLink {
+                    adCustomRulesPage
+                } label: {
+                    HStack {
+                        Text("自定义规则")
+                        Spacer()
+                        Text("\(adStore.customRules.count) 条")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                NavigationLink {
+                    adSubscriptionsPage
+                } label: {
+                    HStack {
+                        Text("规则订阅")
+                        Spacer()
+                        Text(adStore.activeRuleCount > 0 ? "\(adStore.activeRuleCount.formatted()) 条" : "未更新")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .navigationTitle("广告拦截")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var adCustomRulesPage: some View {
+        List {
+            if adStore.customRules.isEmpty {
+                Text("还没有自定义规则。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(adStore.customRules, id: \.self) { rule in
+                Text(rule)
+                    .font(.system(.footnote, design: .monospaced))
+                    .lineLimit(2)
+            }
+            .onDelete { adStore.removeCustomRules(at: $0) }
+        }
+        .navigationTitle("自定义规则")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showingAddAdRule = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+            }
+        }
+        .alert("添加规则", isPresented: $showingAddAdRule) {
+            TextField("||example.com^", text: $newAdRule)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            Button("添加") {
+                adStore.addCustomRule(newAdRule)
+                newAdRule = ""
+            }
+            Button("取消", role: .cancel) { newAdRule = "" }
+        } message: {
+            Text("一行一条：||域名^ 拦截请求，域名##选择器 隐藏元素。")
+        }
+    }
+
+    private var adSubscriptionsPage: some View {
+        List {
+            Section {
+                Picker("自动更新", selection: $adRulesAutoUpdate) {
+                    Text("从不").tag("never")
+                    Text("每天").tag("daily")
+                    Text("每周").tag("weekly")
+                }
+            }
+            Section {
+                ForEach(adStore.subscriptions) { subscription in
+                    Toggle(isOn: Binding(
+                        get: { subscription.enabled },
+                        set: { adStore.setEnabled($0, id: subscription.id) }
+                    )) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(subscription.name)
+                            Text(adStore.lastUpdatedText(for: subscription))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .contextMenu {
+                        if !subscription.isBuiltin {
+                            Button("删除这个订阅", role: .destructive) {
+                                adStore.removeSubscription(id: subscription.id)
+                            }
+                        }
+                    }
+                }
+                Button("添加订阅") { showingAddSubscription = true }
+            } header: {
+                Text("规则订阅")
+            } footer: {
+                Text(adStore.status)
+            }
+        }
+        .navigationTitle("规则订阅")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    Task { await adStore.refreshAll() }
+                } label: {
+                    if adStore.isRefreshing {
+                        ProgressView()
+                    } else {
+                        Text("更新")
+                    }
+                }
+                .disabled(adStore.isRefreshing)
+            }
+        }
+        .alert("添加订阅", isPresented: $showingAddSubscription) {
+            TextField("名称（可留空）", text: $newSubscriptionName)
+            TextField("https://example.com/rules.txt", text: $newSubscriptionURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+            Button("添加") {
+                if adStore.addSubscription(name: newSubscriptionName, url: newSubscriptionURL) {
+                    newSubscriptionName = ""
+                    newSubscriptionURL = ""
+                } else {
+                    errorMessage = "订阅地址无效，需要 http(s) 链接。"
+                }
+            }
+            Button("取消", role: .cancel) {
+                newSubscriptionName = ""
+                newSubscriptionURL = ""
+            }
+        }
+    }
+
+    private var alistSettingsPage: some View {
+        List {
+            Section("AList 上传") {
+                TextField("AList 地址，例如 https://alist.example.com", text: $alistBaseURL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                TextField("AList 用户名", text: $alistUsername)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                SecureField("AList 密码", text: $alistPassword)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("二步验证码（如启用）", text: $alistOTPCode)
+                    .keyboardType(.numberPad)
+                Toggle("上传时选择目录", isOn: $alistChooseDirectoryOnUpload)
+                Button {
+                    returnToFilesAfterAListPicker = false
+                    pendingAListUploadURL = nil
+                    alistDirectoryPath = alistTargetDirectory.isEmpty ? "/" : alistTargetDirectory
+                    showingAListDirectoryPicker = true
+                } label: {
+                    HStack {
+                        Label("固定上传目录", systemImage: "folder")
+                        Spacer()
+                        Text(alistTargetDirectory.isEmpty ? "/" : alistTargetDirectory)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .buttonStyle(.plain)
+                HStack {
+                    Button {
+                        testAListConnection()
+                    } label: {
+                        if isTestingAList { ProgressView() }
+                        else { Label("测试连接并保存", systemImage: "checkmark.icloud") }
+                    }
+                    .disabled(isTestingAList || alistBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || alistUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || effectiveAListPassword.isEmpty)
+                    Spacer()
+                    Button("清除密码", role: .destructive) {
+                        AListCredentialStore.deletePassword()
+                        alistPassword = ""
+                        alistSettingsStatus = "已清除本机保存的密码"
+                    }
+                    .font(.caption)
+                }
+                Text(alistSettingsStatus)
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("AList 上传")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var diagnosticsSettingsPage: some View {
+        List {
+            Section("当前加载状态") {
+                Text(browserController.diagnostic)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    browserController.rebuildWebView()
+                } label: {
+                    Label("重建浏览器", systemImage: "arrow.clockwise")
+                }
+            }
+            Section("诊断日志") {
+                NavigationLink {
+                    AppDiagnosticsLogView()
+                } label: {
+                    Label("查看诊断日志", systemImage: "doc.text.magnifyingglass")
+                }
+            }
+        }
+        .navigationTitle("运行状态与日志")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var variantPicker: some View {
@@ -1813,9 +2061,39 @@ struct ContentView: View {
         if !addressBarFocused && !browserController.isLoading,
            let title = browserController.webView?.title?.trimmingCharacters(in: .whitespacesAndNewlines),
            !title.isEmpty { return title }
-        if raw.hasPrefix("https://") { return String(raw.dropFirst(8)) }
-        if raw.hasPrefix("http://") { return String(raw.dropFirst(7)) }
-        return raw
+        return Self.addressText(raw)
+    }
+
+    /// 地址栏里保留 https://，只把根路径多余的结尾斜杠去掉。
+    private static func addressText(_ raw: String) -> String {
+        guard var components = URLComponents(string: raw), components.host != nil else { return raw }
+        if components.path == "/" {
+            components.path = ""
+        }
+        guard let value = components.string else { return raw }
+        return value
+    }
+
+    /// 新标签页正在打开时的占位：显示目标域名，避免白屏或闪一帧起始页。
+    private var coldStartPlaceholder: some View {
+        let raw = browserAddress
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+        let host = raw.split(separator: "/").first.map(String.init) ?? "新标签页"
+        return VStack(spacing: 14) {
+            ProgressView()
+                .controlSize(.large)
+            Text(host)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Text("正在打开新标签页…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .opacity(0.75)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(uiColor: .systemBackground))
     }
 
     /// 关掉最后一个标签页时不能留在原来那个页面：重建的空标签会复用已有 WebView 的当前状态，
@@ -2153,99 +2431,8 @@ struct ContentView: View {
         case "weekly": interval = 7 * 24 * 60 * 60
         default: return
         }
-        guard Date().timeIntervalSince1970 - adRulesLastUpdatedAt >= interval else { return }
-        refreshAdRules()
-    }
-
-    private func refreshAdRules() {
-        isRefreshingAdRules = true
-        adRulesStatus = "正在更新 6 个规则订阅…"
-        Task {
-            let feeds: [(String, String)] = [
-                ("EasyList", "https://easylist.to/easylist/easylist.txt"),
-                ("EasyList China", "https://easylist-downloads.adblockplus.org/easylistchina.txt"),
-                ("CJX's Annoyance", "https://raw.githubusercontent.com/cjx82630/cjxlist/master/cjx-annoyance.txt"),
-                ("EasyList Privacy", "https://easylist-downloads.adblockplus.org/easyprivacy.txt"),
-                ("EasyList Warning Removal", "https://easylist-msie.adblockplus.org/antiadblockfilters.txt"),
-                ("老毛子", "https://easylist-downloads.adblockplus.org/ruadlist+easylist.txt")
-            ]
-            var domains = Set<String>()
-            var cosmetic = Set<String>()
-            var succeeded = 0
-            var failures: [String] = []
-            var skipped = 0
-            for (name, address) in feeds {
-                do {
-                    guard let url = URL(string: address) else { throw URLError(.badURL) }
-                    var request = URLRequest(url: url)
-                    request.timeoutInterval = 45
-                    request.setValue("text/plain", forHTTPHeaderField: "Accept")
-                    let (data, response) = try await URLSession.shared.data(for: request)
-                    guard let http = response as? HTTPURLResponse,
-                          (200..<300).contains(http.statusCode),
-                          let text = String(data: data, encoding: .utf8) else {
-                        throw URLError(.badServerResponse)
-                    }
-                    succeeded += 1
-                    for rawLine in text.components(separatedBy: .newlines) {
-                        let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if line.isEmpty || line.hasPrefix("!") || line.hasPrefix("[") { continue }
-                        if line.hasPrefix("@@") { skipped += 1; continue }
-                        if line.contains("##"), !line.contains("#@#"), !line.hasPrefix("##") {
-                            cosmetic.insert(line)
-                            continue
-                        }
-                        let normalized = line.lowercased()
-                        if normalized.hasPrefix("||") {
-                            let body = String(normalized.dropFirst(2))
-                            let host = String(body.prefix { $0 != "^" && $0 != "/" && $0 != "$" && $0 != "*" && $0 != "|" })
-                            if Self.isValidAdDomain(host) { domains.insert(host) } else { skipped += 1 }
-                        } else {
-                            let fields = normalized.split(whereSeparator: { $0.isWhitespace })
-                            if fields.count >= 2 && (fields[0] == "0.0.0.0" || fields[0] == "127.0.0.1") {
-                                var accepted = 0
-                                for field in fields.dropFirst() {
-                                    let host = String(field)
-                                    if Self.isValidAdDomain(host) { domains.insert(host); accepted += 1 }
-                                }
-                                if accepted == 0 { skipped += 1 }
-                            } else {
-                                skipped += 1
-                            }
-                        }
-                    }
-                } catch {
-                    failures.append(name)
-                }
-            }
-            await MainActor.run {
-                guard succeeded > 0, !domains.isEmpty || !cosmetic.isEmpty else {
-                    adRulesStatus = "更新失败：所有订阅均不可用"
-                    isRefreshingAdRules = false
-                    return
-                }
-                if !failures.isEmpty {
-                    domains.formUnion(subscribedAdDomains.components(separatedBy: .newlines).filter { !$0.isEmpty })
-                    cosmetic.formUnion(subscribedAdCosmeticRules.components(separatedBy: .newlines).filter { !$0.isEmpty })
-                }
-                subscribedAdDomains = domains.sorted().joined(separator: "\n")
-                subscribedAdCosmeticRules = cosmetic.sorted().joined(separator: "\n")
-                adRulesSkippedCount = skipped
-                adRulesLastUpdatedAt = Date().timeIntervalSince1970
-                browserController.reload()
-                let failedText = failures.isEmpty ? "" : "；失败：\(failures.joined(separator: "、"))（已保留旧规则）"
-                adRulesStatus = "更新完成：\(succeeded)/6 个订阅 · \(domains.count) 域名 · \(cosmetic.count) 元素规则\(failedText)"
-                isRefreshingAdRules = false
-            }
-        }
-    }
-
-    private static func isValidAdDomain(_ domain: String) -> Bool {
-        guard domain.utf8.count <= 253, domain.contains(".") else { return false }
-        let labels = domain.split(separator: ".", omittingEmptySubsequences: false)
-        return labels.count >= 2 && labels.allSatisfy { label in
-            label.utf8.count <= 63 &&
-            label.range(of: #"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"#, options: .regularExpression) != nil
+        Task { @MainActor in
+            await AdBlockStore.shared.refreshIfNeeded(interval: interval)
         }
     }
 

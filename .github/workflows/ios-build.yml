@@ -395,11 +395,17 @@ jobs:
         if: always()
         run: |
           # 发布阶段必须先连上 Tailscale 才能推到 Debian；通知要访问公网 api.day.app。
-          # 断开不及时，runner 的 DNS/回程可能还挂在 tailnet 上，Bark 请求就会静默失败
-          # —— 这正是"构建失败能收到通知、构建成功收不到"的原因：失败时压根没连上 tailnet。
-          sudo tailscale down || true
-          sudo systemctl stop tailscaled || true
-          getent hosts api.day.app || echo "api.day.app 解析失败（继续尝试发送）"
+          # 连接不断开时 runner 的回程可能还挂在 tailnet 上，Bark 请求会静默失败。
+          # runner 是 macOS：没有 systemctl/getent，tailscaled 由 app 托管，只能调 CLI。
+          TS_BIN="$(command -v tailscale || true)"
+          if [ -z "$TS_BIN" ] && [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
+            TS_BIN=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+          fi
+          if [ -n "$TS_BIN" ]; then
+            sudo "$TS_BIN" down || true
+          else
+            echo "tailscale CLI 不在 PATH，跳过断开（通知仍会尝试发送）"
+          fi
 
       - name: Send Bark notification
         if: always()

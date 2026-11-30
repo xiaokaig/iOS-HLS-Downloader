@@ -55,6 +55,8 @@ final class BrowserTabManager: ObservableObject {
     func addTab(url: URL? = nil, activate: Bool = true) -> UUID {
         let value = url?.absoluteString ?? ""
         let tab = BrowserTab(url: value, title: url?.host ?? "起始页", controller: BrowserController())
+        // 带地址的新标签：立刻进入加载态，界面不会先显示一帧起始页。
+        if let url { tab.controller.beginColdNavigation(to: url) }
         tabs.append(tab)
         if activate {
             activeTabID = tab.id
