@@ -21,6 +21,7 @@
 import hashlib
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -41,8 +42,10 @@ else:
     NOTES = os.environ.get("RELEASE_NOTES", "")[:500]
 OUT = Path(os.environ["GITHUB_OUTPUT"])
 
-CHUNK = 8 * 1024 * 1024
-TIMEOUT = 60
+CHUNK = 4 * 1024 * 1024
+TIMEOUT = 30
+# 连接进入黑洞时 send 也可能长时间不返回，统一给套接字一个硬超时兜底。
+socket.setdefaulttimeout(TIMEOUT)
 
 
 def request(method, path, body=None, headers=None, attempts=3):
@@ -85,34 +88,7 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-def main():
-    if not IPA.is_file() or IPA.stat().st_size < 1_000_000:
-        raise RuntimeError("IPA missing or unexpectedly small: %s" % IPA)
-    if len(COMMIT) != 40 or any(c not in "0123456789abcdef" for c in COMMIT):
-        raise RuntimeError("GITHUB_SHA must be a full 40-character hexadecimal SHA-1")
-    size = IPA.stat().st_size
-    digest = sha256_file(IPA)
-    print("IPA %s size=%d sha256=%s commit=%s" % (IPA.name, size, digest, COMMIT[:12]))
-
-    body = json.dumps({
-        "version": VERSION,
-        "build": BUILD,
-        "size": size,
-        "sha256": digest,
-        "release_notes": NOTES,
-        "commit": COMMIT,
-    }).encode()
-    status, payload = request("POST", "/v1/ipas", body,
-                              {"Content-Type": "application/json"})
-    if status != 200 or not payload.get("ok"):
-        raise RuntimeError("register failed: HTTP %s %s" % (status, payload))
-    upload_id = payload["upload_id"]
-    if not upload_id:
-        raise RuntimeError("register response missing upload_id")
-    received = int(payload.get("received", 0))
-    print("upload_id=%s resumed_at=%d/%d (reused=%s)"
-          % (upload_id, received, size, payload.get("reused")))
-
+def upload_chunks(upload_id, received, size):
     while received < size:
         with open(IPA, "rb") as fh:
             fh.seek(received)
@@ -130,9 +106,62 @@ def main():
             raise RuntimeError("chunk failed: HTTP %s %s" % (status, payload))
         next_received = int(payload["received"])
         if next_received <= received or next_received > size:
-            raise RuntimeError("receiver returned invalid upload offset: %d (previous %d, total %d)" % (next_received, received, size))
+            raise RuntimeError(
+                "receiver returned invalid upload offset: %d (previous %d, total %d)"
+                % (next_received, received, size))
         received = next_received
         print("  %d/%d (%.1f%%)" % (received, size, 100.0 * received / size))
+    return received
+
+
+def main():
+    if not IPA.is_file() or IPA.stat().st_size < 1_000_000:
+        raise RuntimeError("IPA missing or unexpectedly small: %s" % IPA)
+    if len(COMMIT) != 40 or any(c not in "0123456789abcdef" for c in COMMIT):
+        raise RuntimeError("GITHUB_SHA must be a full 40-character hexadecimal SHA-1")
+    size = IPA.stat().st_size
+    digest = sha256_file(IPA)
+    print("IPA %s size=%d sha256=%s commit=%s" % (IPA.name, size, digest, COMMIT[:12]))
+
+    body = json.dumps({
+        "version": VERSION,
+        "build": BUILD,
+        "size": size,
+        "sha256": digest,
+        "release_notes": NOTES,
+        "commit": COMMIT,
+    }).encode()
+
+    def register():
+        status, payload = request("POST", "/v1/ipas", body,
+                                  {"Content-Type": "application/json"})
+        if status != 200 or not payload.get("ok"):
+            raise RuntimeError("register failed: HTTP %s %s" % (status, payload))
+        upload_id = payload["upload_id"]
+        if not upload_id:
+            raise RuntimeError("register response missing upload_id")
+        received = int(payload.get("received", 0))
+        print("upload_id=%s resumed_at=%d/%d (reused=%s)"
+              % (upload_id, received, size, payload.get("reused")))
+        return upload_id, received
+
+    # 链路中途断掉时，重新登记同一构建会拿回服务端已收偏移，从这里续传：
+    # 不重传整包，也不会像之前那样一直卡死在一个已经没有响应的连接上。
+    upload_id = None
+    received = 0
+    for outer in range(3):
+        try:
+            upload_id, received = register()
+            received = upload_chunks(upload_id, received, size)
+            break
+        except Exception as exc:  # noqa: BLE001 - 网络类异常统一重试
+            print("upload attempt %d/3 failed at %d/%d: %s"
+                  % (outer + 1, received, size, exc), file=sys.stderr)
+            if outer == 2:
+                raise
+            time.sleep(5)
+    else:  # pragma: no cover
+        raise RuntimeError("upload never completed")
 
     status, payload = request("POST", "/v1/ipas/%s/complete" % upload_id)
     if status != 200 or not payload.get("ok"):

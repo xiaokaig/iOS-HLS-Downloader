@@ -17,6 +17,7 @@ concurrency:
 jobs:
   release:
     runs-on: macos-15
+    timeout-minutes: 40
     env:
       APP_VERSION: "1.0.0"
       APP_BUNDLE_ID: "app.giraffe8913.agate4338"
@@ -262,7 +263,7 @@ jobs:
         id: publish
         if: success() && github.ref_name == env.PUBLISH_BRANCH
         continue-on-error: true
-        timeout-minutes: 15
+        timeout-minutes: 10
         env:
           IPA_UPLOAD_BASE: ${{ secrets.IPA_UPLOAD_BASE }}
           IPA_UPLOAD_TOKEN: ${{ secrets.IPA_UPLOAD_TOKEN }}
@@ -423,8 +424,8 @@ jobs:
           COMPILE_ERRORS_FILE: ${{ runner.temp }}/compile-errors.txt
         run: |
           set -euo pipefail
-          if [ -z "$BARK_KEY" ]; then
-            echo "BARK_KEY is not configured; skipping notification."
+          if [ -z "${BARK_KEY:-}" ]; then
+            echo "::warning::secret BARK_KEY 为空，跳过 Bark 通知（这就是收不到通知的直接原因）"
             exit 0
           fi
           NOTES="$(cat "$NOTES_FILE" 2>/dev/null || true)"
@@ -470,13 +471,17 @@ jobs:
           PYEOF
           # 发了就打印 HTTP 码；失败重试 3 次，避免 DNS 抖动让通知静默丢失。
           # 通知失败不影响构建结论，但会在日志里标一条 warning。
+          BARK_RESP="$RUNNER_TEMP/bark-response.json"
           send_notification() {
+            # 光看 HTTP 码不够：Bark 有时回 200 但 body 里 code 不是 200（密钥失效、设备不存在）。
             curl --fail --silent --show-error \
               --connect-timeout 8 --max-time 20 \
-              -o /dev/null -w 'Bark HTTP %{http_code}\n' \
+              -o "$BARK_RESP" -w 'Bark HTTP %{http_code}\n' \
               -H 'Content-Type: application/json; charset=utf-8' \
               --data-binary @"$PAYLOAD" \
-              "https://api.day.app/push"
+              "https://api.day.app/push" || return 1
+            echo "Bark body: $(head -c 300 "$BARK_RESP" 2>/dev/null)"
+            grep -q '"code":200' "$BARK_RESP"
           }
           delivered=0
           for attempt in 1 2 3; do
