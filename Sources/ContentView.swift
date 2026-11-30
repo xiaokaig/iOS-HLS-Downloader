@@ -187,10 +187,8 @@ struct ContentView: View {
     @AppStorage("defaultSearchEngine") private var defaultSearchEngine = "bing"
     @AppStorage("browserHomePage") private var browserHomePage = "start"
     @AppStorage("browserCustomHomeURL") private var browserCustomHomeURL = ""
-    @AppStorage("browserMenuDownloadOrder") private var browserMenuDownloadOrder = "downloads,files"
-    @AppStorage("browserMenuBrowserOrder") private var browserMenuBrowserOrder = "history,bookmarks,sniff,share"
-    @AppStorage("browserMenuDisplayOrder") private var browserMenuDisplayOrder = "desktop,strip,zoom"
-    @AppStorage("browserMenuActionOrder") private var browserMenuActionOrder = "refresh,copy,settings"
+    @AppStorage("browserMenuDownloadOrder") private var browserMenuDownloadOrder = "downloads,files,sniff"
+    @AppStorage("browserMenuBrowseOrder") private var browserMenuBrowseOrder = "history,bookmarks,share,refresh,copy,desktop,strip,zoom"
     @AppStorage("alistBaseURL") private var alistBaseURL = ""
     @AppStorage("alistUsername") private var alistUsername = ""
     @AppStorage("alistTargetDirectory") private var alistTargetDirectory = "/"
@@ -264,6 +262,7 @@ struct ContentView: View {
             refreshFiles()
             if alistPassword.isEmpty { alistPassword = AListCredentialStore.loadPassword() ?? "" }
             checkAdRulesAutoUpdate()
+            migrateBrowserMenuOrderIfNeeded()
             downloadQueue.onCompleted = { url, sourceURL in
                 library.recordDownload(fileURL: url, sourceURL: sourceURL)
                 refreshFiles()
@@ -730,45 +729,61 @@ struct ContentView: View {
     private var browserMenuSheet: some View {
         NavigationStack {
             List {
-                Section("下载器") {
-                    ForEach(orderedMenuItems(browserMenuDownloadOrder, defaults: ["downloads", "files"]), id: \.self) { item in
+                Section {
+                    ForEach(orderedMenuItems(browserMenuDownloadOrder, defaults: browserMenuDownloadDefaults), id: \.self) { item in
                         browserMenuRow(item)
                     }
                     .onMove { source, destination in
-                        moveMenuItems(source, to: destination, raw: browserMenuDownloadOrder, defaults: ["downloads", "files"]) {
+                        moveMenuItems(source, to: destination, raw: browserMenuDownloadOrder, defaults: browserMenuDownloadDefaults) {
                             browserMenuDownloadOrder = $0
                         }
                     }
+                } header: {
+                    Text("下载")
                 }
-                Section("浏览器") {
-                    ForEach(orderedMenuItems(browserMenuBrowserOrder, defaults: ["history", "bookmarks", "sniff", "share"]), id: \.self) { item in
+                Section {
+                    ForEach(orderedMenuItems(browserMenuBrowseOrder, defaults: browserMenuBrowseDefaults), id: \.self) { item in
                         browserMenuRow(item)
                     }
                     .onMove { source, destination in
-                        moveMenuItems(source, to: destination, raw: browserMenuBrowserOrder, defaults: ["history", "bookmarks", "sniff", "share"]) {
-                            browserMenuBrowserOrder = $0
+                        moveMenuItems(source, to: destination, raw: browserMenuBrowseOrder, defaults: browserMenuBrowseDefaults) {
+                            browserMenuBrowseOrder = $0
                         }
                     }
+                } header: {
+                    Text("浏览")
                 }
-                Section("网页显示") {
-                    ForEach(orderedMenuItems(browserMenuDisplayOrder, defaults: ["desktop", "strip", "zoom"]), id: \.self) { item in
-                        browserMenuRow(item)
+                Section {
+                    NavigationLink {
+                        alistSettingsPage
+                    } label: {
+                        settingsRow("AList 上传", alistSummary, "icloud.and.arrow.up")
                     }
-                    .onMove { source, destination in
-                        moveMenuItems(source, to: destination, raw: browserMenuDisplayOrder, defaults: ["desktop", "strip", "zoom"]) {
-                            browserMenuDisplayOrder = $0
-                        }
+                    Button {
+                        downloadQueue.requestNotificationPermission()
+                    } label: {
+                        settingsRow("下载完成通知", "点按申请通知权限", "bell.badge")
                     }
+                } header: {
+                    Text("服务")
                 }
-                Section("页面操作") {
-                    ForEach(orderedMenuItems(browserMenuActionOrder, defaults: ["refresh", "copy", "settings"]), id: \.self) { item in
-                        browserMenuRow(item)
+                Section {
+                    NavigationLink {
+                        diagnosticsSettingsPage
+                    } label: {
+                        settingsRow("运行状态与日志", "诊断日志 · 重建浏览器", "stethoscope")
                     }
-                    .onMove { source, destination in
-                        moveMenuItems(source, to: destination, raw: browserMenuActionOrder, defaults: ["refresh", "copy", "settings"]) {
-                            browserMenuActionOrder = $0
-                        }
+                } header: {
+                    Text("诊断")
+                }
+                Section {
+                    NavigationLink {
+                        settingsTab
+                    } label: {
+                        settingsRow("设置", "下载、浏览、服务与关于", "gearshape")
                     }
+                } header: {
+                    Text("设置")
                 }
             }
             .environment(\.editMode, $menuEditMode)
@@ -788,21 +803,51 @@ struct ContentView: View {
         }
     }
 
+    private var browserMenuDownloadDefaults: [String] { ["downloads", "files", "sniff"] }
+    private var browserMenuBrowseDefaults: [String] { ["history", "bookmarks", "share", "refresh", "copy", "desktop", "strip", "zoom"] }
+
     @ViewBuilder
     private func browserMenuRow(_ item: String) -> some View {
         switch item {
         case "downloads":
-            NavigationLink { downloadsTab } label: { Label("下载管理 · 解析与下载任务", systemImage: "arrow.down.circle.fill") }
+            NavigationLink {
+                downloadsTab
+            } label: {
+                settingsRow("下载管理", "解析与下载任务", "arrow.down.circle.fill")
+            }
         case "files":
-            NavigationLink { filesTab } label: { Label("已下载文件", systemImage: "folder") }
-        case "history":
-            menuAction("历史记录", icon: "clock.arrow.circlepath") { showingBrowserMenu = false; showingBrowsingHistory = true }
-        case "bookmarks":
-            menuAction("书签", icon: "bookmark") { showingBrowserMenu = false; showingBookmarks = true }
+            NavigationLink {
+                filesTab
+            } label: {
+                settingsRow("已下载文件", "\(localFiles.count) 个文件", "folder")
+            }
         case "sniff":
-            menuAction("视频嗅探（\(candidates.count)）", icon: "dot.radiowaves.left.and.right") { showingBrowserMenu = false; showingBrowserCandidates = true }
+            menuRow("视频嗅探", candidates.isEmpty ? "暂无候选地址" : "\(candidates.count) 个候选地址", "dot.radiowaves.left.and.right") {
+                showingBrowserMenu = false
+                showingBrowserCandidates = true
+            }
+        case "history":
+            menuRow("历史记录", "\(library.browsingHistory.count) 条记录", "clock.arrow.circlepath") {
+                showingBrowserMenu = false
+                showingBrowsingHistory = true
+            }
+        case "bookmarks":
+            menuRow("书签", "已收藏 \(library.bookmarks.count) 个页面", "bookmark") {
+                showingBrowserMenu = false
+                showingBookmarks = true
+            }
         case "share":
-            menuAction("分享网页", icon: "square.and.arrow.up") {
+            menuRow("分享网页", "复制当前页面地址", "square.and.arrow.up") {
+                if let url = currentPageURL { UIPasteboard.general.string = url.absoluteString }
+                showingBrowserMenu = false
+            }
+        case "refresh":
+            menuRow("刷新网页", "重新加载当前页面", "arrow.clockwise") {
+                browserController.reload()
+                showingBrowserMenu = false
+            }
+        case "copy":
+            menuRow("复制当前网址", "复制到剪贴板", "doc.on.doc") {
                 if let url = currentPageURL { UIPasteboard.general.string = url.absoluteString }
                 showingBrowserMenu = false
             }
@@ -820,18 +865,31 @@ struct ContentView: View {
                 Button { browserZoomLevel = min(2.0, browserZoomLevel + 0.1); applyBrowserZoom() } label: { Image(systemName: "plus.circle") }
                 Button("重置") { browserZoomLevel = 1; applyBrowserZoom() }.font(.caption)
             }
-        case "refresh":
-            menuAction("刷新网页", icon: "arrow.clockwise") { browserController.reload(); showingBrowserMenu = false }
-        case "copy":
-            menuAction("复制当前网址", icon: "doc.on.doc") {
-                if let url = currentPageURL { UIPasteboard.general.string = url.absoluteString }
-                showingBrowserMenu = false
-            }
-        case "settings":
-            NavigationLink { settingsTab } label: { Label("设置", systemImage: "gearshape") }
         default:
             EmptyView()
         }
+    }
+
+    private func menuRow(_ title: String, _ subtitle: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button {
+            AppDiagnostics.shared.log("UI", "点击菜单：\(title)")
+            action()
+        } label: {
+            settingsRow(title, subtitle, icon)
+                .contentShape(Rectangle())
+                .foregroundStyle(.primary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// 旧版本把菜单分成「浏览器 / 网页显示 / 页面操作」三组，升级后并成一组。
+    private func migrateBrowserMenuOrderIfNeeded() {
+        let defaults = UserDefaults.standard
+        guard defaults.string(forKey: "browserMenuBrowseOrder") == nil else { return }
+        let legacyKeys = ["browserMenuBrowserOrder", "browserMenuDisplayOrder", "browserMenuActionOrder"]
+        let legacy = legacyKeys.compactMap { defaults.string(forKey: $0) }.joined(separator: ",")
+        browserMenuBrowseOrder = legacy
+        legacyKeys.forEach { defaults.removeObject(forKey: $0) }
     }
 
     private func orderedMenuItems(_ raw: String, defaults: [String]) -> [String] {
@@ -958,18 +1016,6 @@ struct ContentView: View {
             .navigationTitle("更多")
             .navigationBarTitleDisplayMode(.inline)
         }
-    }
-
-    private func menuAction(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
-        Button {
-            AppDiagnostics.shared.log("UI", "点击菜单：\(title)")
-            action()
-        } label: {
-            Label(title, systemImage: icon)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     private func applyBrowserZoom() {
