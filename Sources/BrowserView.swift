@@ -372,6 +372,12 @@ final class BrowserController: ObservableObject {
             update(view)
             return
         }
+        // 102 帧框加载已中断：转下载自己 cancel 导航、或页面又发起新导航都会走到这里，不是连接故障。
+        if value.domain == "WebKitErrorDomain" && value.code == 102 {
+            AppDiagnostics.shared.log("NAV", "导航取消 102（帧框加载中断，多为转下载或新导航替代），不视为连接故障 url=\(AppDiagnostics.safeURL(view.url))")
+            update(view)
+            return
+        }
 
         isColdStarting = false
         let elapsed = navigationStartedAt.map { String(format: "%.1f 秒", Date().timeIntervalSince($0)) } ?? "未知"
@@ -400,14 +406,30 @@ final class BrowserController: ObservableObject {
     }
 }
 
+/// 主文档被判定成文件（zip / ipa 之类）而不是网页时，交给上层弹确认框，
+/// 由用户确认（可改名）后才进下载队列。
+struct BrowserFileDownload: Identifiable {
+    let id = UUID()
+    let url: URL
+    let cookies: [HTTPCookie]
+    let referrer: URL?
+    /// 建议文件名：Content-Disposition → URL 的 fn 参数 → 路径末段，哈希名会被替换掉。
+    let suggestedFileName: String
+    let host: String
+    /// 这次下载来自一个刚建出来、从未显示过任何页面的新标签：确认框弹出的同时可以把它关掉。
+    let isBlankTab: Bool
+    /// 触发下载的那个标签的控制器：上层据此判断该关哪一页，避免关掉用户正在看的标签。
+    let controller: BrowserController
+}
+
 struct BrowserView: UIViewRepresentable {
     let address: String
     @ObservedObject var controller: BrowserController
     let onCapture: (URL, [HTTPCookie], Bool) -> Void
     let onAddressChange: (String) -> Void
     let onNewTab: (URL?) -> Void
-    /// 主文档是文件（zip/ipa 之类）而不是网页时，交给下载队列接管，别在标签页里渲染成乱码。
-    let onFileDownload: (URL, [HTTPCookie], URL?) -> Void
+    /// 主文档是文件（zip/ipa 之类）而不是网页时，交给上层弹确认框，别在标签页里渲染成乱码。
+    let onFileDownload: (BrowserFileDownload) -> Void
     let isSniffingEnabled: Bool
     let isVideoSniffingEnabled: Bool
     let isAdRedirectBlockingEnabled: Bool
@@ -981,7 +1003,7 @@ struct BrowserView: UIViewRepresentable {
         var onCapture: (URL, [HTTPCookie], Bool) -> Void
         var onAddressChange: (String) -> Void
         var onNewTab: (URL?) -> Void
-        var onFileDownload: (URL, [HTTPCookie], URL?) -> Void
+        var onFileDownload: (BrowserFileDownload) -> Void
         var isSniffingEnabled: Bool
         var isVideoSniffingEnabled: Bool
         var isAdRedirectBlockingEnabled: Bool
@@ -1004,7 +1026,7 @@ struct BrowserView: UIViewRepresentable {
             onCapture: @escaping (URL, [HTTPCookie], Bool) -> Void,
             onAddressChange: @escaping (String) -> Void,
             onNewTab: @escaping (URL?) -> Void,
-            onFileDownload: @escaping (URL, [HTTPCookie], URL?) -> Void,
+            onFileDownload: @escaping (BrowserFileDownload) -> Void,
             isSniffingEnabled: Bool,
             isVideoSniffingEnabled: Bool,
             isAdRedirectBlockingEnabled: Bool,
@@ -1175,7 +1197,9 @@ struct BrowserView: UIViewRepresentable {
                 // 主文档是 zip / ipa 这类 WebKit 根本没法展示的文件：别让它渲染成一屏乱码，
                 // 取消导航、交给下载队列接管。子资源不在这里判断，图片脚本样式照常走。
                 if let responseURL, let reason = downloadReason(for: navigationResponse) {
-                    startDownload(responseURL, reason: reason, mime: mime, in: webView)
+                    let disposition = (navigationResponse.response as? HTTPURLResponse)?
+                        .value(forHTTPHeaderField: "Content-Disposition")
+                    startDownload(responseURL, reason: reason, mime: mime, in: webView, contentDisposition: disposition)
                     decisionHandler(.cancel)
                     return
                 }
@@ -1206,19 +1230,108 @@ struct BrowserView: UIViewRepresentable {
             return nil
         }
 
-        private func startDownload(_ url: URL, reason: String, mime: String, in webView: WKWebView) {
+        private func startDownload(
+            _ url: URL,
+            reason: String,
+            mime: String,
+            in webView: WKWebView,
+            contentDisposition: String?
+        ) {
             // 去重交给 downloadQueue.enqueueDirect（按 sourceURL + 活跃状态判断）：
             // 用户连点两次同一个链接、或者重定向链把同一地址送来两次，都不会重复建任务。
             // 这里不再自己加时间窗拦截，免得用户真想重下时被挡住。
-            let referrer = pendingMainFrameReferer ?? webView.url
-            AppDiagnostics.shared.log("DOWNLOAD", "主文档无法展示，转下载（\(reason)）mime=\(mime) referer=\(AppDiagnostics.safeURL(referrer)) url=\(AppDiagnostics.safeURL(url))")
+            let referrer = usableReferrer(pendingMainFrameReferer ?? webView.url, for: url)
+            let suggestedName = Self.suggestedFileName(for: url, contentDisposition: contentDisposition)
+            let isBlankTab = !controller.hasPresentedContent
+            AppDiagnostics.shared.log(
+                "DOWNLOAD",
+                "主文档无法展示，转下载（\(reason)）mime=\(mime) referer=\(AppDiagnostics.safeURL(referrer)) 文件名=\(suggestedName) 空标签=\(isBlankTab) url=\(AppDiagnostics.safeURL(url))"
+            )
             webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
-                // 代理回调已经 return 了，这里必须自己派回主线程再入队，否则下载任务会丢。
+                // 代理回调已经 return 了，这里必须自己派回主线程再交给上层弹确认框，否则回调会丢。
                 DispatchQueue.main.async {
                     guard let self else { return }
-                    self.onFileDownload(url, cookies, referrer)
+                    self.onFileDownload(
+                        BrowserFileDownload(
+                            url: url,
+                            cookies: cookies,
+                            referrer: referrer,
+                            suggestedFileName: suggestedName,
+                            host: url.host ?? "",
+                            isBlankTab: isBlankTab,
+                            controller: self.controller
+                        )
+                    )
                 }
             }
+        }
+
+        /// 来源页只在「和下载地址不同站」时才有意义：302 之后 webView.url 已经是 CDN 自己，
+        /// 再把它当 Referer 传给对方就是错的。
+        private func usableReferrer(_ referrer: URL?, for url: URL) -> URL? {
+            guard let referrer else { return nil }
+            if referrer.host?.lowercased() == url.host?.lowercased() { return nil }
+            return referrer
+        }
+
+        /// 建议文件名：Content-Disposition 的 filename* → filename → URL 的 fn 等参数 → 路径末段。
+        /// 路径末段是 32 位哈希（网盘直链常见）时不拿来当名字，回落到主机名 + 扩展名。
+        static func suggestedFileName(for url: URL, contentDisposition: String?) -> String {
+            if let header = contentDisposition, let name = fileName(fromContentDisposition: header) {
+                return name
+            }
+            if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+               let value = components.queryItems?.first(where: {
+                   ["fn", "filename", "file", "name"].contains($0.name.lowercased())
+               })?.value {
+                let decoded = value.removingPercentEncoding ?? value
+                if !decoded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return sanitizeFileName(decoded)
+                }
+            }
+            let last = url.lastPathComponent
+            if !last.isEmpty, !looksLikeHash(last) {
+                return sanitizeFileName(last)
+            }
+            let ext = url.pathExtension
+            let base = url.host ?? "文件下载"
+            return ext.isEmpty ? base : "\(base).\(ext)"
+        }
+
+        private static func fileName(fromContentDisposition header: String) -> String? {
+            // 用 header 自身做大小写不敏感查找，别拿 lowercased 的索引去切原串。
+            if let range = header.range(of: "filename*=", options: .caseInsensitive) {
+                let value = header[range.upperBound...].split(separator: ";", maxSplits: 1).first.map(String.init) ?? ""
+                // RFC 5987：UTF-8''%E4%B8%AD.zip
+                let parts = value.split(separator: "'", maxSplits: 2, omittingEmptySubsequences: false)
+                let encoded = parts.count == 3 ? String(parts[2]) : value
+                let trimmed = encoded.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                if let decoded = trimmed.removingPercentEncoding, !decoded.isEmpty {
+                    return sanitizeFileName(decoded)
+                }
+            }
+            if let range = header.range(of: "filename=", options: .caseInsensitive) {
+                let raw = header[range.upperBound...].split(separator: ";", maxSplits: 1).first.map(String.init) ?? ""
+                let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+                if trimmed.isEmpty { return nil }
+                let decoded = trimmed.removingPercentEncoding ?? trimmed
+                return sanitizeFileName(decoded)
+            }
+            return nil
+        }
+
+        private static func sanitizeFileName(_ name: String) -> String {
+            let cleaned = name
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: ":", with: "_")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return cleaned.isEmpty ? "文件下载" : cleaned
+        }
+
+        private static func looksLikeHash(_ name: String) -> Bool {
+            let base = (name as NSString).deletingPathExtension
+            guard base.count >= 16 else { return false }
+            return base.allSatisfy { $0.isHexDigit }
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {

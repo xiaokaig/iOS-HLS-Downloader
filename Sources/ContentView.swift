@@ -149,6 +149,12 @@ private struct BrowserShortcutEditor: View {
     }
 }
 
+/// 下载入队后的轻提示内容；身份用它来判断「这条提示是否已经被新提示替换」。
+struct DownloadToastMessage: Identifiable, Equatable {
+    let id = UUID()
+    let text: String
+}
+
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @FocusState private var addressBarFocused: Bool
@@ -162,6 +168,11 @@ struct ContentView: View {
     private var browserController: BrowserController { tabManager.activeController }
     @State private var showingBrowserMenu = false
     @State private var showingDownloads = false
+    /// 转下载待确认：主文档是文件时先弹改名框，点「下载」才入队。
+    @State private var pendingFileDownload: BrowserFileDownload?
+    @State private var fileDownloadName = ""
+    /// 入队后的轻提示，带「查看」直接跳到下载列表。
+    @State private var downloadToast: DownloadToastMessage?
     @State private var showingFiles = false
     @State private var showingTabOverview = false
     @State private var tabPreviews: [UUID: UIImage] = [:]
@@ -449,10 +460,9 @@ struct ContentView: View {
                         onNewTab: { url in
                             openNewTabFromLink(url)
                         },
-                        onFileDownload: { url, cookies, referrer in
-                            // 主文档是 zip/ipa 时浏览器层已经取消导航，这里直接用现成的直链下载接管。
-                            let item = downloadQueue.enqueueDirect(url, cookies: cookies, referrer: referrer)
-                            AppDiagnostics.shared.log("DOWNLOAD", "已转入下载队列：\(item.title)")
+                        onFileDownload: { request in
+                            // 主文档是 zip/ipa 时浏览器层已经取消导航，这里先弹确认框让用户改名，确认后才入队。
+                            presentFileDownload(request)
                         },
                         isSniffingEnabled: hlsSniffingEnabled,
                         isVideoSniffingEnabled: videoSniffingEnabled,
@@ -572,6 +582,14 @@ struct ContentView: View {
                 .animation(.easeInOut(duration: 0.22), value: browserController.isColdStarting)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
+                .overlay(alignment: .top) {
+                    if let toast = downloadToast {
+                        downloadToastBanner(toast)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
 
                 HStack(spacing: 0) {
                     browserTool("chevron.left", disabled: !browserController.canGoBack) { browserController.goBack() }
@@ -616,6 +634,18 @@ struct ContentView: View {
             .sheet(isPresented: $showingBrowsingHistory) { browsingHistorySheet }
             .sheet(isPresented: $showingBookmarks) { browserBookmarksSheet }
             .sheet(isPresented: $showingDownloads) { downloadsTab }
+            .alert("下载文件", isPresented: Binding(
+                get: { pendingFileDownload != nil },
+                set: { if !$0 { pendingFileDownload = nil } }
+            )) {
+                TextField("文件名", text: $fileDownloadName)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("下载") { confirmPendingFileDownload() }
+                Button("取消", role: .cancel) { pendingFileDownload = nil }
+            } message: {
+                Text(pendingFileDownload.map { "来自 \($0.host)，可以改个名字再下载。" } ?? "")
+            }
             .sheet(isPresented: $showingFiles) { filesTab }
             .sheet(isPresented: $showingAListDirectoryPicker) { alistDirectoryPicker }
             .sheet(isPresented: $showingBrowserMenu) {
@@ -1978,6 +2008,83 @@ struct ContentView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("关闭") { showingVariants = false } } }
         }
+    }
+
+    // MARK: - 转下载确认
+
+    /// 主文档被判定成文件（zip / ipa 等）时先弹确认框：用户看了眼文件名才知道发生了什么，
+    /// 也顺手能在入队前改名。
+    private func presentFileDownload(_ request: BrowserFileDownload) {
+        AppDiagnostics.shared.log(
+            "DOWNLOAD",
+            "转下载待确认：\(request.suggestedFileName) 来自 \(request.host) 空标签=\(request.isBlankTab)"
+        )
+        fileDownloadName = request.suggestedFileName
+        pendingFileDownload = request
+        // 关的是「触发下载的那个空标签」，不是当前激活的标签：后台标签也可能加载到文件。
+        // 放在下一轮执行：先让确认框稳定出现，再换掉底下的 WebView。
+        if request.isBlankTab,
+           tabManager.tabs.count > 1,
+           let blankTab = tabManager.tabs.first(where: { $0.controller === request.controller }) {
+            let blankTabID = blankTab.id
+            DispatchQueue.main.async {
+                guard tabManager.tabs.contains(where: { $0.id == blankTabID }) else { return }
+                tabManager.close(blankTabID)
+            }
+        }
+    }
+
+    private func confirmPendingFileDownload() {
+        guard let request = pendingFileDownload else { return }
+        let name = fileDownloadName.trimmingCharacters(in: .whitespacesAndNewlines)
+        pendingFileDownload = nil
+        let item = downloadQueue.enqueueDirect(
+            request.url,
+            cookies: request.cookies,
+            referrer: request.referrer,
+            fileName: name.isEmpty ? nil : name
+        )
+        AppDiagnostics.shared.log("DOWNLOAD", "已转入下载队列：\(item.title) 来自 \(request.host)")
+        showDownloadToast("已加入下载队列：\(item.title)")
+    }
+
+    private func showDownloadToast(_ text: String) {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) {
+            downloadToast = DownloadToastMessage(text: text)
+        }
+        let token = downloadToast?.id
+        // 6 秒后自动消失；期间来了新提示就尊重新的那条。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+            guard downloadToast?.id == token else { return }
+            withAnimation(.easeOut(duration: 0.2)) { downloadToast = nil }
+        }
+    }
+
+    private func downloadToastBanner(_ toast: DownloadToastMessage) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill").foregroundStyle(.blue)
+            Text(toast.text)
+                .font(.footnote)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 8)
+            Button("查看") {
+                withAnimation(.easeOut(duration: 0.2)) { downloadToast = nil }
+                showingDownloads = true
+            }
+            .font(.footnote.weight(.semibold))
+            Button {
+                withAnimation(.easeOut(duration: 0.2)) { downloadToast = nil }
+            } label: {
+                Image(systemName: "xmark").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(Capsule().stroke(Color(uiColor: .separator).opacity(0.25), lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.12), radius: 12, y: 5)
     }
 
     private func downloadTitle(for url: URL) -> String? {
