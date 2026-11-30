@@ -22,6 +22,10 @@ final class AdBlockStore: ObservableObject {
     @Published private(set) var customRules: [String] = []
     @Published private(set) var isRefreshing = false
     @Published private(set) var status: String = "尚未更新"
+    /// 合并后的规则文本（订阅 + 自定义），供规则引擎解析用；不放进 UserDefaults 观察，避免每次 UI 更新都比较几 MB 字符串。
+    @Published private(set) var mergedText: String = ""
+    /// 规则内容版本：每次重建合并文本 +1，引擎据此判断要不要重编。
+    @Published private(set) var rulesVersion = 0
 
     private let metadataKey = "adSubscriptions.v1"
     private let customKey = "adCustomRules.v1"
@@ -83,6 +87,8 @@ final class AdBlockStore: ObservableObject {
         }
 
         let merged = UserDefaults.standard.string(forKey: mergedKey) ?? ""
+        mergedText = merged
+        syncRuleEngine()
         if !merged.isEmpty {
             status = "已生效：\(Self.lineCount(merged)) 条规则"
             UserDefaults.standard.set(
@@ -91,6 +97,18 @@ final class AdBlockStore: ObservableObject {
             )
         }
         persist()
+    }
+
+    /// 启动时就把合并规则喂给引擎，避免第一个标签页导航时还没有规则可用。
+    /// 开关值直接读 UserDefaults，口径与 AppStorage 默认值保持一致。
+    private func syncRuleEngine() {
+        let defaults = UserDefaults.standard
+        AdRuleEngine.shared.configure(
+            text: mergedText,
+            includeBuiltIn: defaults.object(forKey: "adBlockBuiltinEnabled") as? Bool ?? true,
+            full: defaults.object(forKey: "adBlockFullRules") as? Bool ?? false,
+            resourceRules: defaults.object(forKey: "adBlockResourceRulesEnabled") as? Bool ?? false
+        )
     }
 
     private func persist() {
@@ -120,6 +138,9 @@ final class AdBlockStore: ObservableObject {
         }
         let merged = Array(Set(lines)).sorted().joined(separator: "\n")
         UserDefaults.standard.set(merged, forKey: mergedKey)
+        mergedText = merged
+        rulesVersion += 1
+        syncRuleEngine()
         UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: lastUpdatedKey)
         status = merged.isEmpty ? "尚无可用规则" : "已生效：\(Self.lineCount(merged)) 条规则"
         let enabledCount = subscriptions.filter(\.enabled).count

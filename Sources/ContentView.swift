@@ -176,7 +176,8 @@ struct ContentView: View {
     @AppStorage("popupBlockingEnabled") private var popupBlockingEnabled = false
     @AppStorage("adBlockBuiltinEnabled") private var adBlockBuiltinEnabled = true
     @AppStorage("adBlockFullRules") private var adBlockFullRules = false
-    @AppStorage("adBlockRulesMerged") private var adRulesMerged = ""
+    /// 是否额外编译 WebKit 内容拦截器（挡图片/脚本）。默认关：真机上万条规则要编几十秒到十几分钟。
+    @AppStorage("adBlockResourceRulesEnabled") private var adBlockResourceRulesEnabled = false
     @AppStorage("adRulesAutoUpdate") private var adRulesAutoUpdate = "never"
     @AppStorage("adBlockSummary") private var adBlockSummary = ""
     @State private var showingAddAdRule = false
@@ -266,6 +267,7 @@ struct ContentView: View {
             if alistPassword.isEmpty { alistPassword = AListCredentialStore.loadPassword() ?? "" }
             checkAdRulesAutoUpdate()
             migrateBrowserMenuOrderIfNeeded()
+            configureAdRules()
             downloadQueue.onCompleted = { url, sourceURL in
                 library.recordDownload(fileURL: url, sourceURL: sourceURL)
                 refreshFiles()
@@ -285,6 +287,9 @@ struct ContentView: View {
         .onChange(of: tabManager.activeTabID) { _ in
             browserAddress = tabManager.activeTab.url
         }
+        .onChange(of: adBlockBuiltinEnabled) { _ in configureAdRules() }
+        .onChange(of: adBlockFullRules) { _ in configureAdRules() }
+        .onChange(of: adBlockResourceRulesEnabled) { _ in configureAdRules() }
         .onChange(of: scenePhase) { phase in
             AppDiagnostics.shared.log("APP", "scenePhase=\(String(describing: phase))")
             if phase == .active { downloadQueue.applicationDidBecomeActive() }
@@ -451,9 +456,7 @@ struct ContentView: View {
                         isVideoSniffingEnabled: videoSniffingEnabled,
                         isAdRedirectBlockingEnabled: adRedirectBlockingEnabled,
                         isPopupBlockingEnabled: popupBlockingEnabled,
-                        adRulesText: adRulesMerged,
-                        usesBuiltInAdRules: adBlockBuiltinEnabled,
-                        usesFullAdRules: adBlockFullRules,
+                        adRuleEngine: adRuleEngine,
                         isDesktopMode: browserDesktopMode,
                         stripMobilePrefix: browserStripMobilePrefix,
                         zoomLevel: browserZoomLevel
@@ -1659,6 +1662,15 @@ struct ContentView: View {
         ].joined(separator: " · ")
     }
 
+    private func configureAdRules() {
+        adRuleEngine.configure(
+            text: adStore.mergedText,
+            includeBuiltIn: adBlockBuiltinEnabled,
+            full: adBlockFullRules,
+            resourceRules: adBlockResourceRulesEnabled
+        )
+    }
+
     private var browsingSummary: String {
         let home: String
         if browserHomePage == "custom" {
@@ -1675,8 +1687,9 @@ struct ContentView: View {
         return adBlockSummary.isEmpty ? "未下载订阅规则" : adBlockSummary
     }
 
-    /// 规则仓库是单例；这里只做入口，不需要单独持有观察对象。
+    /// 规则仓库与规则引擎都是单例：仓库管订阅文件和合并文本，引擎管解析与匹配。
     private var adStore: AdBlockStore { AdBlockStore.shared }
+    private var adRuleEngine: AdRuleEngine { AdRuleEngine.shared }
 
     private var alistSummary: String {
         let base = alistBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1766,8 +1779,12 @@ struct ContentView: View {
                 Toggle("广告拦截", isOn: $adRedirectBlockingEnabled)
                 Toggle("启用内建规则", isOn: $adBlockBuiltinEnabled)
                 Toggle("完整规则", isOn: $adBlockFullRules)
+                Toggle("网页资源拦截（较慢）", isOn: $adBlockResourceRulesEnabled)
             } footer: {
-                Text("默认最多编译 12,000 条域名规则和 3,000 条元素规则，避免首次加载卡死；订阅规则下载不受影响。")
+                Text(adBlockFullRules
+                     ? "完整规则最多使用 30,000 个广告域名，只拦截整站跳转，不编译到 WebKit。"
+                     : "默认使用 12,000 个广告域名和 3,000 条元素隐藏规则，只拦截整站跳转，页面打开速度不受规则条数影响。")
+                Text("“网页资源拦截”会额外编译 WebKit 内容拦截器去挡图片、脚本等资源，首次编译较慢，一般不需要开。")
             }
             Section {
                 NavigationLink {

@@ -379,10 +379,8 @@ struct BrowserView: UIViewRepresentable {
     let isVideoSniffingEnabled: Bool
     let isAdRedirectBlockingEnabled: Bool
     let isPopupBlockingEnabled: Bool
-    let adRulesText: String
-    let usesBuiltInAdRules: Bool
-    /// 完整规则模式：不做域名/元素规则数量裁剪，代价是首次编译更慢。
-    let usesFullAdRules: Bool
+    /// 全 App 共享的规则引擎：解析/编译只在引擎里做一次，标签页只负责取结果。
+    @ObservedObject var adRuleEngine: AdRuleEngine
     let isDesktopMode: Bool
     let stripMobilePrefix: Bool
     let zoomLevel: Double
@@ -640,144 +638,29 @@ struct BrowserView: UIViewRepresentable {
     })();
     """#
 
-    private func installCosmeticRules(in contentController: WKUserContentController, coordinator: Coordinator) {
+    private func installCosmeticRules(in contentController: WKUserContentController, coordinator: Coordinator, force: Bool = false) {
         guard isAdRedirectBlockingEnabled else { return }
-        let signature = "\(usesFullAdRules)-\(adRulesText.count)-\(adRulesText.hashValue)"
-        if coordinator.cosmeticSignature != signature {
-            coordinator.cosmeticSignature = signature
-            coordinator.cosmeticScript = Self.cosmeticScript(from: adRulesText, limit: usesFullAdRules ? 20_000 : 3_000)
-        }
-        guard let source = coordinator.cosmeticScript else { return }
+        guard force || coordinator.appliedCosmeticVersion != adRuleEngine.ruleVersion else { return }
+        coordinator.appliedCosmeticVersion = adRuleEngine.ruleVersion
+        guard let source = adRuleEngine.cosmeticScript() else { return }
         contentController.addUserScript(WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false))
     }
 
-    private static func cosmeticScript(from adRulesText: String, limit: Int) -> String? {
-        let entries: [[String: Any]] = adRulesText.components(separatedBy: .newlines).compactMap { raw in
-            let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let marker = line.range(of: "##"), !line.contains("#@#") else { return nil }
-            let hosts = String(line[..<marker.lowerBound]).split(separator: ",").map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            let selector = String(line[marker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !hosts.isEmpty, !selector.isEmpty, selector.count <= 500 else { return nil }
-            return ["hosts": hosts, "selector": selector]
-        }
-        .prefix(limit)
-        .map { $0 }
-        guard !entries.isEmpty,
-              let data = try? JSONSerialization.data(withJSONObject: entries),
-              let json = String(data: data, encoding: .utf8) else { return nil }
-        return """
-        (() => {
-          const rules = \(json);
-          const host = location.hostname.toLowerCase();
-          const selectors = rules.filter(rule => rule.hosts.some(domain => host === domain || host.endsWith('.' + domain)))
-            .map(rule => rule.selector);
-          if (!selectors.length || document.getElementById('__app_ad_cosmetic_rules')) return;
-          const style = document.createElement('style');
-          style.id = '__app_ad_cosmetic_rules';
-          style.textContent = selectors.map(selector => selector + '{display:none!important;visibility:hidden!important}').join('\\n');
-          (document.head || document.documentElement).appendChild(style);
-        })();
-        """
-    }
-
-    private func installContentRules(in contentController: WKUserContentController, coordinator: Coordinator) {
+    /// 安装内容拦截器，返回 true 表示这次真的换了规则组（调用方据此决定要不要重载页面）。
+    @discardableResult
+    private func installContentRules(in contentController: WKUserContentController, coordinator: Coordinator, force: Bool = false) -> Bool {
         guard isAdRedirectBlockingEnabled else {
             contentController.removeAllContentRuleLists()
-            coordinator.adRulesSignature = nil
-            return
+            coordinator.appliedRuleVersion = -1
+            return false
         }
-        // 订阅规则可能有几万行，签名只算长度和哈希，避免每次更新都拼一遍巨大字符串。
-        let signature = "\(usesBuiltInAdRules)-\(usesFullAdRules)-\(adRulesText.count)-\(adRulesText.hashValue)"
-        guard coordinator.adRulesSignature != signature else { return }
-        coordinator.adRulesSignature = signature
-        guard let store = WKContentRuleListStore.default() else {
-            AppDiagnostics.shared.log("ERROR", "WebKit 内容规则存储不可用")
-            return
-        }
-        let compileStartedAt = Date()
-        let domainList = Array(coordinator.ruleDomains()).sorted()
-        guard !domainList.isEmpty else {
-            contentController.removeAllContentRuleLists()
-            return
-        }
-
-        // WebKit rejects an entire content-rule list when even one expression is
-        // unsupported. Compile as a whole first, then bisect failed batches so a
-        // malformed custom domain cannot disable every valid ad rule.
-        func compile(_ subset: [String], completion: @escaping ([WKContentRuleList]) -> Void) {
-            guard coordinator.adRulesSignature == signature else {
-                completion([])
-                return
-            }
-            guard !subset.isEmpty else {
-                completion([])
-                return
-            }
-            let rules: [[String: Any]] = subset.map { domain in
-                return [
-                    "trigger": ["url-filter": ".*", "if-domain": [domain, "*." + domain]],
-                    "action": ["type": "block"]
-                ]
-            }
-            guard let data = try? JSONSerialization.data(withJSONObject: rules),
-                  let encoded = String(data: data, encoding: .utf8) else {
-                completion([])
-                return
-            }
-            // 标识符按规则内容做稳定哈希：WebKit 会缓存编译结果，
-            // 加 UUID 会让每次启动都重编几万条规则。
-            let identifier = "BrowserAdRules-\(Coordinator.stableHash(subset.joined(separator: ",")))"
-            store.compileContentRuleList(
-                forIdentifier: identifier,
-                encodedContentRuleList: encoded
-            ) { list, error in
-                DispatchQueue.main.async {
-                    guard coordinator.adRulesSignature == signature else {
-                        completion([])
-                        return
-                    }
-                    if let list {
-                        completion([list])
-                        return
-                    }
-                    if subset.count == 1 {
-                        let detail = error as NSError?
-                        AppDiagnostics.shared.log("ERROR", "跳过无法编译的广告域名：\(subset[0]) error=\(detail?.localizedDescription ?? "未知错误")")
-                        completion([])
-                        return
-                    }
-                    let middle = subset.count / 2
-                    compile(Array(subset[..<middle])) { left in
-                        compile(Array(subset[middle...])) { right in
-                            completion(left + right)
-                        }
-                    }
-                }
-            }
-        }
-
-        let batches = stride(from: 0, to: domainList.count, by: 1000).map {
-            Array(domainList[$0..<min($0 + 1000, domainList.count)])
-        }
-        func compileBatch(_ index: Int, accumulated: [WKContentRuleList]) {
-            guard coordinator.adRulesSignature == signature else { return }
-            guard index < batches.count else {
-                contentController.removeAllContentRuleLists()
-                accumulated.forEach { contentController.add($0) }
-                if !accumulated.isEmpty {
-                    coordinator.webView?.reload()
-                    let seconds = String(format: "%.1f", Date().timeIntervalSince(compileStartedAt))
-                    AppDiagnostics.shared.log("ADBLOCK", "网页资源规则已加载：\(domainList.count) 个域名，规则组 \(accumulated.count) 组，耗时 \(seconds) 秒")
-                } else {
-                    AppDiagnostics.shared.log("ERROR", "广告规则未能编译，未加载任何规则")
-                }
-                return
-            }
-            compile(batches[index]) { lists in
-                compileBatch(index + 1, accumulated: accumulated + lists)
-            }
-        }
-        compileBatch(0, accumulated: [])
+        // 引擎还在解析/编译时先用导航层域名匹配兜底，编译完成后再补齐内容拦截器。
+        let version = adRuleEngine.compiledVersion
+        guard version >= 0 else { return false }
+        guard force || coordinator.appliedRuleVersion != version else { return false }
+        coordinator.appliedRuleVersion = version
+        adRuleEngine.applyRules(to: contentController)
+        return adRuleEngine.hasRuleLists
     }
 
     func makeCoordinator() -> Coordinator {
@@ -789,16 +672,14 @@ struct BrowserView: UIViewRepresentable {
         }
         let coordinator = Coordinator(
             controller: controller,
+            adRuleEngine: adRuleEngine,
             onCapture: onCapture,
             onAddressChange: onAddressChange,
             onNewTab: onNewTab,
             isSniffingEnabled: isSniffingEnabled,
             isVideoSniffingEnabled: isVideoSniffingEnabled,
             isAdRedirectBlockingEnabled: isAdRedirectBlockingEnabled,
-            isPopupBlockingEnabled: isPopupBlockingEnabled,
-            adRulesText: adRulesText,
-            usesBuiltInAdRules: usesBuiltInAdRules,
-            usesFullAdRules: usesFullAdRules
+            isPopupBlockingEnabled: isPopupBlockingEnabled
         )
         controller.retainedCoordinator = coordinator
         return coordinator
@@ -812,9 +693,7 @@ struct BrowserView: UIViewRepresentable {
                 context.coordinator.isSniffingEnabled != isSniffingEnabled ||
                 context.coordinator.isVideoSniffingEnabled != isVideoSniffingEnabled ||
                 context.coordinator.isAdRedirectBlockingEnabled != isAdRedirectBlockingEnabled ||
-                context.coordinator.adRulesText != adRulesText ||
-                context.coordinator.usesBuiltInAdRules != usesBuiltInAdRules ||
-                context.coordinator.usesFullAdRules != usesFullAdRules
+                context.coordinator.appliedRuleVersion != adRuleEngine.compiledVersion
             existing.navigationDelegate = context.coordinator
             existing.uiDelegate = context.coordinator
             controller.observeProgress(of: existing)
@@ -829,9 +708,6 @@ struct BrowserView: UIViewRepresentable {
             context.coordinator.isVideoSniffingEnabled = isVideoSniffingEnabled
             context.coordinator.isAdRedirectBlockingEnabled = isAdRedirectBlockingEnabled
             context.coordinator.isPopupBlockingEnabled = isPopupBlockingEnabled
-            context.coordinator.adRulesText = adRulesText
-            context.coordinator.usesBuiltInAdRules = usesBuiltInAdRules
-            context.coordinator.usesFullAdRules = usesFullAdRules
             let contentController = existing.configuration.userContentController
             contentController.removeAllUserScripts()
             contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
@@ -843,6 +719,8 @@ struct BrowserView: UIViewRepresentable {
             if isVideoSniffingEnabled {
                 contentController.addUserScript(WKUserScript(source: Self.videoSniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
             }
+            // 上面刚清空了所有用户脚本，元素隐藏脚本要重新装一次。
+            context.coordinator.appliedCosmeticVersion = -1
             installCosmeticRules(in: contentController, coordinator: context.coordinator)
             installContentRules(in: contentController, coordinator: context.coordinator)
             context.coordinator.webView = existing
@@ -861,11 +739,11 @@ struct BrowserView: UIViewRepresentable {
         if isVideoSniffingEnabled {
             contentController.addUserScript(WKUserScript(source: Self.videoSniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         }
-        installCosmeticRules(in: contentController, coordinator: context.coordinator)
+        installCosmeticRules(in: contentController, coordinator: context.coordinator, force: true)
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "hls")
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "video")
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "newTab")
-        installContentRules(in: contentController, coordinator: context.coordinator)
+        installContentRules(in: contentController, coordinator: context.coordinator, force: true)
 
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = contentController
@@ -909,13 +787,7 @@ struct BrowserView: UIViewRepresentable {
         let adBlockToggled = context.coordinator.isAdRedirectBlockingEnabled != isAdRedirectBlockingEnabled
         context.coordinator.isAdRedirectBlockingEnabled = isAdRedirectBlockingEnabled
         context.coordinator.isPopupBlockingEnabled = isPopupBlockingEnabled
-        let cosmeticRulesChanged = context.coordinator.adRulesText != adRulesText
-            || context.coordinator.usesBuiltInAdRules != usesBuiltInAdRules
-            || context.coordinator.usesFullAdRules != usesFullAdRules
-        context.coordinator.adRulesText = adRulesText
-        context.coordinator.usesBuiltInAdRules = usesBuiltInAdRules
-        context.coordinator.usesFullAdRules = usesFullAdRules
-        installContentRules(in: webView.configuration.userContentController, coordinator: context.coordinator)
+        let cosmeticRulesChanged = context.coordinator.appliedCosmeticVersion != adRuleEngine.ruleVersion
         let desktopModeChanged = context.coordinator.isDesktopMode != isDesktopMode
         let stripPrefixChanged = context.coordinator.stripMobilePrefix != stripMobilePrefix
         if desktopModeChanged || stripPrefixChanged {
@@ -931,6 +803,11 @@ struct BrowserView: UIViewRepresentable {
         if controller.webView !== webView {
             controller.webViewDidAttach(webView)
             context.coordinator.webView = webView
+        }
+        // 放在挂载之后：引擎编译完成时要靠这里的 webView 触发一次重载，让新规则立刻生效。
+        if installContentRules(in: webView.configuration.userContentController, coordinator: context.coordinator),
+           webView.url != nil {
+            webView.reload()
         }
 
         // The address field is presentation state, never a navigation command.
@@ -966,6 +843,7 @@ struct BrowserView: UIViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
         let controller: BrowserController
+        let adRuleEngine: AdRuleEngine
         weak var webView: WKWebView?
         var onCapture: (URL, [HTTPCookie], Bool) -> Void
         var onAddressChange: (String) -> Void
@@ -974,96 +852,22 @@ struct BrowserView: UIViewRepresentable {
         var isVideoSniffingEnabled: Bool
         var isAdRedirectBlockingEnabled: Bool
         var isPopupBlockingEnabled: Bool
-        var adRulesText: String
-        var usesBuiltInAdRules: Bool
-        var usesFullAdRules: Bool
-        var isDesktopMode = false
-        var stripMobilePrefix = false
-        var zoomLevel = 1.0
-        var adRulesSignature: String?
-        var cosmeticSignature: String?
-        var cosmeticScript: String?
-        private var cachedRuleSignature: String?
-        private var cachedRuleDomainsSet: Set<String> = []
-
-        /// 规则文本可能上百万字符，解析只在文本变化时做一次。
-        func ruleDomains() -> Set<String> {
-            let signature = "\(usesBuiltInAdRules)-\(usesFullAdRules)-\(adRulesText.count)-\(adRulesText.hashValue)"
-            if cachedRuleSignature != signature {
-                cachedRuleSignature = signature
-                cachedRuleDomainsSet = Self.parseRuleDomains(
-                    adRulesText,
-                    includeBuiltIn: usesBuiltInAdRules,
-                    maxDomains: usesFullAdRules ? 200_000 : 12_000
-                )
-            }
-            return cachedRuleDomainsSet
-        }
-
-        static func stableHash(_ text: String) -> String {
-            var hash: UInt64 = 0xcbf29ce484222325
-            for byte in text.utf8 {
-                hash ^= UInt64(byte)
-                hash = hash &* 0x100000001b3
-            }
-            return String(hash, radix: 16)
-        }
-
-        static func parseRuleDomains(_ text: String, includeBuiltIn: Bool, maxDomains: Int) -> Set<String> {
-            var domains = includeBuiltIn ? Self.builtInAdDomains : []
-            for raw in text.components(separatedBy: .newlines) {
-                if domains.count >= maxDomains { break }
-                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                if line.isEmpty || line.hasPrefix("!") || line.hasPrefix("[") || line.hasPrefix("@@") { continue }
-                if line.contains("##") { continue }
-                var candidate = line
-                if candidate.hasPrefix("||") {
-                    candidate = String(candidate.dropFirst(2))
-                    candidate = String(candidate.prefix { $0 != "^" && $0 != "/" && $0 != "$" && $0 != "*" && $0 != "|" })
-                } else if candidate.contains("/") || candidate.contains(":") || candidate.contains(" ") {
-                    continue
-                }
-                guard candidate.contains("."), candidate.utf8.count <= 253 else { continue }
-                let labels = candidate.split(separator: ".", omittingEmptySubsequences: false)
-                guard labels.count >= 2, labels.allSatisfy({ label in
-                    label.utf8.count <= 63 &&
-                    label.range(of: #"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"#, options: .regularExpression) != nil
-                }) else { continue }
-                domains.insert(candidate)
-            }
-            return domains
-        }
-
-        private static let builtInAdDomains: Set<String> = [
-            "doubleclick.net",
-            "googlesyndication.com",
-            "googleadservices.com",
-            "adservice.google.com",
-            "popads.net",
-            "popcash.net",
-            "propellerads.com",
-            "taboola.com",
-            "outbrain.com",
-            "adnxs.com",
-            "exoclick.com",
-            "trafficjunky.net",
-            "adsterra.com"
-        ]
+        var appliedRuleVersion = -1
+        var appliedCosmeticVersion = -1
 
         init(
             controller: BrowserController,
+            adRuleEngine: AdRuleEngine,
             onCapture: @escaping (URL, [HTTPCookie], Bool) -> Void,
             onAddressChange: @escaping (String) -> Void,
             onNewTab: @escaping (URL?) -> Void,
             isSniffingEnabled: Bool,
             isVideoSniffingEnabled: Bool,
             isAdRedirectBlockingEnabled: Bool,
-            isPopupBlockingEnabled: Bool,
-            adRulesText: String,
-            usesBuiltInAdRules: Bool,
-            usesFullAdRules: Bool
+            isPopupBlockingEnabled: Bool
         ) {
             self.controller = controller
+            self.adRuleEngine = adRuleEngine
             self.onCapture = onCapture
             self.onAddressChange = onAddressChange
             self.onNewTab = onNewTab
@@ -1071,22 +875,10 @@ struct BrowserView: UIViewRepresentable {
             self.isVideoSniffingEnabled = isVideoSniffingEnabled
             self.isAdRedirectBlockingEnabled = isAdRedirectBlockingEnabled
             self.isPopupBlockingEnabled = isPopupBlockingEnabled
-            self.adRulesText = adRulesText
-            self.usesBuiltInAdRules = usesBuiltInAdRules
-            self.usesFullAdRules = usesFullAdRules
         }
 
         private func isBlockedAdDomain(_ host: String) -> Bool {
-            let normalizedHost = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            let domains = ruleDomains()
-            guard !domains.isEmpty else { return false }
-            // 逐级后缀查表，避免对几万条规则做逐条 hasSuffix。
-            var labels = normalizedHost.split(separator: ".")
-            while labels.count >= 2 {
-                if domains.contains(labels.joined(separator: ".")) { return true }
-                labels.removeFirst()
-            }
-            return false
+            adRuleEngine.isBlocked(host: host)
         }
 
         private func isHLSPlaylistURL(_ url: URL) -> Bool {
