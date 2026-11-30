@@ -47,7 +47,8 @@ final class BrowserTabManager: ObservableObject {
             tabs = [first]
             activeTabID = first.id
         } else {
-            tabs = restorable.map { item in
+            // 先用局部变量装好再赋值：init 里在 activeTabID 初始化前不能通过 self 读 tabs。
+            let restoredTabs = restorable.map { item in
                 let controller = BrowserController()
                 // 恢复的标签在首次显示时重新加载：WebView 是新的，没有保留的会话历史。
                 if let url = URL(string: item.url) {
@@ -55,8 +56,9 @@ final class BrowserTabManager: ObservableObject {
                 }
                 return BrowserTab(id: item.id, url: item.url, title: item.title, controller: controller)
             }
+            tabs = restoredTabs
             let requested = (UserDefaults.standard.string(forKey: activeKey)).flatMap(UUID.init(uuidString:))
-            activeTabID = tabs.first(where: { $0.id == requested })?.id ?? tabs[0].id
+            activeTabID = restoredTabs.first(where: { $0.id == requested })?.id ?? restoredTabs[0].id
         }
         persist()
     }
