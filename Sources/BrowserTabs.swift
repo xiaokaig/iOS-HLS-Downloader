@@ -83,6 +83,7 @@ final class BrowserTabManager: ObservableObject {
         if let url { tab.controller.beginColdNavigation(to: url) }
         tabs.append(tab)
         if activate {
+            tabs.dropLast().first(where: { $0.id == activeTabID })?.controller.suspendMediaPlayback()
             activeTabID = tab.id
             releaseOldInactiveWebViews()
         }
@@ -92,9 +93,23 @@ final class BrowserTabManager: ObservableObject {
 
     func activate(_ id: UUID) {
         guard tabs.contains(where: { $0.id == id }) else { return }
+        guard id != activeTabID else { return }
+        // 切走前先把原标签的媒体停掉，否则切过去还能听到声音。
+        tabs.first(where: { $0.id == activeTabID })?.controller.suspendMediaPlayback()
         activeTabID = id
         releaseOldInactiveWebViews()
         persist()
+        // 新标签的 WebView 是重新挂回视图层级的，等它落位后再修一次视频画面。
+        resumeMediaLater(for: id)
+    }
+
+    /// 内联视频在 WebView 重新挂回窗口后容易黑屏，稍等一下让 video 重新出一帧。
+    private func resumeMediaLater(for id: UUID) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard let self, let tab = self.tabs.first(where: { $0.id == id }) else { return }
+            tab.controller.resumeMediaSurface()
+        }
     }
 
     func update(_ id: UUID, url: String, title: String) {

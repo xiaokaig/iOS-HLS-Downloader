@@ -286,6 +286,9 @@ struct ContentView: View {
                 refreshFiles()
             }
             browserAddress = tabManager.activeTab.url
+            // 先把上次的缩略图铺上，标签页里不会是一排空白；点进去照旧重新加载。
+            tabPreviews = TabPreviewStore.loadAll(for: tabManager.tabs.map(\.id))
+            TabPreviewStore.prune(keeping: Set(tabManager.tabs.map(\.id)))
             AppDiagnostics.shared.log("APP", "ContentView appeared")
             if !didCheckAppUpdateThisLaunch {
                 didCheckAppUpdateThisLaunch = true
@@ -305,7 +308,12 @@ struct ContentView: View {
         .onChange(of: adBlockResourceRulesEnabled) { _ in configureAdRules() }
         .onChange(of: scenePhase) { phase in
             AppDiagnostics.shared.log("APP", "scenePhase=\(String(describing: phase))")
-            if phase == .active { downloadQueue.applicationDidBecomeActive() }
+            if phase == .active {
+                downloadQueue.applicationDidBecomeActive()
+            } else if phase == .background {
+                // 切后台先存一份缩略图：下次冷启动时标签页里还能看到上次的画面。
+                captureTabPreviews()
+            }
         }
         .sheet(isPresented: $showingVariants) {
             variantPicker
@@ -377,11 +385,25 @@ struct ContentView: View {
         }
     }
 
+    /// 地址栏左侧图标：编辑中或没有页面时是搜索；有页面时按协议显示锁 / 不安全。
+    private var addressBarLeadingSymbol: String {
+        guard !addressBarFocused, let url = currentPageURL else { return "magnifyingglass" }
+        return url.scheme?.lowercased() == "https" ? "lock.fill" : "lock.open"
+    }
+
+    private var addressBarLeadingTint: Color {
+        guard !addressBarFocused, let url = currentPageURL else { return .secondary }
+        return url.scheme?.lowercased() == "https" ? .secondary : .orange
+    }
+
     private var browserTab: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    Image(systemName: addressBarLeadingSymbol)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(addressBarLeadingTint)
+                        .frame(width: 18)
                     ZStack(alignment: .leading) {
                         TextField("搜索或输入网址", text: Binding(
                             get: { addressBarDisplayValue },
@@ -636,6 +658,14 @@ struct ContentView: View {
                             .padding(.horizontal, 14)
                             .padding(.bottom, 12)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .overlay(alignment: .top) {
+                    if let blocked = browserController.blockedNavigation {
+                        blockedDomainBanner(blocked)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 8)
+                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
                 }
 
@@ -1013,7 +1043,7 @@ struct ContentView: View {
                     ForEach(tabManager.tabs) { tab in
                         VStack(alignment: .leading, spacing: 9) {
                             ZStack(alignment: .topTrailing) {
-                                if let preview = tabPreviews[tab.id] {
+                                if !tab.url.isEmpty, let preview = tabPreviews[tab.id] {
                                     Image(uiImage: preview)
                                         .resizable()
                                         .scaledToFill()
@@ -1082,10 +1112,19 @@ struct ContentView: View {
 
     private func captureTabPreviews() {
         for tab in tabManager.tabs {
+            // 起始页 / 空白页抓下来就是一张纯白图，标签卡上很丑也很刺眼，直接跳过。
+            if tab.url.isEmpty || tab.controller.isShowingStartPage {
+                tabPreviews[tab.id] = nil
+                continue
+            }
             guard let webView = tab.controller.webView else { continue }
             webView.takeSnapshot(with: nil) { image, _ in
-                guard let image else { return }
-                DispatchQueue.main.async { tabPreviews[tab.id] = image }
+                // 切后台时快照可能拿到空图，别把上一张好的覆盖掉。
+                guard let image, image.size.width > 1, image.size.height > 1 else { return }
+                DispatchQueue.main.async {
+                    tabPreviews[tab.id] = image
+                    TabPreviewStore.save(image, for: tab.id)
+                }
             }
         }
     }
@@ -2160,6 +2199,52 @@ struct ContentView: View {
     }
 
     /// 贴在页面下沿的横条：只有「查看」和关闭键可点，但两处都留足触摸区。
+    /// 广告规则拦掉一次导航时的提示：以前静默 cancel，页面看起来就是「点了没反应」。
+    private func blockedDomainBanner(_ blocked: BrowserController.BlockedNavigation) -> some View {
+        HStack(spacing: 9) {
+            Image(systemName: "hand.raised.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("已按广告规则拦截")
+                    .font(.caption.weight(.semibold))
+                Text(blocked.host)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            Spacer(minLength: 6)
+            Button {
+                tapFeedback()
+                browserController.allowBlockedNavigation()
+            } label: {
+                Text("放行")
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 12)
+                    .frame(height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .background(Color.accentColor.opacity(0.16), in: Capsule())
+            Button {
+                tapFeedback()
+                browserController.dismissBlockedNavigation()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15))
+        .overlay(RoundedRectangle(cornerRadius: 15).stroke(Color.primary.opacity(0.07), lineWidth: 1))
+    }
+
     private func downloadToastBanner(_ toast: DownloadToastMessage) -> some View {
         HStack(spacing: 6) {
             Image(systemName: "arrow.down.circle.fill")
@@ -2376,6 +2461,8 @@ struct ContentView: View {
         let closingLastTab = tabManager.tabs.count <= 1
         tabTransitionStyle = .fade
         tabManager.close(id)
+        tabPreviews[id] = nil
+        TabPreviewStore.prune(keeping: Set(tabManager.tabs.map(\.id)))
         guard closingLastTab else { return }
         addressBarFocused = false
         browserAddress = ""

@@ -149,6 +149,23 @@ final class BrowserController: ObservableObject {
     private var autoRetryKey: String?
     /// 内容进程终止后是否已经自动重载过（同一个 URL 只重载一次）。
     private var processRecoveryKey: String?
+    struct BlockedNavigation: Identifiable {
+        let id = UUID()
+        let url: URL
+        let host: String
+    }
+
+    /// 最近一次被广告规则拦掉、又可能是用户真想去的地方；界面上给一条能点「放行」的提示。
+    @Published private(set) var blockedNavigation: BlockedNavigation?
+    /// 用户在提示里放行过的域名（本次运行内有效）。
+    private var allowedHosts: Set<String> = []
+
+    /// 主文档 8 秒还没收到响应头就主动换连接重试。
+    /// 真机日志里出现过「请求已发出」之后 30 秒一个字节没回来、同时别的站点 0.07 秒就通，
+    /// 说明卡死的是一条坏连接，WebKit 自己不会换，等它报错要等到超时。
+    private var stallWatchdog: DispatchWorkItem?
+    /// 看门狗是否已经为这个 URL 重试过（同一个 URL 只救一次，避免来回重建连接）。
+    private var stallRetryKey: String?
     @Published private(set) var failure: BrowserNavigationFailure?
 
     /// 某个主框架请求是不是用户自己发起的（而不是页面脚本跳转）。
@@ -204,7 +221,8 @@ final class BrowserController: ObservableObject {
         showsNavigationProgress = true
         diagnostic = "阶段：正在加载\n地址：\(url.absoluteString)"
         AppDiagnostics.shared.log("NAV", "用户发起导航 url=\(AppDiagnostics.safeURL(url))")
-        webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 30))
+        armStallWatchdog(for: url)
+        webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20))
         update(webView)
     }
 
@@ -306,6 +324,128 @@ final class BrowserController: ObservableObject {
     }
 
     /// 页面开始呈现（didCommit）：关掉占位层，网页淡入。
+    /// 切走标签时把这一页的媒体暂停：WebView 被移出视图层级后音频仍会继续放，
+    /// 切到别的标签还能听见声音。
+    func suspendMediaPlayback() {
+        guard let webView else { return }
+        webView.evaluateJavaScript(Self.suspendMediaScript, completionHandler: nil)
+    }
+
+    /// 切回标签时修一次画面：WKWebView 移出窗口后内联视频的图层会丢，重新挂上常常是黑的。
+    /// 这里让 video 重新出一帧，并把刚才暂停的接着播。
+    func resumeMediaSurface() {
+        guard let webView else { return }
+        webView.evaluateJavaScript(Self.resumeMediaScript, completionHandler: nil)
+    }
+
+    private static let suspendMediaScript = """
+    (() => {
+      document.querySelectorAll("video,audio").forEach(m => {
+        try { if (!m.paused) { m.__appWasPlaying = true; m.pause(); } } catch (e) {}
+      });
+    })();
+    """
+
+    private static let resumeMediaScript = """
+    (() => {
+      document.querySelectorAll("video").forEach(v => {
+        try {
+          if (v.readyState > 0) {
+            const t = v.currentTime;
+            v.currentTime = t;
+            v.style.transform = "translateZ(0)";
+          }
+          if (v.__appWasPlaying) {
+            v.__appWasPlaying = false;
+            const p = v.play();
+            if (p && p.catch) p.catch(() => {});
+          }
+        } catch (e) {}
+      });
+    })();
+    """
+
+    func isHostAllowed(_ host: String) -> Bool {
+        allowedHosts.contains(host.lowercased())
+    }
+
+    func noteBlockedNavigation(_ url: URL) {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return }
+        let item = BlockedNavigation(url: url, host: host)
+        blockedNavigation = item
+        // 8 秒没人理就自己消失，别一直压着页面。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self, self.blockedNavigation?.id == item.id else { return }
+            self.blockedNavigation = nil
+        }
+    }
+
+    func allowBlockedNavigation() {
+        guard let pending = blockedNavigation else { return }
+        allowedHosts.insert(pending.host)
+        blockedNavigation = nil
+        AppDiagnostics.shared.log("ADBLOCK", "用户手动放行域名 host=\(pending.host)")
+        load(pending.url)
+    }
+
+    func dismissBlockedNavigation() {
+        blockedNavigation = nil
+    }
+
+    /// 主文档响应头到了：网络这条路是通的，撤掉看门狗。
+    func noteMainResponseHead() {
+        stallWatchdog?.cancel()
+        stallWatchdog = nil
+    }
+
+    private func armStallWatchdog(for url: URL) {
+        stallWatchdog?.cancel()
+        stallWatchdog = nil
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
+        let key = Self.navigationKey(url)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let webView = self.webView else { return }
+            guard self.isLoading, self.requestedKey == key, self.stallRetryKey != key else { return }
+            self.stallRetryKey = key
+            AppDiagnostics.shared.log("NAV", "看门狗：8 秒未收到响应，断开连接重试 url=\(AppDiagnostics.safeURL(url))")
+            // 同时用 URLSession 对同一个地址探一次：它自己有独立的连接池，
+            // 秒回说明网络是通的、卡的是 WebKit 那边；也卡说明这条路真的不通。
+            self.probeReachability(for: url)
+            webView.stopLoading()
+            // 稍等一下让 WebKit 真的把连接拆掉，再按原地址重新发起，拿到的是一条新连接。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                guard let self, self.requestedKey == key else { return }
+                // load() 有「同 URL 加载中直接忽略」的去重，这里手动清掉再发，
+                // 否则 stopLoading 还没落地就会把自己的重试吞掉。
+                self.requestedKey = nil
+                self.load(url)
+            }
+        }
+        stallWatchdog = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: work)
+    }
+
+    /// 同址探针：只取响应头（Range: bytes=0-0），用来和 WebView 那次导航做对照。
+    private func probeReachability(for url: URL) {
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        request.setValue("HLSDownloaderProbe/1.0", forHTTPHeaderField: "User-Agent")
+        let started = Date()
+        let session = URLSession(configuration: .ephemeral)
+        session.dataTask(with: request) { _, response, error in
+            let seconds = String(format: "%.2f", Date().timeIntervalSince(started))
+            let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+            let detail = error.map { " error=\(($0 as NSError).code)" } ?? ""
+            DispatchQueue.main.async {
+                AppDiagnostics.shared.log(
+                    "PROBE",
+                    "同址探针 \(seconds) 秒 status=\(status)\(detail) url=\(AppDiagnostics.safeURL(url))"
+                )
+            }
+            session.finishTasksAndInvalidate()
+        }.resume()
+    }
+
     func markContentPresented() {
         guard !hasPresentedContent else { return }
         hasPresentedContent = true
@@ -432,7 +572,9 @@ final class BrowserController: ObservableObject {
         }
 
         isColdStarting = false
-        let elapsed = navigationStartedAt.map { String(format: "%.1f 秒", Date().timeIntervalSince($0)) } ?? "未知"
+        let elapsed = navigationStartedAt.map { String(format: "%.1f 秒", Date().timeIntervalSince($0)) }
+        stallWatchdog?.cancel()
+        stallWatchdog = nil ?? "未知"
         let failedURL = (value.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? lastRequestedURL?.absoluteString
         let network = NetworkStatusMonitor.shared.summary
         // 内嵌 frame / 子资源失败时不要弹整页错误、也不要重载主文档，只记一条日志。
@@ -480,6 +622,9 @@ final class BrowserController: ObservableObject {
         failure = nil
         autoRetryKey = nil
         processRecoveryKey = nil
+        stallRetryKey = nil
+        stallWatchdog?.cancel()
+        stallWatchdog = nil
         diagnostic = "阶段：加载完成\n地址：\(view.url?.absoluteString ?? "未知")"
         finishProgress()
         update(view)
@@ -608,11 +753,22 @@ struct BrowserView: UIViewRepresentable {
         });
         locationProxy.assign = value => { current = String(value); post(current); };
         locationProxy.replace = value => { current = String(value); post(current); };
+        const childDocument = {
+          write() {},
+          writeln() {},
+          open() { return childDocument; },
+          close() {},
+          get body() { return null; },
+          get documentElement() { return null; }
+        };
         const child = {
           closed: false,
           focus() {},
           blur() {},
-          close() { this.closed = true; }
+          close() { this.closed = true; },
+          // 有些站点拿到 window.open 的返回值后会立刻 write 或访问 document，
+          // 以前这里只有 location，脚本一抛错后面的跳转就整段不执行，表现是点了没反应。
+          document: childDocument
         };
         Object.defineProperty(child, "location", {
           get() { return locationProxy; },
@@ -1130,6 +1286,35 @@ struct BrowserView: UIViewRepresentable {
             self.isPopupBlockingEnabled = isPopupBlockingEnabled
         }
 
+        /// 从 Android 风格的 intent: 链接里拆出真正的网页地址。
+        /// 形如 intent:https://host/path#Intent;scheme=https;package=xxx;end，可能带百分号编码。
+        private static func intentTarget(_ url: URL) -> URL? {
+            var raw = url.absoluteString
+            if let hash = raw.range(of: "#Intent;") {
+                raw = String(raw[raw.startIndex..<hash.lowerBound])
+            }
+            if raw.lowercased().hasPrefix("intent:") {
+                raw = String(raw.dropFirst("intent:".count))
+            }
+            if let decoded = raw.removingPercentEncoding {
+                raw = decoded
+            }
+            guard let target = URL(string: raw),
+                  let scheme = target.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https" else { return nil }
+            return target
+        }
+
+        /// 粗粒度同站判断：末尾两段标签相同就算同一个站（a.b.com 与 b.com 算同站）。
+        private static func sameSite(_ lhs: String, _ rhs: String) -> Bool {
+            func base(_ host: String) -> String {
+                let parts = host.lowercased().split(separator: ".")
+                guard parts.count >= 2 else { return host.lowercased() }
+                return parts.suffix(2).joined(separator: ".")
+            }
+            return base(lhs) == base(rhs)
+        }
+
         private func isBlockedAdDomain(_ host: String) -> Bool {
             adRuleEngine.isBlocked(host: host)
         }
@@ -1143,19 +1328,35 @@ struct BrowserView: UIViewRepresentable {
             return ["application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl"].contains(value)
         }
 
-        private func shouldBlock(_ url: URL, isNewWindow: Bool, isMainFrame: Bool, isUserInitiated: Bool) -> Bool {
-            if isNewWindow && isPopupBlockingEnabled {
+        private func shouldBlock(
+            _ url: URL,
+            isNewWindow: Bool,
+            isMainFrame: Bool,
+            isUserInitiated: Bool,
+            isLinkTap: Bool
+        ) -> Bool {
+            // 手指点在链接上（.linkActivated）是明确的用户意图，不该按弹窗处理。
+            if isNewWindow && isPopupBlockingEnabled && !isLinkTap {
                 AppDiagnostics.shared.log("ADBLOCK", "已拦截弹窗 url=\(AppDiagnostics.safeURL(url))")
                 return true
             }
-            // 主框架的广告域名拦截照旧，只放过应用自己发起的那次导航
-            // （地址栏输入、主页按钮、新标签打开）；页面脚本跳转、历史与刷新仍按规则拦。
-            if isMainFrame, isAdRedirectBlockingEnabled, let host = url.host, isBlockedAdDomain(host) {
-                if isUserInitiated {
+            // 主框架的广告域名拦截：地址栏输入、主页按钮、新标签、页面里手点的链接都算用户要去；
+            // 只剩脚本自己跳转（跳转链、location 赋值）继续按规则拦。
+            // 站内跳转（同一个站点，含不带 www 的写法）一律不拦：广告库里常有整站被收录的域名，
+            // 一旦当前页本身就是那个域名，站内每次脚本跳转都会被拦，表现就是「点哪里都没反应」。
+            if isMainFrame, let host = url.host, let current = controller.webView?.url?.host,
+               Self.sameSite(current, host) {
+                return false
+            }
+            if isMainFrame, isAdRedirectBlockingEnabled, let host = url.host,
+               isBlockedAdDomain(host), !controller.isHostAllowed(host) {
+                if isUserInitiated || isLinkTap {
                     AppDiagnostics.shared.log("ADBLOCK", "用户主动导航命中广告规则，放行 host=\(host)")
                     return false
                 }
-                AppDiagnostics.shared.log("ADBLOCK", "已拦截广告域名跳转 host=\(host)")
+                // 拦了必须让用户知道，不然页面看起来就是「点了没反应」。
+                controller.noteBlockedNavigation(url)
+                AppDiagnostics.shared.log("ADBLOCK", "已拦截广告域名跳转 host=\(host) url=\(AppDiagnostics.safeURL(url))")
                 return true
             }
             return false
@@ -1204,6 +1405,25 @@ struct BrowserView: UIViewRepresentable {
                 decisionHandler(.cancel)
                 return
             }
+            // 有些站点（尤其 AList 的下载按钮）会给 Android 用的 intent: 链接，
+            // WebKit 直接报 -1002 不支持的URL，整页还会被错误卡片盖住。
+            // 这里把里面真正的 http(s) 地址拆出来直接打开，其它非网页协议静默忽略。
+            if let scheme = url.scheme?.lowercased(), scheme == "intent" {
+                if let target = Self.intentTarget(url) {
+                    AppDiagnostics.shared.log("NAV", "intent 链接已转成网页地址 url=\(AppDiagnostics.safeURL(target))")
+                    controller.load(target)
+                } else {
+                    AppDiagnostics.shared.log("NAV", "忽略无法解析的 intent 链接")
+                }
+                decisionHandler(.cancel)
+                return
+            }
+            if let scheme = url.scheme?.lowercased(),
+               !["http", "https", "file", "about", "data", "blob"].contains(scheme) {
+                AppDiagnostics.shared.log("NAV", "忽略不支持的链接协议 \(scheme)")
+                decisionHandler(.cancel)
+                return
+            }
             let isNewWindow = navigationAction.targetFrame == nil
             let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
             if isMainFrame {
@@ -1225,8 +1445,18 @@ struct BrowserView: UIViewRepresentable {
             // 只在主框架、非新窗口时消费标记：子框架导航不该吃掉额度；新窗口会被弹窗规则先拦，
             // 让它先消费标记只会白白浪费这一次放行。
             // 页面内点广告链接、历史导航、刷新、脚本跳转一律照旧走广告规则。
-            let isUserInitiated = !isNewWindow && isMainFrame && controller.consumeUserInitiated(url)
-            if shouldBlock(url, isNewWindow: isNewWindow, isMainFrame: isMainFrame, isUserInitiated: isUserInitiated) {
+            // 手指点在链接上（linkActivated）本身就是用户主动，不该被当成页面脚本跳转拦掉：
+            // 以前只认应用自己发起的导航，结果点视频链接时只要目标域名在广告库里就被静默 cancel，
+            // 页面上看起来就是「点了没反应」。
+            let isLinkTap = navigationAction.navigationType == .linkActivated
+            let isUserInitiated = (!isNewWindow && isMainFrame && controller.consumeUserInitiated(url)) || isLinkTap
+            if shouldBlock(
+                url,
+                isNewWindow: isNewWindow,
+                isMainFrame: isMainFrame,
+                isUserInitiated: isUserInitiated,
+                isLinkTap: isLinkTap
+            ) {
                 decisionHandler(.cancel)
                 return
             }
@@ -1279,6 +1509,7 @@ struct BrowserView: UIViewRepresentable {
             if navigationResponse.isForMainFrame {
                 let mime = navigationResponse.response.mimeType ?? "未知"
                 let responseURL = navigationResponse.response.url
+                controller.noteMainResponseHead()
                 AppDiagnostics.shared.log("RESPONSE", "主文档响应 mime=\(mime) url=\(AppDiagnostics.safeURL(responseURL))")
                 // 主文档是 zip / ipa 这类 WebKit 根本没法展示的文件：别让它渲染成一屏乱码，
                 // 取消导航、交给下载队列接管。子资源不在这里判断，图片脚本样式照常走。

@@ -67,29 +67,111 @@ final class AdRuleEngine: ObservableObject {
         // 解析期间 isBlocked 继续用上一份 domains，不会出现「规则真空」；解析结果带回主线程、
         // 且版本号仍是本轮时，才整体替换。
         let limit = full ? Self.fullLimit : Self.regularLimit
+        let cacheKey = Self.fingerprint(next, limit: limit)
         let started = Date()
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let parsed = Self.parseDomains(from: text, includeBuiltIn: includeBuiltIn, limit: limit)
-            DispatchQueue.main.async {
-                guard let self, target == self.ruleVersion else { return }
-                self.domains = parsed
-                self.domainCount = parsed.count
-                let seconds = String(format: "%.2f", Date().timeIntervalSince(started))
-                AppDiagnostics.shared.log(
-                    "ADBLOCK",
-                    "规则解析：\(parsed.count) 个域名（完整模式=\(full)，内建=\(includeBuiltIn)，资源拦截=\(resourceRules)，用时 \(seconds) 秒）"
-                )
-                guard resourceRules else {
-                    // 只做导航拦截：不编译内容拦截器，页面打开速度完全不受规则条数影响。
-                    self.compiledLists = []
-                    self.compiledVersion = self.ruleVersion
-                    self.isCompiling = false
-                    self.degraded = false
-                    return
+            // 规则没变的话直接读上次落盘的域名集合：真机实测解析 3 万条要 1.45 秒，
+            // 读缓存几十毫秒，冷启动那一下就省下来了（解析结果本身已经限过条数，存下来不会膨胀）。
+            if let cached = Self.loadCachedDomains(key: cacheKey) {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let seconds = String(format: "%.2f", Date().timeIntervalSince(started))
+                    self.applyDomains(
+                        cached,
+                        target: target,
+                        full: full,
+                        includeBuiltIn: includeBuiltIn,
+                        resourceRules: resourceRules,
+                        seconds: seconds,
+                        cached: true
+                    )
                 }
-                self.scheduleCompile(target: target)
+                return
+            }
+            let parsed = Self.parseDomains(from: text, includeBuiltIn: includeBuiltIn, limit: limit)
+            Self.saveCachedDomains(parsed, key: cacheKey)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let seconds = String(format: "%.2f", Date().timeIntervalSince(started))
+                self.applyDomains(
+                    parsed,
+                    target: target,
+                    full: full,
+                    includeBuiltIn: includeBuiltIn,
+                    resourceRules: resourceRules,
+                    seconds: seconds,
+                    cached: false
+                )
             }
         }
+    }
+
+    private func applyDomains(
+        _ parsed: Set<String>,
+        target: Int,
+        full: Bool,
+        includeBuiltIn: Bool,
+        resourceRules: Bool,
+        seconds: String,
+        cached: Bool
+    ) {
+        guard target == ruleVersion else { return }
+        domains = parsed
+        domainCount = parsed.count
+        AppDiagnostics.shared.log(
+            "ADBLOCK",
+            "规则解析：\(parsed.count) 个域名（完整模式=\(full)，内建=\(includeBuiltIn)，资源拦截=\(resourceRules)，用时 \(seconds) 秒\(cached ? "，命中缓存" : "")）"
+        )
+        guard resourceRules else {
+            // 只做导航拦截：不编译内容拦截器，页面打开速度完全不受规则条数影响。
+            compiledLists = []
+            compiledVersion = ruleVersion
+            isCompiling = false
+            degraded = false
+            return
+        }
+        scheduleCompile(target: target)
+    }
+
+    // MARK: - 域名集合缓存
+
+    private static var cacheFolder: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AdRuleCache", isDirectory: true)
+    }
+
+    private static var cacheTextURL: URL { cacheFolder.appendingPathComponent("domains.plist") }
+    private static var cacheKeyURL: URL { cacheFolder.appendingPathComponent("domains.key") }
+
+    /// 输入指纹。Swift 自带的 hashValue 每次进程启动种子不同，不能拿来比对缓存，这里手写 FNV-1a。
+    private static func fingerprint(_ inputs: Inputs, limit: Int) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in inputs.text.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100_0000_01b3
+        }
+        return "\(hash)-\(inputs.text.utf8.count)-\(inputs.includeBuiltIn)-\(inputs.full)-\(inputs.resourceRules)-\(limit)"
+    }
+
+    private static func loadCachedDomains(key: String) -> Set<String>? {
+        guard let stored = try? String(contentsOf: cacheKeyURL, encoding: .utf8), stored == key else { return nil }
+        guard let data = try? Data(contentsOf: cacheTextURL),
+              let list = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String],
+              !list.isEmpty else { return nil }
+        return Set(list)
+    }
+
+    private static func saveCachedDomains(_ domains: Set<String>, key: String) {
+        let folder = cacheFolder
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard let data = try? PropertyListSerialization.data(
+            fromPropertyList: domains.sorted(),
+            format: .binary,
+            options: 0
+        ) else { return }
+        // 先写数据再写指纹：中途被杀也不会让新指纹配上旧数据。
+        try? data.write(to: cacheTextURL, options: .atomic)
+        try? key.write(to: cacheKeyURL, atomically: true, encoding: .utf8)
     }
 
     /// 编译放到首帧之后：冷启动时内容进程正在拉起，规则编译会和它抢 CPU。
