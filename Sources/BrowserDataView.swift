@@ -19,7 +19,8 @@ struct BrowserDataCategory: Identifiable {
 struct BrowserDataDomain: Identifiable {
     let id: String
     let name: String
-    let bytes: Int
+    /// WebKit 不公开单个站点的体积，这里只记录该站点包含的数据类别数量。
+    let kinds: Int
 }
 
 @MainActor
@@ -95,8 +96,9 @@ final class BrowserDataModel: ObservableObject {
     var selectedCategories: [BrowserDataCategory] { categories.filter(\.selected) }
     var selectedBytes: Int { selectedCategories.reduce(0) { $0 + $1.bytes } }
 
-    /// 统计当前占用。网站数据按「该记录包含的数据类型」在命中的类别之间均摊，
-    /// 这样各类别相加就等于总量，不会重复计算同一条记录。
+    /// 统计当前占用。WebKit 不公开每条网站数据的体积（`WKWebsiteDataRecord` 只有
+    /// displayName / dataTypes），所以体积按 WebKit 数据目录的实际磁盘占用估算，
+    /// 记录条数仍用公开 API 取，保证「类别、条数、总量」三者互相自洽。
     func refresh() async {
         isScanning = true
         defer { isScanning = false }
@@ -110,19 +112,16 @@ final class BrowserDataModel: ObservableObject {
             records = await store.dataRecords(ofTypes: allTypes)
         }
 
-        var bytesByCategory: [String: Int] = [:]
         var recordsByCategory: [String: Int] = [:]
-        var domainBytes: [String: Int] = [:]
+        var domainKinds: [String: Set<String>] = [:]
 
         for record in records {
             let matched = categories.filter {
                 !$0.dataTypes.isEmpty && !Set($0.dataTypes).isDisjoint(with: record.dataTypes)
             }
             guard !matched.isEmpty else { continue }
-            domainBytes[record.displayName, default: 0] += record.size
-            let share = record.size / matched.count
+            domainKinds[record.displayName, default: []].formUnion(record.dataTypes)
             for category in matched {
-                bytesByCategory[category.id, default: 0] += share
                 recordsByCategory[category.id, default: 0] += 1
             }
         }
@@ -130,29 +129,100 @@ final class BrowserDataModel: ObservableObject {
         urlCacheDiskBytes = URLCache.shared.currentDiskUsage
         urlCacheMemoryBytes = URLCache.shared.currentMemoryUsage
 
+        let disk = Self.measureWebKitData()
         let historyBytes = UserDefaults.standard.data(forKey: Self.historyKey)?.count ?? 0
         let historyCount = library?.browsingHistory.count ?? 0
 
         for index in categories.indices {
             let category = categories[index]
             switch category.id {
+            case "cookies":
+                categories[index].bytes = disk.cookies
+                categories[index].recordCount = recordsByCategory[category.id] ?? 0
+            case "storage":
+                categories[index].bytes = disk.storage
+                categories[index].recordCount = recordsByCategory[category.id] ?? 0
             case "cache":
-                categories[index].bytes = (bytesByCategory[category.id] ?? 0) + urlCacheDiskBytes + urlCacheMemoryBytes
+                // 除 Cookie / 站点存储以外的 WebKit 目录都算缓存，再加上 URLCache。
+                categories[index].bytes = disk.cache + urlCacheDiskBytes + urlCacheMemoryBytes
                 categories[index].recordCount = recordsByCategory[category.id] ?? 0
             case "history":
                 categories[index].bytes = historyBytes
                 categories[index].recordCount = historyCount
             default:
-                categories[index].bytes = bytesByCategory[category.id] ?? 0
+                categories[index].bytes = 0
                 categories[index].recordCount = recordsByCategory[category.id] ?? 0
             }
         }
 
-        siteCount = domainBytes.count
+        siteCount = domainKinds.count
         recordCount = records.count
-        domains = domainBytes
-            .map { BrowserDataDomain(id: $0.key, name: $0.key, bytes: $0.value) }
-            .sorted { $0.bytes > $1.bytes }
+        domains = domainKinds
+            .map { BrowserDataDomain(id: $0.key, name: $0.key, kinds: $0.value.count) }
+            .sorted { $0.kinds == $1.kinds ? $0.name < $1.name : $0.kinds > $1.kinds }
+    }
+
+    private struct DiskUsage {
+        var cookies = 0
+        var storage = 0
+        var cache = 0
+    }
+
+    private static func measureWebKitData() -> DiskUsage {
+        var usage = DiskUsage()
+        guard let root = webKitWebsiteDataDirectory() else { return usage }
+        let items = (try? FileManager.default.contentsOfDirectory(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        )) ?? []
+        var total = 0
+        for item in items {
+            let size = directorySize(item)
+            total += size
+            let name = item.lastPathComponent.lowercased()
+            if name.contains("cookie") {
+                usage.cookies += size
+            } else if name.contains("localstorage") || name.contains("indexeddb")
+                        || name.contains("serviceworker") || name.contains("websql")
+                        || name.contains("database") || name.contains("sessionstorage")
+                        || name.contains("applicationcache") {
+                usage.storage += size
+            }
+        }
+        usage.cache = max(0, total - usage.cookies - usage.storage)
+        return usage
+    }
+
+    /// `Library/WebKit/<bundle id>/WebsiteData`：不同系统版本层级略有差异，按存在的那个取。
+    private static func webKitWebsiteDataDirectory() -> URL? {
+        let manager = FileManager.default
+        let root = manager.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("WebKit", isDirectory: true)
+        var candidates: [URL] = []
+        if let subs = try? manager.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) {
+            for sub in subs {
+                candidates.append(sub.appendingPathComponent("WebsiteData", isDirectory: true))
+            }
+        }
+        candidates.append(root.appendingPathComponent("WebsiteData", isDirectory: true))
+        return candidates.first { manager.fileExists(atPath: $0.path) }
+    }
+
+    private static func directorySize(_ url: URL) -> Int {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: Array(keys),
+            options: [],
+            errorHandler: nil
+        ) else { return 0 }
+        var total = 0
+        for case let file as URL in enumerator {
+            guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
+            total += values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0
+        }
+        return total
     }
 
     func clearSelected() async {
@@ -315,14 +385,16 @@ private struct BrowserDataDomainList: View {
                             .font(.subheadline)
                             .lineLimit(1)
                         Spacer()
-                        Text(BrowserDataView.bytesText(domain.bytes))
+                        Text("\(domain.kinds) 类数据")
                             .font(.footnote.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
                 }
             } footer: {
                 if domains.count > 200 {
-                    Text("仅显示占用最大的 200 个站点，共 \(domains.count) 个。")
+                    Text("仅列出数据类别最多的 200 个站点，共 \(domains.count) 个。系统不公开单个站点的体积。")
+                } else {
+                    Text("系统不公开单个站点的体积，这里只列数据类别数。")
                 }
             }
         }
