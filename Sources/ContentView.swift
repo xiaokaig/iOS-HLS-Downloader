@@ -449,6 +449,11 @@ struct ContentView: View {
                         onNewTab: { url in
                             openNewTabFromLink(url)
                         },
+                        onFileDownload: { url, cookies, referrer in
+                            // 主文档是 zip/ipa 时浏览器层已经取消导航，这里直接用现成的直链下载接管。
+                            let item = downloadQueue.enqueueDirect(url, cookies: cookies, referrer: referrer)
+                            AppDiagnostics.shared.log("DOWNLOAD", "已转入下载队列：\(item.title)")
+                        },
                         isSniffingEnabled: hlsSniffingEnabled,
                         isVideoSniffingEnabled: videoSniffingEnabled,
                         isAdRedirectBlockingEnabled: adRedirectBlockingEnabled,

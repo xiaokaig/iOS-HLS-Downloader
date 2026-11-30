@@ -406,6 +406,8 @@ struct BrowserView: UIViewRepresentable {
     let onCapture: (URL, [HTTPCookie], Bool) -> Void
     let onAddressChange: (String) -> Void
     let onNewTab: (URL?) -> Void
+    /// 主文档是文件（zip/ipa 之类）而不是网页时，交给下载队列接管，别在标签页里渲染成乱码。
+    let onFileDownload: (URL, [HTTPCookie], URL?) -> Void
     let isSniffingEnabled: Bool
     let isVideoSniffingEnabled: Bool
     let isAdRedirectBlockingEnabled: Bool
@@ -695,33 +697,55 @@ struct BrowserView: UIViewRepresentable {
     }
 
     /// 规则组换过之后：规则已经装进 WebView，这里只决定要不要立刻重载当前页面。
-    /// 页面正在播放媒体（视频/音频未暂停）时不动它——重载会把播放打断；规则对后续导航有效，
-    /// 下次打开页面自然就带上了。首次安装规则、空白页或起始页照旧立即生效。
-    private func reloadAfterRulesChangedIfIdle(_ webView: WKWebView) {
-        guard let target = webView.url else { return }
+    /// 页面正在播放媒体（视频/音频未暂停），或者焦点在输入框且已经打了字时不动它——
+    /// 重载会把播放打断、把用户正在输的内容清掉；规则对后续导航有效，下次打开页面自然就带上了。
+    /// 首次安装规则、空白页或起始页照旧立即生效。
+    /// - Parameter expectedURL: 期望重载的地址。延迟执行时必须传发起时的地址，
+    ///   这样期间用户换了页面就不会拿旧判断去重载新页面。
+    private func reloadAfterRulesChangedIfIdle(_ webView: WKWebView, expectedURL: URL? = nil) {
+        guard let target = expectedURL ?? webView.url else { return }
+        guard webView.url == target else { return }
         // 只要有一个媒体元素没暂停就算「在播」：缓冲区 readyState 低也算，宁可少刷新一次，
-        // 也不要把正在缓冲/播放的视频打断。
+        // 也不要把正在缓冲/播放的视频打断。输入框有内容说明用户正在打字，同样算忙。
         let script = """
         (function () {
           var nodes = document.querySelectorAll('video,audio');
           for (var i = 0; i < nodes.length; i++) {
             var media = nodes[i];
-            if (!media.paused && !media.ended) return true;
+            if (!media.paused && !media.ended) return 'playing';
           }
-          return false;
+          var active = document.activeElement;
+          if (active) {
+            var tag = (active.tagName || '').toLowerCase();
+            if (tag === 'input' || tag === 'textarea' || active.isContentEditable) {
+              var value = active.isContentEditable ? (active.textContent || '') : (active.value || '');
+              if (value.length > 0) return 'typing';
+            }
+          }
+          return '';
         })();
         """
         webView.evaluateJavaScript(script) { result, error in
             // 这段时间里页面已经换了，就别再拿旧判断去重载新页面。
-            guard webView.url == target else { return }
+            guard webView.url == target else {
+                AppDiagnostics.shared.log("ADBLOCK", "规则已更新，页面已变化，放弃本次刷新（规则下次导航生效）")
+                return
+            }
+            // 页面正在加载时也不插一脚：这次加载完成后本来就带着新规则。
+            guard !webView.isLoading else {
+                AppDiagnostics.shared.log("ADBLOCK", "规则已更新，页面正在加载，放弃本次刷新（规则下次导航生效）")
+                return
+            }
             if let error {
                 // 读不到播放状态就不知道会不会打断播放，宁可不刷新：规则已经装好，下次导航自然生效。
                 AppDiagnostics.shared.log("ADBLOCK", "读取播放状态失败，跳过本次强制刷新，等下次导航生效：\(error.localizedDescription)")
                 return
             }
-            let playing = (result as? Bool) ?? false
-            if playing {
+            let reason = (result as? String) ?? ""
+            if reason == "playing" {
                 AppDiagnostics.shared.log("ADBLOCK", "规则已更新，页面正在播放媒体，跳过强制刷新，规则下次导航生效")
+            } else if reason == "typing" {
+                AppDiagnostics.shared.log("ADBLOCK", "规则已更新，用户正在输入，跳过强制刷新，规则下次导航生效")
             } else {
                 AppDiagnostics.shared.log("ADBLOCK", "规则已更新，重载当前页面让规则立即生效")
                 webView.reload()
@@ -729,11 +753,42 @@ struct BrowserView: UIViewRepresentable {
         }
     }
 
+    /// 元素规则变化后的重载：先合并同一轮规则更新里的连续多次变化，再交给 idle 判断。
+    /// 订阅更新会连续调用好几次 rebuildMerged()，每次都重载一次会把正在看的页面刷成白板。
+    private func scheduleCosmeticReload(_ webView: WKWebView, coordinator: Coordinator) {
+        coordinator.pendingCosmeticReload?.cancel()
+        // 发起时就把目标地址定死：延迟期间用户换了页面，这次刷新直接作废。
+        guard let target = webView.url else { return }
+        let item = DispatchWorkItem { [weak webView, weak coordinator] in
+            guard let webView, let coordinator else { return }
+            guard webView.url == target else {
+                AppDiagnostics.shared.log("ADBLOCK", "元素规则已更新，页面已变化，跳过本次强制刷新")
+                return
+            }
+            // 页面还在加载就别插一脚：新脚本已经注入，这次加载完自然生效。
+            guard !webView.isLoading else {
+                AppDiagnostics.shared.log("ADBLOCK", "元素规则已更新，页面正在加载，跳过本次强制刷新")
+                return
+            }
+            // 6 秒内已经为元素规则刷过一次就不再刷：连续更新时用户只该被打断一次。
+            if let last = coordinator.lastCosmeticReloadAt, Date().timeIntervalSince(last) < 6 {
+                AppDiagnostics.shared.log("ADBLOCK", "元素规则已更新，刚刷新过，跳过本次强制刷新，规则下次导航生效")
+                return
+            }
+            coordinator.lastCosmeticReloadAt = Date()
+            reloadAfterRulesChangedIfIdle(webView, expectedURL: target)
+        }
+        coordinator.pendingCosmeticReload = item
+        // 0.8 秒窗口：同一轮更新里挨着来的几次版本变化合并成一次。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
+    }
+
     func makeCoordinator() -> Coordinator {
         if let existing = controller.retainedCoordinator as? Coordinator {
             existing.onCapture = onCapture
             existing.onAddressChange = onAddressChange
             existing.onNewTab = onNewTab
+            existing.onFileDownload = onFileDownload
             return existing
         }
         let coordinator = Coordinator(
@@ -742,6 +797,7 @@ struct BrowserView: UIViewRepresentable {
             onCapture: onCapture,
             onAddressChange: onAddressChange,
             onNewTab: onNewTab,
+            onFileDownload: onFileDownload,
             isSniffingEnabled: isSniffingEnabled,
             isVideoSniffingEnabled: isVideoSniffingEnabled,
             isAdRedirectBlockingEnabled: isAdRedirectBlockingEnabled,
@@ -898,7 +954,15 @@ struct BrowserView: UIViewRepresentable {
             }
             installCosmeticRules(in: contentController, coordinator: context.coordinator)
             AppDiagnostics.shared.log("SNIFF", "脚本更新 HLS=\(isSniffingEnabled) 普通视频=\(isVideoSniffingEnabled) 元素规则变化=\(cosmeticRulesChanged)")
-            if webView.url != nil { webView.reload() }
+            if sniffingChanged || videoSniffingChanged {
+                // 用户自己改嗅探开关：立即生效，维持原行为。
+                if webView.url != nil { webView.reload() }
+            } else if isAdRedirectBlockingEnabled {
+                // 纯元素规则变化可能连打好几次（订阅更新里每次 rebuildMerged 都会涨版本），
+                // 合并 + 判断在播/在输入，别把用户正在看的页面刷掉。
+                // 广告拦截关掉时这里没有新脚本要生效，别排一个空的重载。
+                scheduleCosmeticReload(webView, coordinator: context.coordinator)
+            }
         }
         // 关掉广告拦截后，已经注入的元素隐藏脚本要随页面一起清掉。
         if adBlockToggled, !isAdRedirectBlockingEnabled, webView.url != nil {
@@ -917,6 +981,7 @@ struct BrowserView: UIViewRepresentable {
         var onCapture: (URL, [HTTPCookie], Bool) -> Void
         var onAddressChange: (String) -> Void
         var onNewTab: (URL?) -> Void
+        var onFileDownload: (URL, [HTTPCookie], URL?) -> Void
         var isSniffingEnabled: Bool
         var isVideoSniffingEnabled: Bool
         var isAdRedirectBlockingEnabled: Bool
@@ -926,6 +991,12 @@ struct BrowserView: UIViewRepresentable {
         var isDesktopMode = false
         var stripMobilePrefix = false
         var zoomLevel: Double = 1
+        /// 元素规则变化后待执行的那次重载，连续的版本变化只保留最后一个。
+        var pendingCosmeticReload: DispatchWorkItem?
+        /// 上一次因为元素规则变化真正重载页面时间，用来压住连刷。
+        var lastCosmeticReloadAt: Date?
+        /// 最近一次主框架导航的 Referer：响应阶段拿不到导航动作，转下载时用它当来源页。
+        private var pendingMainFrameReferer: URL?
 
         init(
             controller: BrowserController,
@@ -933,6 +1004,7 @@ struct BrowserView: UIViewRepresentable {
             onCapture: @escaping (URL, [HTTPCookie], Bool) -> Void,
             onAddressChange: @escaping (String) -> Void,
             onNewTab: @escaping (URL?) -> Void,
+            onFileDownload: @escaping (URL, [HTTPCookie], URL?) -> Void,
             isSniffingEnabled: Bool,
             isVideoSniffingEnabled: Bool,
             isAdRedirectBlockingEnabled: Bool,
@@ -943,6 +1015,7 @@ struct BrowserView: UIViewRepresentable {
             self.onCapture = onCapture
             self.onAddressChange = onAddressChange
             self.onNewTab = onNewTab
+            self.onFileDownload = onFileDownload
             self.isSniffingEnabled = isSniffingEnabled
             self.isVideoSniffingEnabled = isVideoSniffingEnabled
             self.isAdRedirectBlockingEnabled = isAdRedirectBlockingEnabled
@@ -1025,6 +1098,12 @@ struct BrowserView: UIViewRepresentable {
             }
             let isNewWindow = navigationAction.targetFrame == nil
             let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+            if isMainFrame {
+                // 记下发起这次主框架导航的页面，响应阶段转下载时当 Referer 用
+                // （重定向链到 zip 时 webView.url 已经是 zip 了，不能拿它当来源）。
+                pendingMainFrameReferer = navigationAction.request.value(forHTTPHeaderField: "Referer").flatMap { URL(string: $0) }
+                    ?? controller.webView?.url
+            }
             if isSniffingEnabled, isMainFrame, isHLSPlaylistURL(url) {
                 // Sniffing is observational: never cancel a page's own HLS navigation.
                 AppDiagnostics.shared.log("SNIFF", "捕获 HLS 主文档导航（保持网页原生播放） url=\(AppDiagnostics.safeURL(url))")
@@ -1093,6 +1172,13 @@ struct BrowserView: UIViewRepresentable {
                 let mime = navigationResponse.response.mimeType ?? "未知"
                 let responseURL = navigationResponse.response.url
                 AppDiagnostics.shared.log("RESPONSE", "主文档响应 mime=\(mime) url=\(AppDiagnostics.safeURL(responseURL))")
+                // 主文档是 zip / ipa 这类 WebKit 根本没法展示的文件：别让它渲染成一屏乱码，
+                // 取消导航、交给下载队列接管。子资源不在这里判断，图片脚本样式照常走。
+                if let responseURL, let reason = downloadReason(for: navigationResponse) {
+                    startDownload(responseURL, reason: reason, mime: mime, in: webView)
+                    decisionHandler(.cancel)
+                    return
+                }
                 if isSniffingEnabled, isHLSPlaylistMIME(mime), let responseURL {
                     AppDiagnostics.shared.log("SNIFF", "主文档响应识别为 HLS mime=\(mime)（允许网页原生处理）")
                     capture(responseURL, isDirectVideo: false)
@@ -1102,6 +1188,37 @@ struct BrowserView: UIViewRepresentable {
                 }
             }
             decisionHandler(.allow)
+        }
+
+        /// 主文档要不要转下载：附件头或 WebKit 明确展示不了的 MIME 都算。
+        private func downloadReason(for navigationResponse: WKNavigationResponse) -> String? {
+            guard let url = navigationResponse.response.url,
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+            if let http = navigationResponse.response as? HTTPURLResponse,
+               let disposition = http.value(forHTTPHeaderField: "Content-Disposition")?.lowercased(),
+               disposition.contains("attachment") {
+                return "附件响应"
+            }
+            // 可正常展示的 HTML / 图片 / 视频这里全是 true，不会被误判。
+            if !navigationResponse.canShowMIMEType {
+                return "无法展示的类型"
+            }
+            return nil
+        }
+
+        private func startDownload(_ url: URL, reason: String, mime: String, in webView: WKWebView) {
+            // 去重交给 downloadQueue.enqueueDirect（按 sourceURL + 活跃状态判断）：
+            // 用户连点两次同一个链接、或者重定向链把同一地址送来两次，都不会重复建任务。
+            // 这里不再自己加时间窗拦截，免得用户真想重下时被挡住。
+            let referrer = pendingMainFrameReferer ?? webView.url
+            AppDiagnostics.shared.log("DOWNLOAD", "主文档无法展示，转下载（\(reason)）mime=\(mime) referer=\(AppDiagnostics.safeURL(referrer)) url=\(AppDiagnostics.safeURL(url))")
+            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+                // 代理回调已经 return 了，这里必须自己派回主线程再入队，否则下载任务会丢。
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.onFileDownload(url, cookies, referrer)
+                }
+            }
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
