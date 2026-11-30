@@ -500,6 +500,16 @@ struct HLSPlayerScreen: View {
         .accessibilityLabel("更多")
     }
 
+    private func seekBySwipe(_ translation: CGFloat) {
+        let delta = Double(translation) * 0.25
+        let target = seek(to: currentPosition + delta)
+        let signed = delta >= 0 ? "+" : "−"
+        seekFeedback = "\(signed)\(formattedPlaybackTime(abs(delta)))  ·  \(formattedPlaybackTime(target))"
+        withAnimation(.easeInOut(duration: 0.18)) { controlsVisible = true }
+        scheduleControlsHide()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { seekFeedback = nil }
+    }
+
     private func formattedPlaybackTime(_ value: Double) -> String {
         guard value.isFinite, value >= 0 else { return "00:00" }
         let seconds = Int(value)
@@ -984,7 +994,8 @@ struct HLSPlayerScreen: View {
     private static func describeVideoTrack(of item: AVPlayerItem) -> String? {
         guard let track = item.asset.tracks(withMediaType: .video).first else { return nil }
         var parts: [String] = []
-        if let raw = track.formatDescriptions.first, let description = raw as? CMFormatDescription {
+        if let raw = track.formatDescriptions.first {
+            let description = raw as! CMFormatDescription
             let subType = CMFormatDescriptionGetMediaSubType(description)
             if subType == kCMVideoCodecType_HEVC {
                 parts.append("HEVC")
