@@ -142,6 +142,14 @@ final class BrowserController: ObservableObject {
     /// 广告域名规则只拦页面脚本触发的跳转，不该拦用户明确要去的地方。
     private var userInitiatedKey: String?
     private var navigationStartedAt: Date?
+    /// 最近一次用户发起/恢复的导航目标：临时导航失败后 WebView 里没有页面，
+    /// reload() 会变成空操作，兜底得靠它重新 load。
+    private(set) var lastRequestedURL: URL?
+    /// 主文档连接失败后是否已经自动重试过（同一个 URL 只重试一次）。
+    private var autoRetryKey: String?
+    /// 内容进程终止后是否已经自动重载过（同一个 URL 只重载一次）。
+    private var processRecoveryKey: String?
+    @Published private(set) var failure: BrowserNavigationFailure?
 
     /// 某个主框架请求是不是用户自己发起的（而不是页面脚本跳转）。
     /// 一次性消费：匹配成功就立刻清掉标记，之后即使脚本跳到同一个 URL 也不会再被放行。
@@ -188,6 +196,8 @@ final class BrowserController: ObservableObject {
 
         requestedKey = key
         userInitiatedKey = key
+        lastRequestedURL = url
+        failure = nil
         isShowingStartPage = false
         navigationStartedAt = Date()
         estimatedProgress = 0.03
@@ -214,11 +224,50 @@ final class BrowserController: ObservableObject {
 
     func reload() {
         guard let webView else { return }
-        requestedKey = webView.url.map(Self.navigationKey)
-        navigationStartedAt = Date()
-        AppDiagnostics.shared.log("NAV", "用户刷新 url=\(AppDiagnostics.safeURL(webView.url))")
-        webView.reload()
+        if let current = webView.url {
+            requestedKey = Self.navigationKey(current)
+            navigationStartedAt = Date()
+            failure = nil
+            AppDiagnostics.shared.log("NAV", "用户刷新 url=\(AppDiagnostics.safeURL(current))")
+            webView.reload()
+        } else if let target = lastRequestedURL {
+            // 临时导航失败（超时 / 连接不上）时 WebView 里从来没有 commit 过页面，
+            // 这时 reload() 是空操作，必须重新发起一次 load 才有反应。
+            AppDiagnostics.shared.log("NAV", "刷新兜底为重新加载 url=\(AppDiagnostics.safeURL(target))")
+            requestedKey = nil
+            load(target)
+        }
         update(webView)
+    }
+
+    /// 用户点错误卡片上的「重试」。
+    func retryLastFailure() {
+        guard let target = lastRequestedURL else { return }
+        AppDiagnostics.shared.log("NAV", "用户重试 url=\(AppDiagnostics.safeURL(target))")
+        requestedKey = nil
+        failure = nil
+        // 手动重试也允许再自动重试一次，用户点过说明他在等结果。
+        autoRetryKey = nil
+        load(target)
+    }
+
+    /// 网页内容进程被系统回收：以前只打日志，WebView 就永远白着；
+    /// 这里按最近一次目标自动重载一次，同一个 URL 只重载一次，避免死循环。
+    func handleContentProcessTermination(view: WKWebView) {
+        guard let target = view.url ?? lastRequestedURL else { return }
+        let key = Self.navigationKey(target)
+        if processRecoveryKey == key {
+            AppDiagnostics.shared.log("WEBKIT", "内容进程再次终止，放弃自动重载 url=\(AppDiagnostics.safeURL(target))")
+            failure = BrowserNavigationFailure(stage: "网页内容进程终止", elapsed: "未知", code: -1, domain: "WebKit", url: target.absoluteString)
+            return
+        }
+        processRecoveryKey = key
+        AppDiagnostics.shared.log("WEBKIT", "内容进程终止，0.3 秒后自动重载 url=\(AppDiagnostics.safeURL(target))")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self else { return }
+            self.requestedKey = nil
+            self.load(target)
+        }
     }
 
     func stopLoading() {
@@ -260,6 +309,9 @@ final class BrowserController: ObservableObject {
     func markContentPresented() {
         guard !hasPresentedContent else { return }
         hasPresentedContent = true
+        failure = nil
+        autoRetryKey = nil
+        processRecoveryKey = nil
         isColdStarting = false
     }
 
@@ -381,19 +433,53 @@ final class BrowserController: ObservableObject {
 
         isColdStarting = false
         let elapsed = navigationStartedAt.map { String(format: "%.1f 秒", Date().timeIntervalSince($0)) } ?? "未知"
-        let failedURL = value.userInfo[NSURLErrorFailingURLStringErrorKey] as? String
-        diagnostic = "阶段：\(stage)\n耗时：\(elapsed)\n地址：\(view.url?.absoluteString ?? "未知")\n失败地址：\(failedURL ?? "未提供")\n错误域：\(value.domain)\n错误码：\(value.code)\n描述：\(value.localizedDescription)"
+        let failedURL = (value.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? lastRequestedURL?.absoluteString
+        let network = NetworkStatusMonitor.shared.summary
+        // 内嵌 frame / 子资源失败时不要弹整页错误、也不要重载主文档，只记一条日志。
+        let failingKey = failedURL.flatMap { URL(string: $0).map(Self.navigationKey) }
+        let mainKey = lastRequestedURL.map(Self.navigationKey)
+        if let failingKey, let mainKey, failingKey != mainKey, view.url != nil {
+            AppDiagnostics.shared.log("ERROR", "子资源失败 stage=\(stage) code=\(value.code) domain=\(value.domain) url=\(failedURL ?? "未提供")")
+            update(view)
+            return
+        }
+        let canRetry = value.domain == NSURLErrorDomain
+            && [NSURLErrorTimedOut, NSURLErrorCannotFindHost, NSURLErrorCannotConnectToHost,
+                NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet].contains(value.code)
+        // 主文档连接失败先自动重试一次：这类错误十有八九是那一下网络抖动，
+        // 重试一次就能通，不用让用户自己去点刷新。
+        if canRetry, let target = lastRequestedURL, autoRetryKey != Self.navigationKey(target) {
+            autoRetryKey = Self.navigationKey(target)
+            diagnostic = "阶段：连接失败，正在自动重试\n地址：\(target.absoluteString)"
+            requestedKey = nil
+            navigationStartedAt = nil
+            finishProgress()
+            AppDiagnostics.shared.log("NAV", "主文档连接失败 code=\(value.code)（\(network)），1.5 秒后自动重试 url=\(AppDiagnostics.safeURL(target))")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self else { return }
+                self.requestedKey = nil
+                self.load(target)
+            }
+            update(view)
+            return
+        }
+
+        diagnostic = "阶段：\(stage)\n耗时：\(elapsed)\n失败地址：\(failedURL ?? "未提供")\n错误域：\(value.domain)\n错误码：\(value.code)\n描述：\(value.localizedDescription)\n网络：\(network)"
+        failure = BrowserNavigationFailure(stage: stage, elapsed: elapsed, code: value.code, domain: value.domain, url: failedURL)
         requestedKey = nil
         navigationStartedAt = nil
         finishProgress()
         // failedURL 必须一起打：这次报错的是主文档本身还是子资源，全靠它区分。
-        AppDiagnostics.shared.log("ERROR", "stage=\(stage) elapsed=\(elapsed) domain=\(value.domain) code=\(value.code) description=\(value.localizedDescription) url=\(AppDiagnostics.safeURL(view.url)) failedURL=\(failedURL ?? "未提供")")
+        AppDiagnostics.shared.log("ERROR", "stage=\(stage) elapsed=\(elapsed) domain=\(value.domain) code=\(value.code) description=\(value.localizedDescription) url=\(AppDiagnostics.safeURL(view.url)) failedURL=\(failedURL ?? "未提供") network=\(network)")
         update(view)
     }
 
     func navigationFinished(_ view: WKWebView) {
         requestedKey = nil
         navigationStartedAt = nil
+        failure = nil
+        autoRetryKey = nil
+        processRecoveryKey = nil
         diagnostic = "阶段：加载完成\n地址：\(view.url?.absoluteString ?? "未知")"
         finishProgress()
         update(view)
@@ -1367,8 +1453,7 @@ struct BrowserView: UIViewRepresentable {
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             AppDiagnostics.shared.log("WEBKIT", "网页内容进程终止 url=\(AppDiagnostics.safeURL(webView.url))")
-            controller.recordStage("网页内容进程终止", view: webView)
-            controller.update(webView)
+            controller.handleContentProcessTermination(view: webView)
         }
     }
 }
@@ -1383,4 +1468,14 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         delegate?.userContentController(userContentController, didReceive: message)
     }
+}
+
+/// 一次主文档加载失败，用来在页面上给用户一张可重试的卡片。
+struct BrowserNavigationFailure: Identifiable, Equatable {
+    let id = UUID()
+    let stage: String
+    let elapsed: String
+    let code: Int
+    let domain: String
+    let url: String?
 }

@@ -432,12 +432,43 @@ struct HLSPlayerScreen: View {
 
                 Spacer(minLength: 8)
 
+                orientationMenu
                 moreMenu
             }
         }
         .padding(.horizontal, 12)
         .padding(.top, 2)
         .shadow(color: .black.opacity(0.45), radius: 7, x: 0, y: 1)
+    }
+
+    /// 屏幕方向：横屏看片时随时能切回竖屏，不用再翻「更多」菜单。
+    private var orientationMenu: some View {
+        Menu {
+            Button { setOrientation(.portrait) } label: {
+                Label("竖屏", systemImage: orientationMode == .portrait ? "checkmark" : "iphone")
+            }
+            Button { setOrientation(.landscape) } label: {
+                Label("横屏", systemImage: orientationMode == .landscape ? "checkmark" : "iphone.landscape")
+            }
+            Button { setOrientation(.automatic) } label: {
+                Label("跟随系统旋转", systemImage: orientationMode == .automatic ? "checkmark" : "arrow.triangle.2.circlepath")
+            }
+        } label: {
+            Image(systemName: orientationSymbol)
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("屏幕方向")
+    }
+
+    private var orientationSymbol: String {
+        switch orientationMode {
+        case .portrait: return "iphone"
+        case .landscape: return "iphone.landscape"
+        case .automatic: return "arrow.triangle.2.circlepath"
+        }
     }
 
     private var moreMenu: some View {
@@ -472,16 +503,6 @@ struct HLSPlayerScreen: View {
             Toggle("播放时跳过广告片段", isOn: $stripMarkedAds)
             Toggle("下载时跳过广告分片", isOn: $stripAdsOnDownload)
             Toggle("转换后删除源 TS", isOn: $deleteSourceAfterManualConvert)
-            Divider()
-            Button { setOrientation(.portrait) } label: {
-                Label("竖屏", systemImage: orientationMode == .portrait ? "checkmark" : "iphone")
-            }
-            Button { setOrientation(.landscape) } label: {
-                Label("横屏", systemImage: orientationMode == .landscape ? "checkmark" : "iphone.landscape")
-            }
-            Button { setOrientation(.automatic) } label: {
-                Label("跟随系统旋转", systemImage: orientationMode == .automatic ? "checkmark" : "arrow.triangle.2.circlepath")
-            }
             Divider()
             Button {
                 withAnimation(.easeInOut(duration: 0.2)) { fillScreen.toggle() }

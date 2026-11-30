@@ -114,15 +114,11 @@ struct DownloadedFileRow: View {
                 if category == .video {
                     LocalVideoThumbnail(url: url)
                 } else {
-                    Image(systemName: category.symbol)
-                        .font(.system(size: 21))
-                        .foregroundStyle(category.accent)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(category.accent.opacity(0.12))
+                    FileTypeIcon(fileName: url.lastPathComponent)
                 }
             }
-            .frame(width: 56, height: 56)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(width: 64, height: 64)
+            .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
 
             if isUploaded {
                 Text("AList")
@@ -131,6 +127,7 @@ struct DownloadedFileRow: View {
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.green))
+                    .overlay(Capsule().stroke(.black.opacity(0.28), lineWidth: 0.6))
                     .offset(x: 3, y: 2)
             }
 
@@ -143,7 +140,7 @@ struct DownloadedFileRow: View {
                     .offset(x: 3, y: 2)
             }
         }
-        .frame(width: 60, height: 60, alignment: .bottomTrailing)
+        .frame(width: 68, height: 68, alignment: .bottomTrailing)
     }
 
     private var meta: some View {
@@ -230,4 +227,126 @@ struct FileGroup: Identifiable {
     let title: String
     let files: [URL]
     var id: String { title }
+}
+
+// MARK: - 文件类型图标
+
+/// 非视频文件的类型图标：IPA 用苹果标、APK 用安卓机器人、压缩包用拉链文档，
+/// 统一做成圆角渐变底 + 白色字形。原来那颗空心方框既看不出类型也没有辨识度。
+struct FileTypeIcon: View {
+    let fileName: String
+
+    private var ext: String {
+        (fileName as NSString).pathExtension.lowercased()
+    }
+
+    private enum Kind {
+        case ios, android, video, archive, document, audio, generic
+    }
+
+    private var kind: Kind {
+        switch ext {
+        case "ipa": return .ios
+        case "apk", "xapk": return .android
+        case "mp4", "m4v", "mov", "webm", "mkv", "avi", "flv", "ts", "m3u8": return .video
+        case "zip", "rar", "7z", "tar", "gz", "bz2", "xz": return .archive
+        case "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "md",
+             "csv", "pages", "numbers", "key": return .document
+        case "mp3", "m4a", "aac", "wav", "flac", "ogg", "opus", "aiff": return .audio
+        default: return .generic
+        }
+    }
+
+    private var tint: Color {
+        switch kind {
+        case .ios: return Color(red: 0.09, green: 0.48, blue: 0.98)
+        case .android: return Color(red: 0.20, green: 0.76, blue: 0.34)
+        case .video: return Color(red: 0.30, green: 0.45, blue: 0.95)
+        case .archive: return Color(red: 0.95, green: 0.56, blue: 0.16)
+        case .document: return Color(red: 0.10, green: 0.60, blue: 0.58)
+        case .audio: return Color(red: 0.93, green: 0.33, blue: 0.55)
+        case .generic: return Color(white: 0.42)
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let side = min(geo.size.width, geo.size.height)
+            ZStack {
+                RoundedRectangle(cornerRadius: side * 0.23, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [tint.opacity(0.98), tint.opacity(0.62)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                glyph(side: side)
+            }
+            .frame(width: side, height: side)
+        }
+    }
+
+    @ViewBuilder
+    private func glyph(side: CGFloat) -> some View {
+        switch kind {
+        case .ios:
+            Image(systemName: "apple.logo")
+                .font(.system(size: side * 0.46, weight: .medium))
+                .foregroundStyle(.white)
+        case .android:
+            AndroidRobot(eyeColor: tint)
+                .frame(width: side * 0.62, height: side * 0.62)
+        case .video:
+            Image(systemName: "play.rectangle.fill")
+                .font(.system(size: side * 0.40, weight: .medium))
+                .foregroundStyle(.white)
+        case .archive:
+            Image(systemName: "doc.zipper")
+                .font(.system(size: side * 0.46, weight: .semibold))
+                .foregroundStyle(.white)
+        case .document:
+            Image(systemName: "doc.text.fill")
+                .font(.system(size: side * 0.42, weight: .medium))
+                .foregroundStyle(.white)
+        case .audio:
+            Image(systemName: "music.note")
+                .font(.system(size: side * 0.44, weight: .bold))
+                .foregroundStyle(.white)
+        case .generic:
+            Image(systemName: "doc.fill")
+                .font(.system(size: side * 0.42, weight: .medium))
+                .foregroundStyle(.white)
+        }
+    }
+}
+
+/// 安卓机器人：两根天线 + 圆角方头 + 两只眼睛（眼睛挖成底色，不是白色）。
+private struct AndroidRobot: View {
+    let eyeColor: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let w = geo.size.width
+            let h = geo.size.height
+            ZStack {
+                ForEach([-1.0, 1.0], id: \.self) { direction in
+                    Capsule()
+                        .fill(.white)
+                        .frame(width: w * 0.06, height: h * 0.30)
+                        .rotationEffect(.degrees(direction * 28))
+                        .offset(x: direction * w * 0.20, y: -h * 0.26)
+                }
+                RoundedRectangle(cornerRadius: w * 0.24, style: .continuous)
+                    .fill(.white)
+                    .frame(width: w * 0.82, height: h * 0.60)
+                    .offset(y: h * 0.13)
+                HStack(spacing: w * 0.15) {
+                    Circle().fill(eyeColor).frame(width: w * 0.075, height: w * 0.075)
+                    Circle().fill(eyeColor).frame(width: w * 0.075, height: w * 0.075)
+                }
+                .offset(y: h * 0.09)
+            }
+        }
+    }
 }

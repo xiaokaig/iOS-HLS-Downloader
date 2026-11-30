@@ -158,6 +158,7 @@ struct DownloadToastMessage: Identifiable, Equatable {
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @FocusState private var addressBarFocused: Bool
+    @State private var refreshSpin = false
     @State private var addressCopyFeedback: String?
     @StateObject private var downloader = HLSDownloadManager()
     @StateObject private var library = BrowserLibraryStore()
@@ -421,17 +422,43 @@ struct ContentView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     if browserController.isLoading {
-                        Button { browserController.stopLoading() } label: {
-                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        Button {
+                            tapFeedback()
+                            browserController.stopLoading()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, height: 44)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(PressScaleStyle())
                     } else {
-                        Button { browserController.reload() } label: {
-                            Image(systemName: "arrow.clockwise").foregroundStyle(.secondary)
-                        }.disabled(currentPageURL == nil)
+                        Button {
+                            tapFeedback()
+                            refreshSpin.toggle()
+                            browserController.reload()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { refreshSpin = false }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .foregroundStyle(.secondary)
+                                .rotationEffect(.degrees(refreshSpin ? 360 : 0))
+                                .animation(refreshSpin ? .linear(duration: 0.55) : nil, value: refreshSpin)
+                                .frame(width: 34, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressScaleStyle())
+                        .disabled(currentPageURL == nil)
                     }
-                    Button(action: toggleCurrentBookmark) {
+                    Button {
+                        tapFeedback()
+                        toggleCurrentBookmark()
+                    } label: {
                         Image(systemName: currentPageIsBookmarked ? "bookmark.fill" : "bookmark")
-                    }.disabled(currentPageURL == nil)
+                            .frame(width: 34, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PressScaleStyle())
+                    .disabled(currentPageURL == nil)
                 }
                 .font(.system(size: 16))
                 .padding(.horizontal, 14)
@@ -495,6 +522,13 @@ struct ContentView: View {
                         coldStartPlaceholder
                             .transition(.opacity)
                             .allowsHitTesting(false)
+                    }
+
+                    if let failure = browserController.failure,
+                       !browserController.isColdStarting,
+                       !browserController.isShowingStartPage {
+                        navigationFailureCard(failure)
+                            .transition(.opacity)
                     }
 
                     if browserController.isShowingStartPage {
@@ -609,7 +643,11 @@ struct ContentView: View {
                     browserTool("chevron.left", disabled: !browserController.canGoBack) { browserController.goBack() }
                     browserTool("chevron.right", disabled: !browserController.canGoForward) { browserController.goForward() }
                     browserTool("house") { openHomePage() }
-                    Button { captureTabPreviews(); showingTabOverview = true } label: {
+                    Button {
+                        tapFeedback()
+                        captureTabPreviews()
+                        showingTabOverview = true
+                    } label: {
                         ZStack {
                             Image(systemName: "square")
                                 .font(.system(size: 19, weight: .medium))
@@ -622,9 +660,13 @@ struct ContentView: View {
                             }
                         }
                         .frame(maxWidth: .infinity, minHeight: 48)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    Button { showingBrowserMenu = true } label: {
+                    .buttonStyle(PressScaleStyle())
+                    Button {
+                        tapFeedback()
+                        showingBrowserMenu = true
+                    } label: {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: "line.3.horizontal")
                                 .font(.system(size: 19, weight: .medium))
@@ -633,8 +675,9 @@ struct ContentView: View {
                                 Circle().fill(.blue).frame(width: 7, height: 7).offset(x: -12, y: 9)
                             }
                         }
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleStyle())
                 }
                 .padding(.horizontal, 8)
                 .background(.ultraThinMaterial)
@@ -1174,6 +1217,68 @@ struct ContentView: View {
         guard let url = URL(string: value) else { return }
         browserAddress = url.absoluteString
         browserController.load(url)
+    }
+
+    private func tapFeedback() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    /// 网页在 App 里打不开时，让用户在 Safari 里再试一次。
+    private func openCurrentPageInSafari() {
+        guard let url = browserController.lastRequestedURL ?? currentPageURL else { return }
+        UIApplication.shared.open(url)
+    }
+
+    private func navigationFailureCard(_ failure: BrowserNavigationFailure) -> some View {
+        VStack(spacing: 16) {
+            Image(systemName: "exclamationmark.icloud")
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(.secondary)
+
+            VStack(spacing: 5) {
+                Text(failure.stage)
+                    .font(.headline)
+                Text("\(failure.elapsed) · 错误 \(failure.code)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let url = failure.url {
+                    Text(url)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                }
+            }
+
+            HStack(spacing: 12) {
+                Button {
+                    tapFeedback()
+                    browserController.retryLastFailure()
+                } label: {
+                    Text("重试")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minWidth: 72)
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button {
+                    tapFeedback()
+                    openCurrentPageInSafari()
+                } label: {
+                    Text("用 Safari 打开")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: 330)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color(uiColor: .separator).opacity(0.3), lineWidth: 0.6)
+        )
+        .shadow(color: .black.opacity(0.18), radius: 18, y: 6)
     }
 
     private func browserTool(_ symbol: String, disabled: Bool = false, action: @escaping () -> Void) -> some View {
@@ -2945,5 +3050,15 @@ struct AppDiagnosticsLogView: View {
         .navigationTitle("诊断日志")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { diagnostics.refresh() }
+    }
+}
+
+/// 图标按钮的按下反馈：轻微缩小 + 变暗，配合轻震动，点一下就有回应。
+private struct PressScaleStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.86 : 1)
+            .opacity(configuration.isPressed ? 0.55 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }

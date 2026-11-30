@@ -440,14 +440,8 @@ struct DownloadQueueRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(alignment: .top, spacing: 12) {
-                Image(systemName: item.fileCategory.symbol)
-                    .font(.system(size: 19))
-                    .foregroundStyle(item.fileCategory.accent)
-                    .frame(width: 44, height: 44)
-                    .background(
-                        item.fileCategory.accent.opacity(0.12),
-                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    )
+                FileTypeIcon(fileName: item.title)
+                    .frame(width: 50, height: 50)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(item.title)
