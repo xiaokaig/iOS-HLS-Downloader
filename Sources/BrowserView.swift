@@ -681,6 +681,9 @@ struct BrowserView: UIViewRepresentable {
             isAdRedirectBlockingEnabled: isAdRedirectBlockingEnabled,
             isPopupBlockingEnabled: isPopupBlockingEnabled
         )
+        coordinator.isDesktopMode = isDesktopMode
+        coordinator.stripMobilePrefix = stripMobilePrefix
+        coordinator.zoomLevel = zoomLevel
         controller.retainedCoordinator = coordinator
         return coordinator
     }
@@ -854,6 +857,9 @@ struct BrowserView: UIViewRepresentable {
         var isPopupBlockingEnabled: Bool
         var appliedRuleVersion = -1
         var appliedCosmeticVersion = -1
+        var isDesktopMode = false
+        var stripMobilePrefix = false
+        var zoomLevel: Double = 1
 
         init(
             controller: BrowserController,
