@@ -186,6 +186,7 @@ struct ContentView: View {
     @State private var newSubscriptionURL = ""
     @AppStorage("defaultSearchEngine") private var defaultSearchEngine = "bing"
     @AppStorage("browserHomePage") private var browserHomePage = "start"
+    @AppStorage("restoreTabsOnLaunch") private var restoreTabsOnLaunch = true
     @AppStorage("browserCustomHomeURL") private var browserCustomHomeURL = ""
     @AppStorage("browserMenuDownloadOrder") private var browserMenuDownloadOrder = "downloads,files,sniff"
     @AppStorage("browserMenuBrowseOrder") private var browserMenuBrowseOrder = "history,bookmarks,share,refresh,copy,desktop,strip,zoom"
@@ -1746,6 +1747,13 @@ struct ContentView: View {
                     Text("Google").tag("google")
                     Text("DuckDuckGo").tag("duckduckgo")
                 }
+            }
+            Section {
+                Toggle("恢复上次打开的标签页", isOn: $restoreTabsOnLaunch)
+            } footer: {
+                Text(restoreTabsOnLaunch
+                     ? "下次启动会按上次的标签顺序恢复并重新加载页面。"
+                     : "下次启动只打开一个起始页。")
             }
         }
         .navigationTitle("主页与搜索")

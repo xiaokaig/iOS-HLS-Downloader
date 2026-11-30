@@ -28,19 +28,35 @@ final class BrowserTabManager: ObservableObject {
 
     private let storageKey = "browserTabs.v1"
     private let activeKey = "browserActiveTab.v1"
+    private let restoreKey = "restoreTabsOnLaunch"
 
     init() {
-        let saved = (UserDefaults.standard.data(forKey: storageKey))
-            .flatMap { try? JSONDecoder().decode([SavedBrowserTab].self, from: $0) } ?? []
-        if saved.isEmpty {
+        // 设置里关掉「恢复上次标签」时，启动只给一个起始页。
+        let shouldRestore = (UserDefaults.standard.object(forKey: restoreKey) as? Bool) ?? true
+        let saved = shouldRestore
+            ? ((UserDefaults.standard.data(forKey: storageKey))
+                .flatMap { try? JSONDecoder().decode([SavedBrowserTab].self, from: $0) } ?? [])
+            : []
+        // 只恢复真正有 http(s) 地址的标签：空标签恢复出来是一张白纸，没有意义。
+        let restorable = saved.filter { item in
+            guard let url = URL(string: item.url), let scheme = url.scheme?.lowercased() else { return false }
+            return ["http", "https"].contains(scheme) && url.host != nil
+        }
+        if restorable.isEmpty {
             let first = BrowserTab(controller: BrowserController())
             tabs = [first]
             activeTabID = first.id
         } else {
-            let restoredTabs = saved.map { BrowserTab(id: $0.id, url: $0.url, title: $0.title, controller: BrowserController()) }
-            tabs = restoredTabs
+            tabs = restorable.map { item in
+                let controller = BrowserController()
+                // 恢复的标签在首次显示时重新加载：WebView 是新的，没有保留的会话历史。
+                if let url = URL(string: item.url) {
+                    controller.beginColdNavigation(to: url)
+                }
+                return BrowserTab(id: item.id, url: item.url, title: item.title, controller: controller)
+            }
             let requested = (UserDefaults.standard.string(forKey: activeKey)).flatMap(UUID.init(uuidString:))
-            activeTabID = restoredTabs.first(where: { $0.id == requested })?.id ?? restoredTabs[0].id
+            activeTabID = tabs.first(where: { $0.id == requested })?.id ?? tabs[0].id
         }
         persist()
     }
