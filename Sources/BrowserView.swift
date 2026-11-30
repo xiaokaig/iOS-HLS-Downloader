@@ -138,7 +138,20 @@ final class BrowserController: ObservableObject {
     var retainedCoordinator: AnyObject?
     private var progressObservation: NSKeyValueObservation?
     private var requestedKey: String?
+    /// 用户自己发起的那一次导航（地址栏输入、主页按钮、标签页打开）。
+    /// 广告域名规则只拦页面脚本触发的跳转，不该拦用户明确要去的地方。
+    private var userInitiatedKey: String?
     private var navigationStartedAt: Date?
+
+    /// 某个主框架请求是不是用户自己发起的（而不是页面脚本跳转）。
+    /// 一次性消费：匹配成功就立刻清掉标记，之后即使脚本跳到同一个 URL 也不会再被放行。
+    func consumeUserInitiated(_ url: URL) -> Bool {
+        guard let userInitiatedKey, userInitiatedKey == Self.navigationKey(url) else {
+            return false
+        }
+        self.userInitiatedKey = nil
+        return true
+    }
 
     func observeProgress(of view: WKWebView) {
         progressObservation?.invalidate()
@@ -174,6 +187,7 @@ final class BrowserController: ObservableObject {
         }
 
         requestedKey = key
+        userInitiatedKey = key
         isShowingStartPage = false
         navigationStartedAt = Date()
         estimatedProgress = 0.03
@@ -275,6 +289,7 @@ final class BrowserController: ObservableObject {
     private func displayStartPage(in view: WKWebView) {
         view.stopLoading()
         requestedKey = nil
+        userInitiatedKey = nil
         isShowingStartPage = true
         navigationStartedAt = Date()
         estimatedProgress = 0
@@ -302,6 +317,7 @@ final class BrowserController: ObservableObject {
         webView = nil
         retainedCoordinator = nil
         requestedKey = nil
+        userInitiatedKey = nil
         navigationStartedAt = nil
         canGoBack = false
         canGoForward = false
@@ -946,12 +962,18 @@ struct BrowserView: UIViewRepresentable {
             return ["application/vnd.apple.mpegurl", "application/x-mpegurl", "audio/mpegurl", "audio/x-mpegurl"].contains(value)
         }
 
-        private func shouldBlock(_ url: URL, isNewWindow: Bool, isMainFrame: Bool) -> Bool {
+        private func shouldBlock(_ url: URL, isNewWindow: Bool, isMainFrame: Bool, isUserInitiated: Bool) -> Bool {
             if isNewWindow && isPopupBlockingEnabled {
                 AppDiagnostics.shared.log("ADBLOCK", "已拦截弹窗 url=\(AppDiagnostics.safeURL(url))")
                 return true
             }
+            // 主框架的广告域名拦截照旧，只放过应用自己发起的那次导航
+            // （地址栏输入、主页按钮、新标签打开）；页面脚本跳转、历史与刷新仍按规则拦。
             if isMainFrame, isAdRedirectBlockingEnabled, let host = url.host, isBlockedAdDomain(host) {
+                if isUserInitiated {
+                    AppDiagnostics.shared.log("ADBLOCK", "用户主动导航命中广告规则，放行 host=\(host)")
+                    return false
+                }
                 AppDiagnostics.shared.log("ADBLOCK", "已拦截广告域名跳转 host=\(host)")
                 return true
             }
@@ -1012,7 +1034,12 @@ struct BrowserView: UIViewRepresentable {
                ["mp4", "m4v", "mov", "webm", "mkv", "avi"].contains(url.pathExtension.lowercased()) {
                 capture(url, isDirectVideo: true)
             }
-            if shouldBlock(url, isNewWindow: isNewWindow, isMainFrame: isMainFrame) {
+            // 只放行应用自己发起的那次导航（地址栏输入、主页按钮、新标签打开），且只放行一次。
+            // 只在主框架、非新窗口时消费标记：子框架导航不该吃掉额度；新窗口会被弹窗规则先拦，
+            // 让它先消费标记只会白白浪费这一次放行。
+            // 页面内点广告链接、历史导航、刷新、脚本跳转一律照旧走广告规则。
+            let isUserInitiated = !isNewWindow && isMainFrame && controller.consumeUserInitiated(url)
+            if shouldBlock(url, isNewWindow: isNewWindow, isMainFrame: isMainFrame, isUserInitiated: isUserInitiated) {
                 decisionHandler(.cancel)
                 return
             }

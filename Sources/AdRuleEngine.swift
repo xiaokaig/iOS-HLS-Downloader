@@ -345,7 +345,7 @@ private let adNeverBlock: Set<String> = [
     "baidu.com", "deepseek.com", "github.com", "apple.com", "icloud.com",
     "bilibili.com", "zhihu.com", "weibo.com", "qq.com", "weixin.qq.com",
     "taobao.com", "tmall.com", "jd.com", "alipay.com", "xiaokaig.top",
-    "doubao.com", "douyin.com", "youtube.com"
+    "doubao.com", "douyin.com", "youtube.com", "bing.com"
 ]
 
 /// 内置的常见广告域名，即使用户一条订阅都没下载，也有基础拦截。
