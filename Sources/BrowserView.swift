@@ -726,7 +726,7 @@ struct BrowserView: UIViewRepresentable {
             }
             // 标识符按规则内容做稳定哈希：WebKit 会缓存编译结果，
             // 加 UUID 会让每次启动都重编几万条规则。
-            let identifier = "BrowserAdRules-\(Self.stableHash(subset.joined(separator: ",")))"
+            let identifier = "BrowserAdRules-\(Coordinator.stableHash(subset.joined(separator: ",")))"
             store.compileContentRuleList(
                 forIdentifier: identifier,
                 encodedContentRuleList: encoded
