@@ -4,7 +4,7 @@ import AVFoundation
 import WebKit
 import UIKit
 
-private struct LocalVideoThumbnail: View {
+struct LocalVideoThumbnail: View {
     let url: URL
     @State private var image: UIImage?
 
@@ -258,6 +258,8 @@ struct ContentView: View {
     @State private var renameTarget: URL?
     @State private var renameText = ""
     @State private var showingRename = false
+    @State private var fileSortOrder: FileSortOrder = .time
+    @State private var sharingFile: ShareRequest?
 
     // Local files
     @State private var localFiles: [URL] = []
@@ -594,12 +596,12 @@ struct ContentView: View {
                 .animation(.easeInOut(duration: 0.22), value: browserController.isColdStarting)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
-                .overlay(alignment: .top) {
+                .overlay(alignment: .bottom) {
                     if let toast = downloadToast {
                         downloadToastBanner(toast)
-                            .padding(.horizontal, 16)
-                            .padding(.top, 10)
-                            .transition(.move(edge: .top).combined(with: .opacity))
+                            .padding(.horizontal, 14)
+                            .padding(.bottom, 12)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
 
@@ -1321,12 +1323,8 @@ struct ContentView: View {
                             .font(.caption.weight(.medium)).foregroundStyle(.blue)
                     }
 
-                    Picker("任务分类", selection: $selectedQueueCategory) {
-                        ForEach(DownloadFileCategory.allCases) { category in
-                            Text(category.rawValue).tag(category)
-                        }
-                    }
-                    .pickerStyle(.menu)
+                    FileCategoryChips(counts: queueCategoryCounts, selection: $selectedQueueCategory)
+                        .padding(.horizontal, -16)
 
                     if downloadQueue.items.isEmpty {
                         VStack(spacing: 10) {
@@ -1338,7 +1336,7 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity).padding(.vertical, 28)
                         .background(.background, in: RoundedRectangle(cornerRadius: 16))
                     } else {
-                        VStack(spacing: 0) {
+                        VStack(spacing: 8) {
                             let visibleItems = downloadQueue.items.filter { selectedQueueCategory == .all || $0.fileCategory == selectedQueueCategory }
                             if visibleItems.isEmpty {
                                 Text("该分类暂无任务").font(.caption).foregroundStyle(.secondary).padding()
@@ -1352,13 +1350,13 @@ struct ContentView: View {
                                     onRetry: { downloadQueue.retry(item) },
                                     onRemove: { downloadQueue.remove(item) }
                                 )
-                                if item.id != downloadQueue.items.last?.id {
-                                    Divider()
-                                }
+                                .background(.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5)
+                                )
                             }
                         }
-                        .padding(.horizontal, 14)
-                        .background(.background, in: RoundedRectangle(cornerRadius: 16))
                         Button("清理已完成 / 失败 / 已取消记录") {
                             downloadQueue.clearFinished()
                         }
@@ -1437,98 +1435,57 @@ struct ContentView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(Color(uiColor: .systemGroupedBackground))
                 } else {
-                    List {
-                        Section {
-                            Picker("文件分类", selection: $selectedFileCategory) {
-                                ForEach(DownloadFileCategory.allCases) { category in
-                                    Text(category.rawValue).tag(category)
-                                }
+                    VStack(spacing: 0) {
+                        FileCategoryChips(counts: fileCategoryCounts, selection: $selectedFileCategory)
+                        List {
+                            if fileGroups.isEmpty {
+                                Text("「\(selectedFileCategory.rawValue)」里还没有文件")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                                    .padding(.vertical, 30)
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
                             }
-                            .pickerStyle(.menu)
-                        }
-                        ForEach(localFiles.filter { selectedFileCategory.includes($0) }, id: \.absoluteString) { url in
-                            HStack(spacing: 12) {
-                                Button {
-                                    if DownloadFileCategory.classify(url) == .video { openPlayer(url) }
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        if DownloadFileCategory.classify(url) == .video {
-                                            LocalVideoThumbnail(url: url)
-                                                .frame(width: 76, height: 58)
-                                                .clipShape(RoundedRectangle(cornerRadius: 9))
-                                        } else {
-                                            Image(systemName: DownloadFileCategory.classify(url).symbol)
-                                                .font(.title2)
-                                                .foregroundStyle(.secondary)
-                                                .frame(width: 76, height: 58)
-                                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 9))
-                                        }
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            Text(url.deletingPathExtension().lastPathComponent)
-                                                .font(.subheadline.weight(.medium))
-                                                .lineLimit(1)
-                                            Text("\(fileSize(url)) · \(url.pathExtension.uppercased())")
-                                                .font(.caption.weight(.medium))
-                                                .foregroundStyle(.secondary)
-                                            if alistUploader.currentFilePath == url.path {
-                                                ProgressView(value: alistUploader.progress)
-                                                Text(alistUploader.status).font(.caption2).foregroundStyle(.secondary)
-                                            } else if uploadedFileURLs.contains(url.absoluteString) {
-                                                Label("已上传到 AList", systemImage: "checkmark.circle.fill")
-                                                    .font(.caption2).foregroundStyle(.green)
-                                            }
-                                        }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                            ForEach(fileGroups) { group in
+                                Section {
+                                    ForEach(group.files, id: \.absoluteString) { url in
+                                        fileRow(url)
                                     }
-                                    .contentShape(Rectangle())
+                                } header: {
+                                    Text(group.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.secondary)
                                 }
-                                .buttonStyle(.plain)
-                                Spacer(minLength: 4)
-                                Button { uploadToAList(url) } label: {
-                                    Image(systemName: alistUploader.currentFilePath == url.path ? "icloud.and.arrow.up.fill" : "icloud.and.arrow.up")
-                                        .font(.title3)
-                                        .frame(width: 34, height: 42)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(alistUploader.isUploading)
-                                if url.pathExtension.lowercased() == "ts" {
-                                    Button { packageExistingTS(url) } label: {
-                                        Image(systemName: packagingFiles.contains(url.path) ? "hourglass" : "arrow.triangle.2.circlepath")
-                                            .font(.title3)
-                                            .frame(width: 34, height: 42)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(packagingFiles.contains(url.path))
-                                    .accessibilityLabel("尝试封装为 MP4，保留原始 TS")
-                                }
-                                ShareLink(item: url) {
-                                    Image(systemName: "square.and.arrow.up")
-                                        .font(.title3)
-                                        .frame(width: 34, height: 42)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.vertical, 5)
-                            .contentShape(Rectangle())
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) { deleteFile(url) } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
-                                Button { beginRename(url) } label: {
-                                    Label("重命名", systemImage: "pencil")
-                                }.tint(.orange)
                             }
                         }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                        .refreshable { refreshFiles() }
                     }
-                    .listStyle(.insetGrouped)
-                    .refreshable { refreshFiles() }
+                    .background(Color(uiColor: .systemGroupedBackground))
                 }
             }
             .navigationTitle("已下载")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Picker("排序", selection: $fileSortOrder) {
+                            ForEach(FileSortOrder.allCases) { order in
+                                Text(order.rawValue).tag(order)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                    }
+                    .accessibilityLabel("排序方式")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
                     Button(action: refreshFiles) { Image(systemName: "arrow.clockwise") }
                 }
+            }
+            .sheet(item: $sharingFile) { request in
+                FileShareSheet(url: request.url)
             }
             .alert("重命名文件", isPresented: $showingRename) {
                 TextField("文件名", text: $renameText)
@@ -2084,35 +2041,53 @@ struct ContentView: View {
         // 6 秒后自动消失；期间来了新提示就尊重新的那条。
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
             guard downloadToast?.id == token else { return }
-            withAnimation(.easeOut(duration: 0.2)) { downloadToast = nil }
+            dismissDownloadToast()
         }
     }
 
+    private func openDownloadsFromToast() {
+        dismissDownloadToast()
+        showingDownloads = true
+    }
+
+    private func dismissDownloadToast() {
+        withAnimation(.easeOut(duration: 0.2)) { downloadToast = nil }
+    }
+
+    /// 贴在页面下沿的横条：只有「查看」和关闭键可点，但两处都留足触摸区。
     private func downloadToastBanner(_ toast: DownloadToastMessage) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.down.circle.fill").foregroundStyle(.blue)
+        HStack(spacing: 6) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 19))
+                .foregroundStyle(.blue)
+                .padding(.leading, 6)
             Text(toast.text)
                 .font(.footnote)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Spacer(minLength: 8)
-            Button("查看") {
-                withAnimation(.easeOut(duration: 0.2)) { downloadToast = nil }
-                showingDownloads = true
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: openDownloadsFromToast) {
+                Text("查看")
+                    .font(.footnote.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 10)
+                    .contentShape(Rectangle())
             }
-            .font(.footnote.weight(.semibold))
-            Button {
-                withAnimation(.easeOut(duration: 0.2)) { downloadToast = nil }
-            } label: {
-                Image(systemName: "xmark").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+            Button(action: dismissDownloadToast) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
+        .padding(.vertical, 5)
+        .padding(.trailing, 4)
+        .background(.regularMaterial, in: Capsule())
         .overlay(Capsule().stroke(Color(uiColor: .separator).opacity(0.25), lineWidth: 0.5))
-        .shadow(color: .black.opacity(0.12), radius: 12, y: 5)
+        .shadow(color: .black.opacity(0.16), radius: 14, y: 6)
     }
 
     private func downloadTitle(for url: URL) -> String? {
@@ -2779,6 +2754,126 @@ struct ContentView: View {
     private func deleteFile(_ url: URL) {
         guard let index = localFiles.firstIndex(of: url) else { return }
         deleteFiles(at: IndexSet(integer: index))
+    }
+
+    // MARK: - 文件列表：行、排序、分组
+
+    private func fileRow(_ url: URL) -> some View {
+        DownloadedFileRow(
+            url: url,
+            sizeText: fileSize(url),
+            dateText: Self.fileTimeFormatter.string(from: fileDate(url)),
+            isUploaded: uploadedFileURLs.contains(url.absoluteString),
+            isUploading: alistUploader.currentFilePath == url.path,
+            uploadProgress: alistUploader.progress,
+            isPackaging: packagingFiles.contains(url.path),
+            onOpen: {
+                if DownloadFileCategory.classify(url) == .video { openPlayer(url) }
+            },
+            onUpload: { uploadToAList(url) }
+        )
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5)
+        )
+        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+        .listRowSeparator(.hidden)
+        .listRowBackground(Color.clear)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) { deleteFile(url) } label: {
+                Label("删除", systemImage: "trash")
+            }
+            if url.pathExtension.lowercased() == "ts" {
+                Button { packageExistingTS(url) } label: {
+                    Label("封装 MP4", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .tint(.indigo)
+            }
+            Button { beginRename(url) } label: {
+                Label("重命名", systemImage: "pencil")
+            }
+            .tint(.orange)
+            Button { sharingFile = ShareRequest(url: url) } label: {
+                Label("分享", systemImage: "square.and.arrow.up")
+            }
+            .tint(.blue)
+        }
+    }
+
+    private var fileCategoryCounts: [DownloadFileCategory: Int] {
+        var counts: [DownloadFileCategory: Int] = [:]
+        for url in localFiles {
+            let category = DownloadFileCategory.classify(url)
+            counts[category, default: 0] += 1
+            counts[.all, default: 0] += 1
+        }
+        return counts
+    }
+
+    private var queueCategoryCounts: [DownloadFileCategory: Int] {
+        var counts: [DownloadFileCategory: Int] = [:]
+        for item in downloadQueue.items {
+            counts[item.fileCategory, default: 0] += 1
+            counts[.all, default: 0] += 1
+        }
+        return counts
+    }
+
+    private var filteredFiles: [URL] {
+        localFiles
+            .filter { selectedFileCategory.includes($0) }
+            .sorted { lhs, rhs in
+                switch fileSortOrder {
+                case .time: return fileDate(lhs) > fileDate(rhs)
+                case .name: return lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
+                case .size: return fileBytes(lhs) > fileBytes(rhs)
+                }
+            }
+    }
+
+    /// 按时间排序时按「今天 / 昨天 / 本周 / 更早」分组；按名称或大小时就是一整组。
+    private var fileGroups: [FileGroup] {
+        let files = filteredFiles
+        guard fileSortOrder == .time else {
+            return files.isEmpty ? [] : [FileGroup(title: "共 \(files.count) 个文件", files: files)]
+        }
+        var order: [String] = []
+        var buckets: [String: [URL]] = [:]
+        for url in files {
+            let label = fileGroupLabel(for: fileDate(url))
+            if buckets[label] == nil { order.append(label) }
+            buckets[label, default: []].append(url)
+        }
+        return order.map { FileGroup(title: $0, files: buckets[$0] ?? []) }
+    }
+
+    private static let fileTimeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter
+    }()
+
+    private func fileDate(_ url: URL) -> Date {
+        let values = try? url.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+        return values?.creationDate ?? values?.contentModificationDate ?? .distantPast
+    }
+
+    private func fileBytes(_ url: URL) -> Int64 {
+        let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+        return Int64(values?.fileSize ?? 0)
+    }
+
+    private func fileGroupLabel(for date: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(date) { return "今天" }
+        if calendar.isDateInYesterday(date) { return "昨天" }
+        if let week = calendar.dateInterval(of: .weekOfYear, for: Date()), week.contains(date) { return "本周" }
+        return "更早"
     }
 
     private func fileSize(_ url: URL) -> String {

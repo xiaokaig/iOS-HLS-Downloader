@@ -1,6 +1,7 @@
 import SwiftUI
 import AVKit
 import UIKit
+import CoreMedia
 
 private struct AVPlayerSurface: UIViewRepresentable {
     let player: AVPlayer?
@@ -116,9 +117,13 @@ struct HLSPlayerScreen: View {
     @State private var playbackRate = 1.0
     @State private var dragOffset: CGFloat = 0
     @State private var controlsVisible = true
+    @State private var isLocked = false
+    @State private var pendingTapTask: Task<Void, Never>?
+    @State private var lastDoubleTapDate = Date.distantPast
     @State private var hideControlsTask: Task<Void, Never>?
     @State private var seekFeedback: String?
     @State private var avIsPlaying = true
+    @State private var playbackInfoText: String?
 
     private var usesVLC: Bool {
         ["ts", "mkv", "avi", "webm"].contains(currentURL.pathExtension.lowercased())
@@ -156,19 +161,36 @@ struct HLSPlayerScreen: View {
             .scaleEffect(fillScreen ? 1.12 : 1)
             .clipped()
             .ignoresSafeArea()
+            // 单击：延时 230ms 再切控制层，给双击让路；双击左/右半屏退 / 进 10 秒。
             .simultaneousGesture(
-                TapGesture().onEnded {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        controlsVisible.toggle()
+                SpatialTapGesture(count: 1)
+                    .onEnded { _ in
+                        guard !isLocked else { return }
+                        pendingTapTask?.cancel()
+                        pendingTapTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 230_000_000)
+                            guard !Task.isCancelled,
+                                  Date().timeIntervalSince(lastDoubleTapDate) > 0.4 else { return }
+                            toggleControls()
+                        }
                     }
-                    if controlsVisible { scheduleControlsHide() }
-                    else { hideControlsTask?.cancel() }
-                }
+            )
+            .simultaneousGesture(
+                SpatialTapGesture(count: 2)
+                    .onEnded { value in
+                        guard !isLocked else { return }
+                        pendingTapTask?.cancel()
+                        pendingTapTask = nil
+                        lastDoubleTapDate = Date()
+                        withAnimation(.easeInOut(duration: 0.18)) { controlsVisible = true }
+                        jump(by: value.location.x < windowWidth / 2 ? -10 : 10)
+                    }
             )
             .simultaneousGesture(
                 DragGesture(minimumDistance: 28)
                     .onEnded { value in
-                        guard abs(value.translation.width) > 55,
+                        guard !isLocked,
+                              abs(value.translation.width) > 55,
                               abs(value.translation.width) > abs(value.translation.height) * 1.25 else { return }
                         seekBySwipe(value.translation.width)
                     }
@@ -212,24 +234,82 @@ struct HLSPlayerScreen: View {
                 .padding(.horizontal, 24)
             }
 
-            if controlsVisible {
+            if controlsVisible && !isLocked {
                 VStack(spacing: 0) {
                     header
-                    Spacer(minLength: 20)
-                    if usesVLC {
-                        vlcPlaybackControls
-                    } else {
-                        avPlaybackControls
-                    }
-                    HStack(alignment: .bottom, spacing: 14) {
-                        bottomActions
-                        Spacer(minLength: 12)
-                        sideControls
-                    }
+                    Spacer(minLength: 12)
+                    PlayerControlBar(
+                        isPlaying: usesVLC ? vlcIsPlaying : avIsPlaying,
+                        position: lastKnownPlaybackPosition,
+                        duration: lastKnownPlaybackDuration,
+                        infoLine: usesVLC ? nil : playbackInfoText,
+                        canPrev: canPlayPrev,
+                        canNext: canPlayNext,
+                        hasEpisodes: activePlayback != nil,
+                        onTogglePlay: togglePlayback,
+                        onPrev: { playRelativeEpisode(-1) },
+                        onNext: { playRelativeEpisode(1) },
+                        onSeek: { target in
+                            seek(to: target)
+                            scheduleControlsHide()
+                        },
+                        onLock: {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isLocked = true
+                                controlsVisible = false
+                            }
+                            hideControlsTask?.cancel()
+                        },
+                        onShowEpisodes: {
+                            withAnimation(.easeInOut(duration: 0.22)) { showingEpisodePicker = true }
+                        }
+                    )
                 }
-                .padding(.horizontal, 22)
-                .padding(.top, 8)
-                .padding(.bottom, 18)
+                .padding(.top, 4)
+                .padding(.bottom, 4)
+                .transition(.opacity)
+            }
+
+            if isLocked {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                isLocked = false
+                                controlsVisible = true
+                            }
+                            scheduleControlsHide()
+                        } label: {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 19, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("解锁播放控制")
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 24)
+                }
+                .transition(.opacity)
+            }
+
+            if showingEpisodePicker && activePlayback != nil {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    episodePanel
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(
+                    Color.black.opacity(0.30)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.easeInOut(duration: 0.2)) { showingEpisodePicker = false }
+                        }
+                )
                 .transition(.opacity)
             }
         }
@@ -241,7 +321,7 @@ struct HLSPlayerScreen: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 11)
                     .background(.black.opacity(0.76), in: Capsule())
-                    .padding(.bottom, 72)
+                    .padding(.bottom, feedbackBottomInset)
             } else if let downloadFeedback {
                 Text(downloadFeedback)
                     .font(.caption.weight(.medium))
@@ -249,7 +329,7 @@ struct HLSPlayerScreen: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
                     .background(.black.opacity(0.72), in: Capsule())
-                    .padding(.bottom, 26)
+                    .padding(.bottom, feedbackBottomInset)
             }
         }
         .offset(y: dragOffset)
@@ -258,11 +338,16 @@ struct HLSPlayerScreen: View {
         .simultaneousGesture(
             DragGesture(minimumDistance: 18)
                 .onChanged { value in
-                    guard value.translation.height > 0,
+                    guard !isLocked,
+                          value.translation.height > 0,
                           abs(value.translation.height) > abs(value.translation.width) * 1.2 else { return }
                     dragOffset = min(value.translation.height, 260)
                 }
                 .onEnded { value in
+                    guard !isLocked else {
+                        withAnimation(.interactiveSpring(response: 0.32, dampingFraction: 0.82)) { dragOffset = 0 }
+                        return
+                    }
                     let isDownward = value.translation.height > 0 &&
                         abs(value.translation.height) > abs(value.translation.width) * 1.2
                     if isDownward && (value.translation.height > 105 || value.predictedEndTranslation.height > 165) {
@@ -288,6 +373,7 @@ struct HLSPlayerScreen: View {
             vlcIsPlaying = true
             vlcSeekRequest = nil
             downloadFeedback = nil
+            playbackInfoText = nil
             if usesVLC {
                 lastKnownPlaybackPosition = 0
                 lastKnownPlaybackDuration = 0
@@ -302,11 +388,6 @@ struct HLSPlayerScreen: View {
             } else {
                 configureCurrentPlayback()
             }
-        }
-        .sheet(isPresented: $showingEpisodePicker) {
-            episodePicker
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
         }
         .onDisappear {
             requestOrientation(.automatic)
@@ -331,135 +412,92 @@ struct HLSPlayerScreen: View {
     }
 
     private var header: some View {
-        HStack(alignment: .top, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(currentTitle)
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-                Text(currentSubtitle)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.62))
-            }
-            Spacer(minLength: 12)
-            Button(action: closePlayer) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
-                    .background(.black.opacity(0.42), in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.14), lineWidth: 1))
-            }
-            .accessibilityLabel("关闭播放器")
-        }
-        .padding(.top, 4)
-        .background(alignment: .top) {
-            LinearGradient(
-                colors: [.black.opacity(0.62), .black.opacity(0.18), .clear],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-            .frame(height: 100)
-            .padding(.horizontal, -22)
-            .padding(.top, -12)
-            .allowsHitTesting(false)
-        }
-    }
-
-    private var vlcPlaybackControls: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                Button {
-                    vlcIsPlaying.toggle()
-                    scheduleControlsHide()
-                } label: {
-                    Image(systemName: vlcIsPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 20, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 42, height: 42)
-                        .background(.black.opacity(0.52), in: Circle())
-                }
-                .accessibilityLabel(vlcIsPlaying ? "暂停" : "播放")
-                Slider(
-                    value: Binding(
-                        get: { min(lastKnownPlaybackPosition, max(1, lastKnownPlaybackDuration)) },
-                        set: { value in
-                            lastKnownPlaybackPosition = value
-                            vlcSeekRequest = value
-                        }
-                    ),
-                    in: 0...max(1, lastKnownPlaybackDuration)
-                )
-                .tint(.white)
-                Text("\(formattedPlaybackTime(lastKnownPlaybackPosition)) / \(formattedPlaybackTime(lastKnownPlaybackDuration))")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.white)
-                    .fixedSize()
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
-        }
-    }
-
-    private func seekBySwipe(_ translation: CGFloat) {
-        let delta = Double(translation) * 0.25
-        let current = usesVLC ? lastKnownPlaybackPosition : (player?.currentTime().seconds ?? lastKnownPlaybackPosition)
-        let duration = usesVLC ? lastKnownPlaybackDuration : (player?.currentItem?.duration.seconds ?? lastKnownPlaybackDuration)
-        guard duration.isFinite, duration > 0 else { return }
-        let safeCurrent = current.isFinite ? current : 0
-        let target = min(max(0, safeCurrent + delta), duration)
-        if usesVLC {
-            vlcSeekRequest = target
-            lastKnownPlaybackPosition = target
-        } else {
-            player?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-        }
-        let signed = delta >= 0 ? "+" : "−"
-        seekFeedback = "\(signed)\(formattedPlaybackTime(abs(delta)))  ·  \(formattedPlaybackTime(target))"
-        controlsVisible = true
-        scheduleControlsHide()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { seekFeedback = nil }
-    }
-
-    private var avPlaybackControls: some View {
-        HStack(spacing: 10) {
-            Button {
-                if avIsPlaying {
-                    player?.pause()
-                    avIsPlaying = false
-                } else {
-                    player?.play()
-                    avIsPlaying = true
-                }
-                scheduleControlsHide()
-            } label: {
-                Image(systemName: avIsPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 38, height: 38)
-                    .background(.white.opacity(0.16), in: Circle())
-            }
-            .accessibilityLabel(avIsPlaying ? "暂停" : "播放")
-            Slider(
-                value: Binding(
-                    get: { min(lastKnownPlaybackPosition, max(1, lastKnownPlaybackDuration)) },
-                    set: { value in
-                        lastKnownPlaybackPosition = value
-                        player?.seek(to: CMTime(seconds: value, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
-                    }
-                ),
-                in: 0...max(1, lastKnownPlaybackDuration)
-            )
-            .tint(.white)
-            Text("\(formattedPlaybackTime(lastKnownPlaybackPosition)) / \(formattedPlaybackTime(lastKnownPlaybackDuration))")
-                .font(.caption2.monospacedDigit())
+        ZStack {
+            Text(currentTitle)
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.white)
-                .fixedSize()
+                .lineLimit(1)
+                .padding(.horizontal, 110)
+
+            HStack(spacing: 0) {
+                Button(action: closePlayer) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 21, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("关闭播放器")
+
+                Spacer(minLength: 8)
+
+                moreMenu
+            }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(.black.opacity(0.62), in: RoundedRectangle(cornerRadius: 14))
+        .padding(.top, 2)
+        .shadow(color: .black.opacity(0.45), radius: 7, x: 0, y: 1)
+    }
+
+    private var moreMenu: some View {
+        Menu {
+            if activePlayback != nil {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.22)) { showingEpisodePicker = true }
+                } label: {
+                    Label("选集与线路", systemImage: "list.bullet")
+                }
+            }
+            if canDownloadCurrent {
+                Button(action: downloadCurrent) {
+                    Label("下载当前视频", systemImage: "arrow.down.to.line")
+                }
+            }
+            if !usesVLC {
+                Menu("播放速度") {
+                    ForEach([0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { value in
+                        Button {
+                            setPlaybackRate(value)
+                        } label: {
+                            if abs(playbackRate - value) < 0.001 {
+                                Label(rateText(value), systemImage: "checkmark")
+                            } else {
+                                Text(rateText(value))
+                            }
+                        }
+                    }
+                }
+            }
+            Toggle("播放时跳过广告片段", isOn: $stripMarkedAds)
+            Toggle("下载时跳过广告分片", isOn: $stripAdsOnDownload)
+            Toggle("转换后删除源 TS", isOn: $deleteSourceAfterManualConvert)
+            Divider()
+            Button { setOrientation(.portrait) } label: {
+                Label("竖屏", systemImage: orientationMode == .portrait ? "checkmark" : "iphone")
+            }
+            Button { setOrientation(.landscape) } label: {
+                Label("横屏", systemImage: orientationMode == .landscape ? "checkmark" : "iphone.landscape")
+            }
+            Button { setOrientation(.automatic) } label: {
+                Label("跟随系统旋转", systemImage: orientationMode == .automatic ? "checkmark" : "arrow.triangle.2.circlepath")
+            }
+            Divider()
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { fillScreen.toggle() }
+                scheduleControlsHide()
+            } label: {
+                Label(fillScreen ? "还原画面" : "填充画面",
+                      systemImage: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 21, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("更多")
     }
 
     private func formattedPlaybackTime(_ value: Double) -> String {
@@ -473,170 +511,144 @@ struct HLSPlayerScreen: View {
             : String(format: "%02d:%02d", minutes, remainder)
     }
 
-    private var bottomActions: some View {
-        HStack(spacing: 10) {
-            if activePlayback != nil {
-                Button { showingEpisodePicker = true } label: {
-                    Label("选集", systemImage: "list.bullet")
-                        .font(.system(size: 13, weight: .semibold))
+    private var episodePanel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("选集")
+                        .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .frame(height: 42)
-                        .background(.black.opacity(0.52), in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
-                }
-                .accessibilityLabel("选集和线路")
-            }
-            if canDownloadCurrent {
-                Menu {
-                    Toggle("播放时跳过广告片段", isOn: $stripMarkedAds)
-                    Toggle("下载时跳过广告分片", isOn: $stripAdsOnDownload)
-                    Toggle("手动转换后删除源 TS", isOn: $deleteSourceAfterManualConvert)
-                } label: {
-                    Label(stripMarkedAds ? "去广告已开" : "去广告已关", systemImage: "scissors")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(stripMarkedAds ? .green : .white)
-                        .padding(.horizontal, 11)
-                        .frame(height: 42)
-                        .background(stripMarkedAds ? Color.green.opacity(0.16) : Color.black.opacity(0.52), in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
-                }
-                Button(action: downloadCurrent) {
-                    Label("下载", systemImage: "arrow.down.to.line")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .frame(height: 42)
-                        .background(.black.opacity(0.52), in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
-                }
-                .accessibilityLabel("下载当前视频")
-            }
-        }
-    }
-
-    private var sideControls: some View {
-        VStack(spacing: 12) {
-            Menu {
-                Button { setOrientation(.portrait) } label: {
-                    Label("竖屏", systemImage: orientationMode == .portrait ? "checkmark" : "iphone")
-                }
-                Button { setOrientation(.landscape) } label: {
-                    Label("横屏", systemImage: orientationMode == .landscape ? "checkmark" : "iphone.landscape")
-                }
-                Button { setOrientation(.automatic) } label: {
-                    Label("自动旋转", systemImage: orientationMode == .automatic ? "checkmark" : "arrow.triangle.2.circlepath")
-                }
-            } label: {
-                Image(systemName: orientationMode == .landscape ? "iphone.landscape" : "iphone")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(.black.opacity(0.46), in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.14), lineWidth: 1))
-            }
-            .accessibilityLabel("屏幕方向")
-
-            if !usesVLC {
-                Menu {
-                    ForEach([0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
-                        Button {
-                            setPlaybackRate(rate)
-                        } label: {
-                            if playbackRate == rate {
-                                Label("\(rate, specifier: "%.2g")×", systemImage: "checkmark")
-                            } else {
-                                Text("\(rate, specifier: "%.2g")×")
-                            }
-                        }
+                    if let activePlayback {
+                        Text("\(activePlayback.videoTitle) · \(activePlayback.sourceName)")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.5))
+                            .lineLimit(1)
                     }
-                } label: {
-                    VStack(spacing: 3) {
-                        Image(systemName: "speedometer")
-                            .font(.system(size: 17, weight: .medium))
-                        Text("\(playbackRate, specifier: "%.2g")×")
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    }
-                    .foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(.black.opacity(0.46), in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.14), lineWidth: 1))
                 }
-                .accessibilityLabel("播放速度")
+                Spacer(minLength: 0)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { showingEpisodePicker = false }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(.white.opacity(0.85))
+                        .frame(width: 28, height: 28)
+                        .background(.white.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("收起选集")
             }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 10)
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { fillScreen.toggle() }
-                scheduleControlsHide()
-            } label: {
-                Image(systemName: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                    .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(.white)
-                    .frame(width: 48, height: 48)
-                    .background(.black.opacity(0.46), in: Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.14), lineWidth: 1))
-            }
-            .accessibilityLabel(fillScreen ? "还原画面" : "填充画面")
-        }
-    }
-
-    private var episodePicker: some View {
-        NavigationStack {
-            List {
-                if let activePlayback {
-                    ForEach(activePlayback.playSources) { source in
-                        Section {
-                            ForEach(source.episodes) { episode in
-                                HStack(spacing: 10) {
-                                    Button {
-                                        selectEpisode(source: source, episode: episode)
-                                    } label: {
-                                        HStack(spacing: 9) {
-                                            Image(systemName: source.id == activePlayback.selectedSourceID && episode.id == activePlayback.selectedEpisodeID ? "checkmark.circle.fill" : "play.circle")
-                                                .foregroundStyle(source.id == activePlayback.selectedSourceID && episode.id == activePlayback.selectedEpisodeID ? .blue : .secondary)
-                                            Text(episode.name)
-                                                .foregroundStyle(.primary)
-                                            Spacer(minLength: 4)
-                                        }
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    if Self.isDownloadable(URL(string: episode.url) ?? URL(fileURLWithPath: "/")) {
-                                        Button {
-                                            enqueueTVBoxDownload(episode.url, fileName: "\(activePlayback.videoTitle)_\(episode.name)")
-                                        } label: {
-                                            Image(systemName: "arrow.down.circle")
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .accessibilityLabel("下载\(episode.name)")
-                                    }
+            if let playback = activePlayback, playback.playSources.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(playback.playSources) { source in
+                            let isCurrentSource = source.id == playback.selectedSourceID
+                            Button {
+                                if let first = source.episodes.first {
+                                    selectEpisode(source: source, episode: first)
                                 }
-                            }
-                        } header: {
-                            HStack {
+                            } label: {
                                 Text(source.name)
-                                Spacer()
-                                Button("下载本线路") {
-                                    for episode in source.episodes {
-                                        enqueueTVBoxDownload(episode.url, fileName: "\(activePlayback.videoTitle)_\(episode.name)")
-                                    }
-                                }
-                                .font(.caption)
-                                .disabled(!source.episodes.contains { Self.isDownloadable(URL(string: $0.url) ?? URL(fileURLWithPath: "/")) })
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(isCurrentSource ? Color.black : Color.white)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule().fill(isCurrentSource ? Color.white : Color.white.opacity(0.14))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .padding(.bottom, 10)
+            }
+
+            ScrollView {
+                VStack(spacing: 6) {
+                    if let playback = activePlayback,
+                       let source = playback.playSources.first(where: { $0.id == playback.selectedSourceID }) {
+                        ForEach(source.episodes) { episode in
+                            episodePanelRow(
+                                episode,
+                                sourceName: source.name,
+                                isCurrent: episode.id == playback.selectedEpisodeID
+                            ) {
+                                selectEpisode(source: source, episode: episode)
                             }
                         }
                     }
                 }
-            }
-            .navigationTitle("选集与线路")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { showingEpisodePicker = false }
-                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 16)
             }
         }
+        .frame(width: panelWidth)
+        .frame(maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(.ultraThinMaterial)
+        )
+        .background(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(Color.black.opacity(0.35))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .stroke(.white.opacity(0.10), lineWidth: 0.8)
+        )
+        .environment(\.colorScheme, .dark)
+        .shadow(color: .black.opacity(0.4), radius: 28, x: 0, y: 10)
+        .padding(.trailing, 10)
+        .padding(.top, 50)
+        .padding(.bottom, 44)
+    }
+
+    private func episodePanelRow(
+        _ episode: TVBoxEpisode,
+        sourceName: String,
+        isCurrent: Bool,
+        onTap: @escaping () -> Void
+    ) -> some View {
+        Button(action: onTap) {
+            HStack(spacing: 10) {
+                ZStack {
+                    Circle().fill(isCurrent ? Color.white : Color.white.opacity(0.12))
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(isCurrent ? Color.black : Color.white.opacity(0.8))
+                }
+                .frame(width: 30, height: 30)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(episode.name)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(sourceName)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.5))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(isCurrent ? Color.white.opacity(0.16) : Color.white.opacity(0.05))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(isCurrent ? Color.white.opacity(0.85) : Color.clear, lineWidth: 1.2)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func selectEpisode(source: TVBoxPlaySource, episode: TVBoxEpisode) {
@@ -759,6 +771,7 @@ struct HLSPlayerScreen: View {
         player?.pause()
         playerItemStatus = .unknown
         isBuffering = true
+        playbackInfoText = nil
         let asset: AVURLAsset
         if let activePlayback,
            filteredPlaylistSourceURL == activePlayback.url,
@@ -803,6 +816,7 @@ struct HLSPlayerScreen: View {
                 if observed.status == .readyToPlay {
                     let duration = observed.duration.seconds
                     if duration.isFinite { lastKnownPlaybackDuration = duration }
+                    playbackInfoText = Self.describeVideoTrack(of: observed)
                 }
                 if observed.status == .failed,
                    let filteredPlaylistURL,
@@ -866,6 +880,128 @@ struct HLSPlayerScreen: View {
         }
     }
 
+    // MARK: - 播放控制
+
+    private var windowWidth: CGFloat {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first(where: { $0.activationState == .foregroundActive })?
+            .windows.first(where: { $0.isKeyWindow })?.bounds.width ?? 390
+    }
+
+    private var panelWidth: CGFloat {
+        max(280, min(430, windowWidth * 0.56))
+    }
+
+    private var feedbackBottomInset: CGFloat {
+        controlsVisible && !isLocked ? 132 : 52
+    }
+
+    private func toggleControls() {
+        withAnimation(.easeInOut(duration: 0.18)) { controlsVisible.toggle() }
+        if controlsVisible { scheduleControlsHide() } else { hideControlsTask?.cancel() }
+    }
+
+    private func togglePlayback() {
+        if usesVLC {
+            vlcIsPlaying.toggle()
+        } else if avIsPlaying {
+            player?.pause()
+            avIsPlaying = false
+        } else {
+            player?.play()
+            avIsPlaying = true
+        }
+        scheduleControlsHide()
+    }
+
+    private var currentPosition: Double {
+        if usesVLC { return lastKnownPlaybackPosition }
+        let value = player?.currentTime().seconds ?? lastKnownPlaybackPosition
+        return value.isFinite ? value : lastKnownPlaybackPosition
+    }
+
+    private var currentDuration: Double {
+        if usesVLC { return lastKnownPlaybackDuration }
+        let value = player?.currentItem?.duration.seconds ?? lastKnownPlaybackDuration
+        return value.isFinite ? value : lastKnownPlaybackDuration
+    }
+
+    @discardableResult
+    private func seek(to target: Double) -> Double {
+        let limit = currentDuration
+        let clamped = limit > 0 ? min(max(0, target), limit) : max(0, target)
+        if usesVLC {
+            vlcSeekRequest = clamped
+            lastKnownPlaybackPosition = clamped
+        } else {
+            player?.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            lastKnownPlaybackPosition = clamped
+        }
+        return clamped
+    }
+
+    private func jump(by delta: Double) {
+        let target = seek(to: currentPosition + delta)
+        seekFeedback = "\(delta >= 0 ? "+" : "−")\(formattedPlaybackTime(abs(delta)))  ·  \(formattedPlaybackTime(target))"
+        scheduleControlsHide()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { seekFeedback = nil }
+    }
+
+    private func rateText(_ value: Double) -> String {
+        value == 1 ? "1×" : String(format: "%g×", value)
+    }
+
+    // MARK: - 上一集 / 下一集
+
+    private var currentEpisodeContext: (source: TVBoxPlaySource, index: Int)? {
+        guard let activePlayback,
+              let source = activePlayback.playSources.first(where: { $0.id == activePlayback.selectedSourceID }),
+              let index = source.episodes.firstIndex(where: { $0.id == activePlayback.selectedEpisodeID }) else {
+            return nil
+        }
+        return (source, index)
+    }
+
+    private var canPlayPrev: Bool {
+        guard let context = currentEpisodeContext else { return false }
+        return context.index > 0
+    }
+
+    private var canPlayNext: Bool {
+        guard let context = currentEpisodeContext else { return false }
+        return context.index + 1 < context.source.episodes.count
+    }
+
+    private func playRelativeEpisode(_ offset: Int) {
+        guard let context = currentEpisodeContext else { return }
+        let next = context.index + offset
+        guard context.source.episodes.indices.contains(next) else { return }
+        selectEpisode(source: context.source, episode: context.source.episodes[next])
+    }
+
+    /// 左下角那行 `HEVC 1080p 25FPS 2049kbps`：AVPlayer 拿得到轨道参数才显示。
+    private static func describeVideoTrack(of item: AVPlayerItem) -> String? {
+        guard let track = item.asset.tracks(withMediaType: .video).first else { return nil }
+        var parts: [String] = []
+        if let raw = track.formatDescriptions.first, let description = raw as? CMFormatDescription {
+            let subType = CMFormatDescriptionGetMediaSubType(description)
+            if subType == kCMVideoCodecType_HEVC {
+                parts.append("HEVC")
+            } else if subType == kCMVideoCodecType_H264 {
+                parts.append("H.264")
+            }
+        }
+        let size = track.naturalSize.applying(track.preferredTransform)
+        let height = Int(abs(size.height).rounded())
+        if height > 0 { parts.append("\(height)p") }
+        let fps = track.nominalFrameRate
+        if fps > 0 { parts.append("\(Int(fps.rounded()))FPS") }
+        let kbps = Int(track.estimatedDataRate / 1000)
+        if kbps > 0 { parts.append("\(kbps)kbps") }
+        return parts.isEmpty ? nil : parts.joined(separator: "  ")
+    }
+
     private func setOrientation(_ mode: PlayerOrientationMode) {
         orientationMode = mode
         requestOrientation(mode)
@@ -927,8 +1063,4 @@ struct HLSPlayerScreen: View {
         player?.pause()
         onClose()
     }
-}
-
-private enum PlayerOrientationMode {
-    case portrait, landscape, automatic
 }

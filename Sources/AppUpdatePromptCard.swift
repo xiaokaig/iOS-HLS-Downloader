@@ -14,6 +14,11 @@ struct AppUpdatePromptCard: View {
 
     @State private var appeared = false
 
+    private var trimmedNotes: String? {
+        let value = releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
     var body: some View {
         ZStack {
             Color.black.opacity(0.38)
@@ -36,21 +41,23 @@ struct AppUpdatePromptCard: View {
                     }
                 }
 
-                if !releaseNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    ScrollView {
-                        Text(releaseNotes)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineSpacing(3)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .textSelection(.enabled)
-                            .padding(12)
-                    }
-                    .frame(maxHeight: 172)
-                    .background(
-                        Color(uiColor: .secondarySystemBackground),
-                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    )
+                if let notes = trimmedNotes {
+                    // 不用 ScrollView：内容短的时候它会给出一块和文字高度对不上的空白底，
+                    // 看着像加载失败。直接按内容撑开，超长就截断（完整说明在「检查更新」页）。
+                    Text(verbatim: notes)
+                        .font(.footnote)
+                        .foregroundStyle(.primary.opacity(0.72))
+                        .lineSpacing(4)
+                        .lineLimit(10)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 11)
+                        .background(
+                            Color(uiColor: .secondarySystemBackground),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
                 }
 
                 VStack(spacing: 4) {

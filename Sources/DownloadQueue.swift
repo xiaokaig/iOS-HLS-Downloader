@@ -426,36 +426,70 @@ struct DownloadQueueRow: View {
     let onRetry: () -> Void
     let onRemove: () -> Void
 
+    /// 和「已下载」共用一套外观：分类色图标 + 两行标题 + 状态。
+    private var stateColor: Color {
+        switch item.state {
+        case .completed: return .green
+        case .failed: return .red
+        case .cancelled: return .gray
+        case .paused: return .orange
+        default: return .blue
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Image(systemName: item.state == .completed ? "checkmark.circle.fill" : (item.state == .failed ? "exclamationmark.circle.fill" : "arrow.down.circle"))
-                    .foregroundStyle(item.state == .completed ? .green : (item.state == .failed ? .red : .blue))
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                    Text("\(item.fileCategory.rawValue) · \(item.status)").font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                    if let host = item.sourceURL.host {
-                        Text(host).font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: item.fileCategory.symbol)
+                    .font(.system(size: 19))
+                    .foregroundStyle(item.fileCategory.accent)
+                    .frame(width: 44, height: 44)
+                    .background(
+                        item.fileCategory.accent.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(item.title)
+                        .font(.subheadline.weight(.medium))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    HStack(spacing: 6) {
+                        Text(item.fileCategory.rawValue)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(item.fileCategory.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                item.fileCategory.accent.opacity(0.14),
+                                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            )
+                        Text(item.status)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    if item.state == .downloading || item.state == .paused {
+                        ProgressView(value: item.progress)
+                            .tint(stateColor)
+                        Text(item.progress, format: .percent.precision(.fractionLength(0)))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                 }
-                .contextMenu {
-                    Button {
-                        UIPasteboard.general.string = item.sourceURL.absoluteString
-                    } label: {
-                        Label("复制源地址", systemImage: "link")
-                    }
-                }
-                Spacer()
-                Text(item.state.rawValue).font(.caption2.weight(.medium)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(item.state.rawValue)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(stateColor)
             }
-            if item.state == .downloading || item.state == .paused {
-                ProgressView(value: item.progress)
-                Text(item.progress, format: .percent.precision(.fractionLength(0)))
-                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-            }
+
             if let warning = item.conversionWarning {
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2).foregroundStyle(.orange)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
                     .contextMenu {
                         Button {
                             UIPasteboard.general.string = warning
@@ -464,7 +498,8 @@ struct DownloadQueueRow: View {
                         }
                     }
             }
-            HStack {
+
+            HStack(spacing: 14) {
                 if item.state == .downloading {
                     Button(action: onPause) { Label("暂停", systemImage: "pause.fill") }
                     Button(action: onCancel) { Label("取消", systemImage: "xmark") }.foregroundStyle(.red)
@@ -482,11 +517,25 @@ struct DownloadQueueRow: View {
                 } else {
                     Button(action: onCancel) { Label("取消排队", systemImage: "xmark") }.foregroundStyle(.red)
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
             .font(.caption)
             .buttonStyle(.plain)
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 11)
+        .padding(.horizontal, 12)
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button {
+                UIPasteboard.general.string = item.sourceURL.absoluteString
+            } label: {
+                Label("复制源地址", systemImage: "link")
+            }
+            Button {
+                UIPasteboard.general.string = item.title
+            } label: {
+                Label("复制文件名", systemImage: "doc.on.doc")
+            }
+        }
     }
 }
