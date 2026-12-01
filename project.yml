@@ -33,6 +33,8 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         InternalGitCommit: $(INTERNAL_GIT_COMMIT)
+        # 更新源在构建时注入；不传就是空，App 内「检查更新」自动置灰。
+        UpdateManifestURL: $(UPDATE_MANIFEST_URL)
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
