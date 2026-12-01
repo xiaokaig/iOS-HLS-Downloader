@@ -1627,7 +1627,7 @@ struct BrowserView: UIViewRepresentable {
             } else {
                 // 走控制器正式入口：这样这条重载会登记导航身份，看门狗 / 自动重试 / 失败卡片才跟得上。
                 // webView 已经不是当前在用的那个（切标签过程中）就不动，避免把别的页面刷掉。
-                guard self.webView === webView else {
+                guard self.controller.webView === webView else {
                     AppDiagnostics.shared.log("ADBLOCK", "规则已更新，但页面已换绑，放弃本次刷新（规则下次导航生效）")
                     return
                 }
