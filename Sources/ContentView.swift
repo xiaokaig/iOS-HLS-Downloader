@@ -202,7 +202,7 @@ struct ContentView: View {
     @AppStorage("restoreTabsOnLaunch") private var restoreTabsOnLaunch = true
     @AppStorage("browserCustomHomeURL") private var browserCustomHomeURL = ""
     @AppStorage("browserMenuDownloadOrder") private var browserMenuDownloadOrder = "downloads,files,sniff"
-    @AppStorage("browserMenuBrowseOrder") private var browserMenuBrowseOrder = "history,bookmarks,share,refresh,copy,desktop,strip,zoom"
+    @AppStorage("browserMenuBrowseOrder") private var browserMenuBrowseOrder = "history,bookmarks,share,refresh,copy"
     @AppStorage("alistBaseURL") private var alistBaseURL = ""
     @AppStorage("alistUsername") private var alistUsername = ""
     @AppStorage("alistTargetDirectory") private var alistTargetDirectory = "/"
@@ -938,7 +938,7 @@ struct ContentView: View {
     }
 
     private var browserMenuDownloadDefaults: [String] { ["downloads", "files", "sniff"] }
-    private var browserMenuBrowseDefaults: [String] { ["history", "bookmarks", "share", "refresh", "copy", "desktop", "strip", "zoom"] }
+    private var browserMenuBrowseDefaults: [String] { ["history", "bookmarks", "share", "refresh", "copy"] }
 
     @ViewBuilder
     private func browserMenuRow(_ item: String) -> some View {
@@ -984,20 +984,6 @@ struct ContentView: View {
             menuRow("复制当前网址", "复制到剪贴板", "doc.on.doc") {
                 if let url = currentPageURL { UIPasteboard.general.string = url.absoluteString }
                 showingBrowserMenu = false
-            }
-        case "desktop":
-            Toggle("桌面版网站", isOn: $browserDesktopMode)
-        case "strip":
-            Toggle("桌面版时去除 m. 前缀", isOn: $browserStripMobilePrefix)
-                .disabled(!browserDesktopMode)
-        case "zoom":
-            HStack {
-                Text("网页缩放")
-                Spacer()
-                Button { browserZoomLevel = max(0.5, browserZoomLevel - 0.1); applyBrowserZoom() } label: { Image(systemName: "minus.circle") }
-                Text("\(Int(browserZoomLevel * 100))%").monospacedDigit().frame(minWidth: 48)
-                Button { browserZoomLevel = min(2.0, browserZoomLevel + 0.1); applyBrowserZoom() } label: { Image(systemName: "plus.circle") }
-                Button("重置") { browserZoomLevel = 1; applyBrowserZoom() }.font(.caption)
             }
         default:
             EmptyView()
@@ -1944,6 +1930,25 @@ struct ContentView: View {
                     Text("Google").tag("google")
                     Text("DuckDuckGo").tag("duckduckgo")
                 }
+            }
+            // 这三个开关原来在浏览器菜单里，现在统一收到设置里；绑定还是同一批
+            // @AppStorage，BrowserView 拿到的 props 没变，不存在两套状态。
+            Section {
+                Toggle("桌面版网站", isOn: $browserDesktopMode)
+                Toggle("桌面版时去除 m. 前缀", isOn: $browserStripMobilePrefix)
+                    .disabled(!browserDesktopMode)
+                HStack {
+                    Text("网页缩放")
+                    Spacer()
+                    Button { browserZoomLevel = max(0.5, browserZoomLevel - 0.1); applyBrowserZoom() } label: { Image(systemName: "minus.circle") }
+                    Text("\(Int(browserZoomLevel * 100))%").monospacedDigit().frame(minWidth: 48)
+                    Button { browserZoomLevel = min(2.0, browserZoomLevel + 0.1); applyBrowserZoom() } label: { Image(systemName: "plus.circle") }
+                    Button("重置") { browserZoomLevel = 1; applyBrowserZoom() }.font(.caption)
+                }
+            } header: {
+                Text("页面显示")
+            } footer: {
+                Text("桌面版以电脑版身份请求网页，切换后当前页面会重新加载；网页缩放只作用于浏览页面，设置页与播放器不受影响。")
             }
             Section {
                 Toggle("恢复上次打开的标签页", isOn: $restoreTabsOnLaunch)
