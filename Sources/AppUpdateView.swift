@@ -14,13 +14,6 @@ struct AppUpdateView: View {
                 LabeledContent("Commit", value: BuildIdentity.commit)
                 LabeledContent("系统版本", value: "iOS \(UIDevice.current.systemVersion)")
             }
-            Section {
-                ForEach(DownloadCapabilities.items) { item in
-                    DownloadCapabilityRow(item: item)
-                }
-            } header: {
-                Text("支持格式")
-            }
             Section("最新版本") {
                 if let latest = updateService.latest {
                     LabeledContent("版本", value: latest.version)

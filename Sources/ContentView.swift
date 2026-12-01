@@ -1868,7 +1868,7 @@ struct ContentView: View {
                 LabeledContent("输出位置", value: "App 文稿目录")
             }
             Section {
-                // 数据源在 DownloadCapabilities，和「检查更新」页共用一份。
+                // 支持格式只在这一处展示：检查更新页原来也有一份，已删掉避免两处维护。
                 ForEach(DownloadCapabilities.items) { item in
                     DownloadCapabilityRow(item: item)
                 }
