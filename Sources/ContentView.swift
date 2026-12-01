@@ -806,12 +806,13 @@ struct ContentView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
-            .confirmationDialog(
+            // 用 alert 而不是 confirmationDialog：后者会以气泡锚到长按的手势上，
+            // 在底部工具条触发时箭头会飘到屏幕中间，位置对不上。
+            .alert(
                 tabManager.tabs.count > 1
                     ? "关闭全部 \(tabManager.tabs.count) 个标签页？"
                     : "关闭当前标签页？",
-                isPresented: $showingCloseAllTabsConfirm,
-                titleVisibility: .visible
+                isPresented: $showingCloseAllTabsConfirm
             ) {
                 Button(tabManager.tabs.count > 1 ? "关闭全部" : "关闭", role: .destructive) {
                     tabManager.closeAll()
