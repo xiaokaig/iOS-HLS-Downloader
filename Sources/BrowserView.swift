@@ -1370,19 +1370,39 @@ struct BrowserView: UIViewRepresentable {
             observedHead = null;
           };
 
+          // 用 nodeType / nodeName 判断而不是 instanceof：注入的脚本在页面主世界里跑，
+          // 但遇到跨 realm（别处创建的节点、XML 文档）时 instanceof 会误判成 false，
+          // 一个真 viewport meta 就被跳过、桌面宽度不生效。
           const isViewportMeta = meta =>
-            meta instanceof HTMLMetaElement &&
+            !!meta && meta.nodeType === 1 && meta.nodeName === 'META' &&
             (meta.getAttribute('name') || '').trim().toLowerCase() === 'viewport';
 
           // 放弃所有权前先撤销自己的写入：否则 name 改回来时页面的基准是 width=980，
           // 切回移动模式已无记录可恢复，会一直停在桌面宽度。
-          // 只在「仍连接 + 内容还是最后写入值」时还原，不覆盖站点在此期间自己的修改。
+          // 只在「内容还是最后写入值」时还原，不覆盖站点在此期间自己的修改。
+          // 不要求 meta.isConnected：节点只是被挪了位置（remove + insert 分两次）时，
+          // 回调这一拍看到的可能是「已脱离」，此时照样写回原值，插回去才不会带着 980。
           const dropRecord = meta => {
             const record = records.get(meta);
-            if (record && meta.isConnected && meta.getAttribute('content') === record.lastWritten) {
+            if (record && meta.getAttribute('content') === record.lastWritten) {
+              // original 必然是字符串：processMeta 只登记 content 非 null 的 meta。
               meta.setAttribute('content', record.original);
             }
             records.delete(meta);
+          };
+
+          // 已脱离文档的节点不再影响渲染，记录直接回收。节点若只是被挪位置，
+          // 回调这一拍 isConnected 仍为 true，不会被误删。
+          const dropDetachedRecord = node => {
+            if (!node || (node.nodeType !== 1 && node.nodeType !== 11)) return;
+            if (node.nodeType === 1 && node.nodeName === 'META') {
+              if (records.has(node) && !node.isConnected) dropRecord(node);
+              return;
+            }
+            if (!node.querySelectorAll) return;
+            for (const meta of node.querySelectorAll('meta')) {
+              if (records.has(meta) && !meta.isConnected) dropRecord(meta);
+            }
           };
 
           const restore = () => {
@@ -1390,8 +1410,7 @@ struct BrowserView: UIViewRepresentable {
             for (const [meta, record] of records) {
               if (!meta.isConnected || !isViewportMeta(meta)) continue;
               if (meta.getAttribute('content') === record.lastWritten) {
-                if (record.original === null) meta.removeAttribute('content');
-                else meta.setAttribute('content', record.original);
+                meta.setAttribute('content', record.original);
               }
             }
             records.clear();
@@ -1464,9 +1483,16 @@ struct BrowserView: UIViewRepresentable {
                   // name 被改走时丢弃旧记录，不把 viewport 内容写回非 viewport meta。
                   dropRecord(mutation.target);
                 }
+                if (mutation.type === 'childList') {
+                  // 被移除的 meta 不再影响页面：记录跟着回收，别让 SPA 反复增删后
+                  // 在 records 里留下一串已经脱离文档的节点。
+                  for (const node of mutation.removedNodes) dropDetachedRecord(node);
+                }
               }
               processAll();
             });
+            // 只观察 head：viewport meta 按规范只在该位置生效，WebKit 同样只认 head 里的声明，
+            // 放进 body 的 meta 不会被用于布局，所以不为它扩大观察范围（全文档 subtree 观察的代价更大）。
             headWatcher.observe(nextHead, {
               childList: true,
               subtree: true,
