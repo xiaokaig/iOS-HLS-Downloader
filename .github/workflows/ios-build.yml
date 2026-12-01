@@ -216,18 +216,18 @@ jobs:
           retention-days: 14
           compression-level: 0
 
-      - name: Push IPA to Debian receiver over Cloudflare tunnel
+      - name: Publish IPA
         id: publish
         if: success() && github.ref_name == env.PUBLISH_BRANCH
         timeout-minutes: 10
         env:
-          # 走 CF 隧道（ipa.xiaokaig.top → Debian 本机 ipa-receiver），不再依赖 tailnet 上传。
+          # 走隧道把 IPA 推给接收服务，不再依赖 tailnet 上传。
           IPA_UPLOAD_BASE: ${{ secrets.IPA_UPLOAD_BASE || 'https://ipa.xiaokaig.top' }}
           IPA_UPLOAD_TOKEN: ${{ secrets.IPA_UPLOAD_TOKEN }}
           RELEASE_NOTES_FILE: ${{ runner.temp }}/release-notes.txt
         run: |
           set -euo pipefail
-          echo "STAGE=通过 Cloudflare 隧道推送 IPA 到 Debian 接收服务" >> "$GITHUB_ENV"
+          echo "STAGE=推送 IPA 到接收服务" >> "$GITHUB_ENV"
           python3 scripts/publish_alist.py
 
       - name: Verify published release
@@ -265,7 +265,7 @@ jobs:
           expected_commit = os.environ["GITHUB_SHA"].strip().lower()
           expected_bundle = os.environ["APP_BUNDLE_ID"].strip()
 
-          # The Debian signing service is the only writer of latest.json and the OTA
+          # The receiving service is the only writer of latest.json and the OTA
           # manifest. Its publish response is authoritative, so verification no longer
           # reaches out to AList over the public URL (which was cache-prone and slow).
           if published != "true":
@@ -349,7 +349,7 @@ jobs:
               handle.write("manifest_url=%s\n" % pub_manifest)
           print("verified build=%s version=%s commit=%s" % (pub_build, pub_version, pub_commit))
           PY
-      - name: Send Bark notification
+      - name: Send build notification
         if: always()
         continue-on-error: true
         env:
@@ -366,7 +366,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "${BARK_KEY:-}" ]; then
-            echo "::warning::secret BARK_KEY 为空，跳过 Bark 通知（这就是收不到通知的直接原因）"
+            echo "::warning::secret BARK_KEY 为空，跳过推送通知（这就是收不到通知的直接原因）"
             exit 0
           fi
           NOTES="$(cat "$NOTES_FILE" 2>/dev/null || true)"
@@ -396,8 +396,8 @@ jobs:
             OPEN_URL="$RUN_URL"
           fi
           # 走 POST /push 的 JSON 体：发布成功那条正文带发布说明，塞进 URL 路径太长，
-          # Bark 会直接拒掉或截断 —— 这也是"构建失败（短正文）能收到、发布成功（长正文）收不到"的一个成因。
-          PAYLOAD="$RUNNER_TEMP/bark.json"
+          # 推送服务会直接拒掉或截断 —— 这也是"构建失败（短正文）能收到、发布成功（长正文）收不到"的一个成因。
+          PAYLOAD="$RUNNER_TEMP/notify.json"
           python3 - "$TITLE" "$BODY" "$OPEN_URL" > "$PAYLOAD" <<'PYEOF'
           import json, os, sys
           title, body, url = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -414,28 +414,28 @@ jobs:
           # 通知失败不影响构建结论，但会在日志里标一条 warning。
           BARK_RESP="$RUNNER_TEMP/bark-response.json"
           send_notification() {
-            # 光看 HTTP 码不够：Bark 有时回 200 但 body 里 code 不是 200（密钥失效、设备不存在）。
+            # 光看 HTTP 码不够：推送服务有时回 200 但 body 里 code 不是 200（密钥失效、设备不存在）。
             curl --fail --silent --show-error \
               --connect-timeout 8 --max-time 20 \
-              -o "$BARK_RESP" -w 'Bark HTTP %{http_code}\n' \
+              -o "$BARK_RESP" -w 'Notify HTTP %{http_code}\n' \
               -H 'Content-Type: application/json; charset=utf-8' \
               --data-binary @"$PAYLOAD" \
               "https://api.day.app/push" || return 1
-            echo "Bark body: $(head -c 300 "$BARK_RESP" 2>/dev/null)"
+            echo "Notify body: $(head -c 300 "$BARK_RESP" 2>/dev/null)"
             grep -q '"code":200' "$BARK_RESP"
           }
           delivered=0
           for attempt in 1 2 3; do
             if send_notification; then
               delivered=1
-              echo "Bark 通知已送达（第 $attempt 次）"
+              echo "推送通知已送达（第 $attempt 次）"
               break
             fi
-            echo "Bark 第 $attempt 次未送达，2 秒后重试"
+            echo "推送第 $attempt 次未送达，2 秒后重试"
             sleep 2
           done
           if [ "$delivered" -ne 1 ]; then
-            echo "::warning::Bark 通知三次都未送达，请检查 secret BARK_KEY 与 api.day.app 连通性"
+            echo "::warning::推送通知三次都未送达，请检查 secret BARK_KEY 与服务连通性"
           fi
 
       - name: Clean signing material
