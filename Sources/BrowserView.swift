@@ -357,14 +357,19 @@ final class BrowserController: ObservableObject {
     }
 
     /// - Parameter reusingToken: 看门狗自动重试时传回原来的导航身份，让重试额度不因重新 load 而重置。
-    func load(_ url: URL, reusingToken token: UUID? = nil) {
+    /// - Parameter force: 允许在「同一地址仍在加载」时照样发起导航。
+    ///   只给桌面模式切换用：那时地址没变但必须按新的 UA / 内容模式重发一次主文档，
+    ///   否则页面上正在跑的那条（可能已经卡住）会让切换永远不生效。
+    ///   不额外调用 stopLoading：由 WKWebView 在新导航发起时自行取消旧导航。
+    func load(_ url: URL, reusingToken token: UUID? = nil, force: Bool = false) {
         load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20),
-             reusingToken: token)
+             reusingToken: token,
+             force: force)
     }
 
     /// 带完整请求语义的导航入口：方法、body、请求头、cachePolicy / timeoutInterval 都按原请求发。
     /// m. 前缀改写在改完 host 之后走这里，不会退化成一条新的 GET。
-    func load(_ request: URLRequest, reusingToken token: UUID? = nil) {
+    func load(_ request: URLRequest, reusingToken token: UUID? = nil, force: Bool = false) {
         guard let url = request.url else {
             AppDiagnostics.shared.log("NAV", "请求没有地址，忽略导航请求")
             return
@@ -375,7 +380,7 @@ final class BrowserController: ObservableObject {
         }
 
         let key = Self.navigationKey(url)
-        if isLoading, requestedKey == key {
+        if !force, isLoading, requestedKey == key {
             AppDiagnostics.shared.log("NAV", "忽略重复导航 url=\(AppDiagnostics.safeURL(url))")
             return
         }
@@ -2067,7 +2072,9 @@ struct BrowserView: UIViewRepresentable {
            ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
             let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20)
             DispatchQueue.main.async {
-                controller.load(request)
+                // force：地址没变也要重发。页面可能还卡在上一条加载里（isLoading 为真），
+                // 走普通入口会被「忽略重复导航」挡掉，桌面模式看起来像没生效。
+                controller.load(request, force: true)
             }
         } else if contentRulesInstalled {
             reloadAfterRulesChangedIfIdle(webView)
