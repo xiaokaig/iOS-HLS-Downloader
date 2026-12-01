@@ -1,8 +1,10 @@
 name: iOS Signed Release
 
 on:
+  # 只有发版分支跑构建。main 是快照分支，推上去不该触发签名和发布；
+  # browser-rewrite 是早期重写阶段的分支，也已经停在那边了。
   push:
-    branches: [main, browser-rewrite, fix/ts-remux-build239]
+    branches: [fix/ts-remux-build239]
   workflow_dispatch:
 
 permissions:
