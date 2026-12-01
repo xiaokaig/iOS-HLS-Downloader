@@ -572,9 +572,9 @@ final class BrowserController: ObservableObject {
         }
 
         isColdStarting = false
-        let elapsed = navigationStartedAt.map { String(format: "%.1f 秒", Date().timeIntervalSince($0)) }
+        let elapsed = navigationStartedAt.map { String(format: "%.1f 秒", Date().timeIntervalSince($0)) } ?? "未知"
         stallWatchdog?.cancel()
-        stallWatchdog = nil ?? "未知"
+        stallWatchdog = nil
         let failedURL = (value.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? lastRequestedURL?.absoluteString
         let network = NetworkStatusMonitor.shared.summary
         // 内嵌 frame / 子资源失败时不要弹整页错误、也不要重载主文档，只记一条日志。
