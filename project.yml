@@ -24,7 +24,8 @@ targets:
     info:
       path: Support/Info.plist
       properties:
-        UILaunchScreen: {}
+        UILaunchScreen:
+          UIColorName: LaunchBackground
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UIUserInterfaceStyle: Automatic
