@@ -145,8 +145,9 @@ final class BrowserController: ObservableObject {
     /// 最近一次用户发起/恢复的导航目标：临时导航失败后 WebView 里没有页面，
     /// reload() 会变成空操作，兜底得靠它重新 load。
     private(set) var lastRequestedURL: URL?
-    /// 主文档连接失败后是否已经自动重试过（同一个 URL 只重试一次）。
-    private var autoRetryKey: String?
+    /// 这一条导航链是否已经用掉自动重试额度。看门狗重连和普通网络错误重试共用一个额度：
+    /// 谁先用掉，另一种就不能再重试，一条链自动重试总次数最多一次。
+    private var automaticRetryUsedToken: UUID?
     /// 内容进程终止后是否已经自动重载过（同一个 URL 只重载一次）。
     private var processRecoveryKey: String?
     struct BlockedNavigation: Identifiable {
@@ -164,8 +165,25 @@ final class BrowserController: ObservableObject {
     /// 真机日志里出现过「请求已发出」之后 30 秒一个字节没回来、同时别的站点 0.07 秒就通，
     /// 说明卡死的是一条坏连接，WebKit 自己不会换，等它报错要等到超时。
     private var stallWatchdog: DispatchWorkItem?
-    /// 看门狗是否已经为这个 URL 重试过（同一个 URL 只救一次，避免来回重建连接）。
-    private var stallRetryKey: String?
+    /// 这次等待的截止时刻，只用来在日志里报告剩余预算（重定向时会打出来）。
+    private var stallDeadline: Date?
+    /// 本次导航的身份。用户每发起一次导航换一个，延迟任务只认自己的身份，
+    /// 避免上一条导航的计时在切标签 / 新导航之后误伤当前这一条。
+    private var navigationToken = UUID()
+    /// 看门狗主动 stopLoading 断掉的导航。直接持有 WKNavigation 对象本身，
+    /// 不存 ObjectIdentifier —— 对象释放后标识符会被复用，按它比对可能认错导航。
+    /// 取消回调可能晚于 0.4 秒后的重新 load，所以这条记录不随新导航开始 / 完成而整体清空。
+    private var watchdogAbortedNavigations: [(navigation: WKNavigation, token: UUID, at: Date)] = []
+    /// 没有回调的记录靠存活时间和条数上限兜底，避免字典无限增长。
+    private let watchdogAbortedLifetime: TimeInterval = 30
+    private let watchdogAbortedLimit = 8
+    /// 已经排队、还没执行的自动重试（看门狗 0.4 秒 / 网络错误 1.5 秒）。切走标签时要能撤掉，
+    /// 否则页面在后台还会再发一次请求。ID 用来判断队里那个任务是不是还是当前这一个。
+    private var pendingAutoRetry: DispatchWorkItem?
+    private var pendingAutoRetryID: UUID?
+    /// 我们自己发起的那条导航。didStartProvisionalNavigation 只认它：
+    /// 页面脚本点出去的新导航没有可信的重试目标，给它计时会把用户正在开的新页掐掉换成旧地址。
+    private var watchedNavigation: WKNavigation?
     @Published private(set) var failure: BrowserNavigationFailure?
 
     /// 某个主框架请求是不是用户自己发起的（而不是页面脚本跳转）。
@@ -199,7 +217,19 @@ final class BrowserController: ObservableObject {
         }
     }
 
-    func load(_ url: URL) {
+    /// 开一条新的导航链：换身份、撤旧计时、清掉上一轮的自动重试额度。
+    private func beginNavigationAttempt() {
+        navigationToken = UUID()
+        automaticRetryUsedToken = nil
+        // 不清理 watchdogAbortedNavigations：上一条导航的 -999 可能比新导航还晚到，
+        // 删了就只能把它误记成用户取消。这里只换身份、清额度、撤计时。
+        cancelStallWatchdog()
+        // 用户已经发起了新导航：上一条链排队中的自动重试作废，别让它把新页面顶掉。
+        cancelPendingAutoRetry()
+    }
+
+    /// - Parameter reusingToken: 看门狗自动重试时传回原来的导航身份，让重试额度不因重新 load 而重置。
+    func load(_ url: URL, reusingToken token: UUID? = nil) {
         guard let webView else {
             AppDiagnostics.shared.log("NAV", "WebView 尚未就绪，忽略导航请求")
             return
@@ -217,37 +247,66 @@ final class BrowserController: ObservableObject {
         failure = nil
         isShowingStartPage = false
         navigationStartedAt = Date()
+        if let token {
+            // 看门狗的重试：沿用同一条导航链，重试额度不重置，避免无限重试。
+            cancelStallWatchdog()
+            navigationToken = token
+        } else {
+            beginNavigationAttempt()
+        }
         estimatedProgress = 0.03
         showsNavigationProgress = true
         diagnostic = "阶段：正在加载\n地址：\(url.absoluteString)"
         AppDiagnostics.shared.log("NAV", "用户发起导航 url=\(AppDiagnostics.safeURL(url))")
-        armStallWatchdog(for: url)
-        webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20))
+        // 计时不在这里起：改由 didStartProvisionalNavigation 武装，
+        // WebView / 内容进程的启动耗时不再吃网络预算。
+        watchedNavigation = webView.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20))
         update(webView)
     }
 
+    /// 后退 / 前进的看门狗：
+    /// 历史目标地址只能从 backForwardList 取，取不到就明确不武装（绝不拿 lastRequestedURL 冒充），
+    /// 否则重试会把用户送去一个不是他想去的页面。
     func goBack() {
         guard let webView, webView.canGoBack else { return }
-        requestedKey = nil
-        AppDiagnostics.shared.log("NAV", "用户后退")
-        webView.goBack()
+        let target = webView.backForwardList.backItem?.url
+        requestedKey = target.map(Self.navigationKey)
+        if let target { lastRequestedURL = target }
+        beginNavigationAttempt()
+        AppDiagnostics.shared.log("NAV", "用户后退 url=\(AppDiagnostics.safeURL(target))")
+        watchedNavigation = webView.goBack()
+        if target == nil {
+            // 取不到目标：导航照常执行，但这次不给看门狗，也不留假的 lastRequestedURL 兜底。
+            watchedNavigation = nil
+            AppDiagnostics.shared.log("NAV", "后退目标地址不可用，本次不武装看门狗")
+        }
     }
 
     func goForward() {
         guard let webView, webView.canGoForward else { return }
-        requestedKey = nil
-        AppDiagnostics.shared.log("NAV", "用户前进")
-        webView.goForward()
+        let target = webView.backForwardList.forwardItem?.url
+        requestedKey = target.map(Self.navigationKey)
+        if let target { lastRequestedURL = target }
+        beginNavigationAttempt()
+        AppDiagnostics.shared.log("NAV", "用户前进 url=\(AppDiagnostics.safeURL(target))")
+        watchedNavigation = webView.goForward()
+        if target == nil {
+            watchedNavigation = nil
+            AppDiagnostics.shared.log("NAV", "前进目标地址不可用，本次不武装看门狗")
+        }
     }
 
     func reload() {
         guard let webView else { return }
         if let current = webView.url {
             requestedKey = Self.navigationKey(current)
+            lastRequestedURL = current
             navigationStartedAt = Date()
             failure = nil
+            // 刷新同样由 didStartProvisionalNavigation 起算，不单独补一套计时。
+            beginNavigationAttempt()
             AppDiagnostics.shared.log("NAV", "用户刷新 url=\(AppDiagnostics.safeURL(current))")
-            webView.reload()
+            watchedNavigation = webView.reload()
         } else if let target = lastRequestedURL {
             // 临时导航失败（超时 / 连接不上）时 WebView 里从来没有 commit 过页面，
             // 这时 reload() 是空操作，必须重新发起一次 load 才有反应。
@@ -264,33 +323,79 @@ final class BrowserController: ObservableObject {
         AppDiagnostics.shared.log("NAV", "用户重试 url=\(AppDiagnostics.safeURL(target))")
         requestedKey = nil
         failure = nil
-        // 手动重试也允许再自动重试一次，用户点过说明他在等结果。
-        autoRetryKey = nil
+        // 手动重试也允许再自动重试一次：load() 会开新的一条导航链，额度随之清空。
         load(target)
     }
 
-    /// 网页内容进程被系统回收：以前只打日志，WebView 就永远白着；
-    /// 这里按最近一次目标自动重载一次，同一个 URL 只重载一次，避免死循环。
-    func handleContentProcessTermination(view: WKWebView) {
-        guard let target = view.url ?? lastRequestedURL else { return }
+    /// 网页内容进程被系统回收：按最近一次目标自动重载一次，同一个 URL 只重载一次，避免死循环。
+    /// 两个地址来源都为空时不再静默返回：只有 isShowingStartPage 明确为真才按起始页复位，
+    /// 其余一律给出「恢复失败」，不留一张没有提示的白屏。
+    func handleContentProcessTermination(view: WKWebView, tabURL: String? = nil) {
+        cancelStallWatchdog()
+        let target = view.url ?? lastRequestedURL
+        let tabAddress = (tabURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        AppDiagnostics.shared.log(
+            "WEBKIT",
+            "内容进程终止 isShowingStartPage=\(isShowingStartPage) tab.url=\(tabAddress.isEmpty ? "<空>" : AppDiagnostics.safeURL(URL(string: tabAddress))) lastRequested=\(AppDiagnostics.safeURL(lastRequestedURL)) isLoading=\(isLoading) view.url=\(AppDiagnostics.safeURL(view.url))"
+        )
+        guard let target else {
+            // 没有可恢复的地址：按失败收尾，状态一次清干净。
+            resetAfterContentProcessLoss()
+            if isShowingStartPage {
+                diagnostic = "阶段：起始页（内容进程已回收）"
+                AppDiagnostics.shared.log("WEBKIT", "内容进程终止时停在起始页，复位加载状态，不弹错误卡片")
+            } else {
+                diagnostic = "阶段：网页内容进程终止\n无法确定当前页面，未能自动恢复"
+                failure = BrowserNavigationFailure(
+                    stage: "网页内容进程终止，且没有可恢复的地址",
+                    elapsed: "未知",
+                    code: -1,
+                    domain: "WebKit",
+                    url: tabAddress.isEmpty ? nil : tabAddress
+                )
+                AppDiagnostics.shared.log("WEBKIT", "内容进程终止且无法确认是起始页（tab.url=\(tabAddress.isEmpty ? "<空>" : AppDiagnostics.safeURL(URL(string: tabAddress)))，lastRequested=<nil>），已标记恢复失败")
+            }
+            return
+        }
         let key = Self.navigationKey(target)
         if processRecoveryKey == key {
             AppDiagnostics.shared.log("WEBKIT", "内容进程再次终止，放弃自动重载 url=\(AppDiagnostics.safeURL(target))")
             failure = BrowserNavigationFailure(stage: "网页内容进程终止", elapsed: "未知", code: -1, domain: "WebKit", url: target.absoluteString)
+            resetAfterContentProcessLoss()
             return
         }
         processRecoveryKey = key
         AppDiagnostics.shared.log("WEBKIT", "内容进程终止，0.3 秒后自动重载 url=\(AppDiagnostics.safeURL(target))")
+        // 恢复前先把超时基准与冷启动态归零，避免旧耗时被算进新一次加载。
+        navigationStartedAt = nil
+        isColdStarting = false
+        let token = navigationToken
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self else { return }
+            // 这 0.3 秒里用户已经发了新导航：别把人家刚点的页面顶掉。
+            guard let self, self.navigationToken == token else { return }
             self.requestedKey = nil
             self.load(target)
         }
     }
 
+    /// 内容进程没了之后的状态收尾：加载态、进度、冷启动、耗时基准、看门狗一起归零。
+    /// update() 会按 view.isLoading 重新取值，所以先 update 再强制落定。
+    private func resetAfterContentProcessLoss() {
+        if let webView { update(webView) }
+        isLoading = false
+        estimatedProgress = 0
+        showsNavigationProgress = false
+        isColdStarting = false
+        navigationStartedAt = nil
+        cancelStallWatchdog()
+        automaticRetryUsedToken = nil
+    }
+
     func stopLoading() {
         guard let webView, webView.isLoading else { return }
         AppDiagnostics.shared.log("NAV", "用户停止加载")
+        // 用户主动停止：旧计时和旧重试额度一起作废，别在用户不要了之后再去重连。
+        beginNavigationAttempt()
         webView.stopLoading()
         isLoading = false
         finishProgress()
@@ -394,35 +499,154 @@ final class BrowserController: ObservableObject {
 
     /// 主文档响应头到了：网络这条路是通的，撤掉看门狗。
     func noteMainResponseHead() {
-        stallWatchdog?.cancel()
-        stallWatchdog = nil
+        cancelStallWatchdog()
+        // 身份记录不在这里清：新的导航拿到响应后，旧导航的 -999 仍可能迟到，
+        // 留着才能继续把它认成「看门狗断开」而不是用户取消。
     }
 
-    private func armStallWatchdog(for url: URL) {
+    /// - Parameter keepingDeadline: 切标签暂停排程时为 true：只取消这一轮计时，
+    ///   保留 stallDeadline，切回来按剩余时间续上。
+    private func cancelStallWatchdog(keepingDeadline: Bool = false) {
         stallWatchdog?.cancel()
         stallWatchdog = nil
+        if !keepingDeadline { stallDeadline = nil }
+    }
+
+    /// 看门狗取消记录的有上限清理：按存活时间淘汰，再压一次条数上限。
+    /// 加记录前和匹配取消回调前都要先跑一遍：过期记录不能继续参与「这是看门狗断的」判定，
+    /// 否则一个早就没人管的旧对象会把新的 -999 认成看门狗主动取消。
+    private func pruneWatchdogAbortedNavigations() {
+        guard !watchdogAbortedNavigations.isEmpty else { return }
+        let now = Date()
+        watchdogAbortedNavigations.removeAll { now.timeIntervalSince($0.at) > watchdogAbortedLifetime }
+        trimWatchdogAbortedNavigations()
+    }
+
+    /// 只保留最新的 watchdogAbortedLimit 条。
+    /// append 之后必须再跑一次：已有 8 条时 prune 一个都删不掉，再 append 就成了 9 条。
+    private func trimWatchdogAbortedNavigations() {
+        if watchdogAbortedNavigations.count > watchdogAbortedLimit {
+            watchdogAbortedNavigations.removeFirst(watchdogAbortedNavigations.count - watchdogAbortedLimit)
+        }
+    }
+
+    /// 看门狗要断掉当前这条导航：先登记这个 WKNavigation 对象。
+    /// 取消回调可能晚于 0.4 秒后的重新 load，按对象身份认才不会把它误记成用户取消。
+    private func noteWatchdogAbort() {
+        guard let navigation = watchedNavigation else { return }
+        // 先按存活时间清理再加，免得新记录被旧记录挤掉判定时机。
+        pruneWatchdogAbortedNavigations()
+        watchdogAbortedNavigations.append((navigation, navigationToken, Date()))
+        // 加完再压一次条数：这样「新增后最多 8 条」才真的成立。
+        trimWatchdogAbortedNavigations()
+    }
+
+    /// 排队一个自动重试；同一时间只保留一个，新的会顶掉旧的。
+    /// - Parameter token: 原导航链身份，`load(reusingToken:)` 才不会重置重试额度。
+    private func scheduleAutoRetry(after delay: TimeInterval, url: URL, token: UUID) {
+        cancelPendingAutoRetry()
+        let id = UUID()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            // 取消和开跑都发生在主线程：这里同时挡掉「已取消」和「队里已经换成别人」两种情况。
+            // 已经开跑的任务不可能再被撤，所以取消语义就是「开跑前撤掉」。
+            guard self.pendingAutoRetryID == id, self.navigationToken == token else { return }
+            self.pendingAutoRetry = nil
+            self.pendingAutoRetryID = nil
+            self.requestedKey = nil
+            self.load(url, reusingToken: token)
+        }
+        pendingAutoRetry = work
+        pendingAutoRetryID = id
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// 撤掉还没执行的自动重试；返回是否真的撤掉了一个。
+    @discardableResult
+    private func cancelPendingAutoRetry() -> Bool {
+        guard let work = pendingAutoRetry else { return false }
+        work.cancel()
+        pendingAutoRetry = nil
+        pendingAutoRetryID = nil
+        return true
+    }
+
+    /// 切走标签、拆掉视图时调用：只撤这一轮的排程，保留原截止时间，
+    /// 切回来才能接着用剩下的预算，而不是重新获得完整 8 秒。
+    func suspendNavigationTimers() {
+        cancelStallWatchdog(keepingDeadline: true)
+        // 已经排队、还没执行的自动重试也要撤：切走的页面不该在后台再发一次请求。
+        // 额度不回滚（不动 automaticRetryUsedToken），切回来不会重新拿到重试机会。
+        if cancelPendingAutoRetry() {
+            isLoading = false
+            finishProgress()
+            diagnostic = "阶段：已暂停（切走标签时取消了排队中的自动重试）"
+            AppDiagnostics.shared.log("NAV", "切走标签：取消排队中的自动重试 url=\(AppDiagnostics.safeURL(lastRequestedURL))")
+        }
+    }
+
+    /// 多级重定向：不重新起算，也不另起一条计时——预算仍然是「本次导航 8 秒」，
+    /// 否则一串 302 就能把超时无限推后。这里只把剩余预算打出来，方便对日志。
+    func noteServerRedirect(_ view: WKWebView) {
+        let remaining = stallDeadline.map { String(format: "%.1f", max(0, $0.timeIntervalSinceNow)) } ?? "无"
+        AppDiagnostics.shared.log("NAV", "服务器重定向 url=\(AppDiagnostics.safeURL(view.url)) 看门狗剩余 \(remaining) 秒")
+    }
+
+    /// - Parameter deadline: 续用已有的截止时间（切回标签时传），nil 表示新开一次 8 秒预算。
+    private func armStallWatchdog(for url: URL, token: UUID, deadline: Date? = nil) {
+        cancelStallWatchdog()
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else { return }
         let key = Self.navigationKey(url)
         let work = DispatchWorkItem { [weak self] in
             guard let self, let webView = self.webView else { return }
-            guard self.isLoading, self.requestedKey == key, self.stallRetryKey != key else { return }
-            self.stallRetryKey = key
+            // 身份和地址都要对得上：上一条导航留下的延迟任务不能杀现在这一条。
+            guard self.navigationToken == token, self.isLoading, self.requestedKey == key else { return }
+            self.stallWatchdog = nil
+            self.stallDeadline = nil
+            if self.automaticRetryUsedToken == token {
+                // 这条导航链的自动重试额度已经用掉（不管是看门狗还是网络错误用的）：不再重发。
+                AppDiagnostics.shared.log("NAV", "看门狗：本条导航已用过自动重试，停止等待 url=\(AppDiagnostics.safeURL(url))")
+                self.diagnostic = "阶段：连接超时（已自动重试一次）\n地址：\(url.absoluteString)"
+                self.failure = BrowserNavigationFailure(
+                    stage: "连接超时（已自动重试一次）",
+                    elapsed: "8.0 秒",
+                    code: NSURLErrorTimedOut,
+                    domain: NSURLErrorDomain,
+                    url: url.absoluteString
+                )
+                self.noteWatchdogAbort()
+                webView.stopLoading()
+                self.update(webView)
+                self.isLoading = false
+                self.finishProgress()
+                self.requestedKey = nil
+                return
+            }
+            self.automaticRetryUsedToken = token
             AppDiagnostics.shared.log("NAV", "看门狗：8 秒未收到响应，断开连接重试 url=\(AppDiagnostics.safeURL(url))")
             // 同时用 URLSession 对同一个地址探一次：它自己有独立的连接池，
             // 秒回说明网络是通的、卡的是 WebKit 那边；也卡说明这条路真的不通。
             self.probeReachability(for: url)
+            // 重试目标就用武装时传进来的那次地址：webView.url 这时往往还是上一条已提交的页面
+            // 甚至是 about:blank，拿它当目标会把用户送到错的页面。重定向后的目标另案处理。
+            self.noteWatchdogAbort()
             webView.stopLoading()
             // 稍等一下让 WebKit 真的把连接拆掉，再按原地址重新发起，拿到的是一条新连接。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                guard let self, self.requestedKey == key else { return }
-                // load() 有「同 URL 加载中直接忽略」的去重，这里手动清掉再发，
-                // 否则 stopLoading 还没落地就会把自己的重试吞掉。
-                self.requestedKey = nil
-                self.load(url)
-            }
+            // 排成可取消的任务：这 0.4 秒里用户切走标签就不会在后台重发。
+            // load() 有「同 URL 加载中直接忽略」的去重，scheduleAutoRetry 里已先清掉 requestedKey。
+            self.scheduleAutoRetry(after: 0.4, url: url, token: token)
         }
         stallWatchdog = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: work)
+        if let deadline {
+            // 续用原截止时间：剩余多少就排多少，已经过期就立刻执行超时处理。
+            stallDeadline = deadline
+            let remaining = max(0, deadline.timeIntervalSinceNow)
+            AppDiagnostics.shared.log("NAV", "看门狗：按原截止时间续排，剩余 \(String(format: "%.1f", remaining)) 秒 url=\(AppDiagnostics.safeURL(url))")
+            DispatchQueue.main.asyncAfter(deadline: .now() + remaining, execute: work)
+        } else {
+            stallDeadline = Date().addingTimeInterval(8)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8, execute: work)
+        }
     }
 
     /// 同址探针：只取响应头（Range: bytes=0-0），用来和 WebView 那次导航做对照。
@@ -450,7 +674,7 @@ final class BrowserController: ObservableObject {
         guard !hasPresentedContent else { return }
         hasPresentedContent = true
         failure = nil
-        autoRetryKey = nil
+        automaticRetryUsedToken = nil
         processRecoveryKey = nil
         isColdStarting = false
     }
@@ -475,6 +699,10 @@ final class BrowserController: ObservableObject {
             pendingStartPage = false
             AppDiagnostics.shared.log("NAV", "WebView 已恢复，执行排队的主页请求")
             displayStartPage(in: view)
+        } else if view.isLoading, let target = lastRequestedURL, let deadline = stallDeadline {
+            // 切走的标签又切回来了，而且这条导航还在跑：沿用原截止时间续排，
+            // 剩余多少给多少，不重新获得完整 8 秒。
+            armStallWatchdog(for: target, token: navigationToken, deadline: deadline)
         }
     }
 
@@ -482,6 +710,9 @@ final class BrowserController: ObservableObject {
         view.stopLoading()
         requestedKey = nil
         userInitiatedKey = nil
+        // 回起始页：上一条导航的计时和重试额度一起作废。
+        beginNavigationAttempt()
+        watchedNavigation = nil
         isShowingStartPage = true
         navigationStartedAt = Date()
         estimatedProgress = 0
@@ -511,6 +742,8 @@ final class BrowserController: ObservableObject {
         requestedKey = nil
         userInitiatedKey = nil
         navigationStartedAt = nil
+        beginNavigationAttempt()
+        watchedNavigation = nil
         canGoBack = false
         canGoForward = false
         isLoading = false
@@ -524,6 +757,11 @@ final class BrowserController: ObservableObject {
         webView?.uiDelegate = nil
         webView = nil
         retainedCoordinator = nil
+        cancelStallWatchdog()
+        // 控制器销毁：排好的自动重试和取消记录一起放掉。
+        cancelPendingAutoRetry()
+        // 控制器销毁：这里的记录只用于给迟到的 -999 归类，随视图一起放掉。
+        watchdogAbortedNavigations.removeAll()
     }
 
     static func navigationKey(_ url: URL) -> String {
@@ -548,18 +786,35 @@ final class BrowserController: ObservableObject {
     /// WebKit 真正开始发请求（didStartProvisionalNavigation）。
     /// 「用户点下去 → 这里」的空档就是 WebView / 内容进程的启动成本，单独记一条，
     /// 用来判断预热有没有效果；同时把计时基准挪到这里，后面的 elapsed 才是真实网络耗时。
-    func markProvisionalStart(_ view: WKWebView) {
+    func markProvisionalStart(_ view: WKWebView, navigation: WKNavigation?) {
         if let started = navigationStartedAt {
             let gap = String(format: "%.2f", Date().timeIntervalSince(started))
             AppDiagnostics.shared.log("WEBKIT", "请求已发出 导航启动耗时 \(gap) 秒 url=\(AppDiagnostics.safeURL(view.url))")
         }
         navigationStartedAt = Date()
         recordStage("开始加载", view: view)
+        // 只给自己发起的那条导航计时：预算覆盖「请求已发出 → 主文档响应头」，
+        // 刷新、自动重试走的是同一条路径，不用另补计时。
+        // 页面脚本点出去的导航没有可信的重试目标，不武装，免得救错页。
+        guard let watched = watchedNavigation, let started = navigation, started === watched,
+              let target = lastRequestedURL else { return }
+        armStallWatchdog(for: target, token: navigationToken)
     }
 
-    func recordError(_ error: Error, stage: String, view: WKWebView) {
+    func recordError(_ error: Error, stage: String, view: WKWebView, navigation: WKNavigation? = nil) {
         let value = error as NSError
         if value.domain == NSURLErrorDomain && value.code == NSURLErrorCancelled {
+            // 先淘汰过期记录：超过存活时间的登记不再算「看门狗主动断开」。
+            pruneWatchdogAbortedNavigations()
+            if let navigation,
+               let index = watchdogAbortedNavigations.firstIndex(where: { $0.navigation === navigation }) {
+                // 只删掉这一条记录，别人的取消记录留着。
+                watchdogAbortedNavigations.remove(at: index)
+                // 这条取消是看门狗自己断的：不但不算故障，也不回写任何状态 ——
+                // 这条导航可能已经结束，新导航正在跑，不能让旧回调动它。
+                AppDiagnostics.shared.log("NAV", "导航取消 -999（看门狗主动断开，已按导航对象确认）url=\(AppDiagnostics.safeURL(view.url))")
+                return
+            }
             AppDiagnostics.shared.log("NAV", "导航取消 -999（新导航替代或用户停止），不视为连接故障 url=\(AppDiagnostics.safeURL(view.url))")
             update(view)
             return
@@ -573,8 +828,7 @@ final class BrowserController: ObservableObject {
 
         isColdStarting = false
         let elapsed = navigationStartedAt.map { String(format: "%.1f 秒", Date().timeIntervalSince($0)) } ?? "未知"
-        stallWatchdog?.cancel()
-        stallWatchdog = nil
+        cancelStallWatchdog()
         let failedURL = (value.userInfo[NSURLErrorFailingURLStringErrorKey] as? String) ?? lastRequestedURL?.absoluteString
         let network = NetworkStatusMonitor.shared.summary
         // 内嵌 frame / 子资源失败时不要弹整页错误、也不要重载主文档，只记一条日志。
@@ -590,18 +844,17 @@ final class BrowserController: ObservableObject {
                 NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet].contains(value.code)
         // 主文档连接失败先自动重试一次：这类错误十有八九是那一下网络抖动，
         // 重试一次就能通，不用让用户自己去点刷新。
-        if canRetry, let target = lastRequestedURL, autoRetryKey != Self.navigationKey(target) {
-            autoRetryKey = Self.navigationKey(target)
+        if canRetry, let target = lastRequestedURL, automaticRetryUsedToken != navigationToken {
+            automaticRetryUsedToken = navigationToken
             diagnostic = "阶段：连接失败，正在自动重试\n地址：\(target.absoluteString)"
             requestedKey = nil
             navigationStartedAt = nil
             finishProgress()
             AppDiagnostics.shared.log("NAV", "主文档连接失败 code=\(value.code)（\(network)），1.5 秒后自动重试 url=\(AppDiagnostics.safeURL(target))")
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                guard let self else { return }
-                self.requestedKey = nil
-                self.load(target)
-            }
+            // 沿用同一条导航链：beginNavigationAttempt() 不会执行，automaticRetryUsedToken 保持，
+            // 所以看门狗和网络错误加起来，一条链最多就是一次自动重试。
+            // 排成可取消的任务：这 1.5 秒里用户切走标签就不在后台重发。
+            scheduleAutoRetry(after: 1.5, url: target, token: navigationToken)
             update(view)
             return
         }
@@ -620,11 +873,10 @@ final class BrowserController: ObservableObject {
         requestedKey = nil
         navigationStartedAt = nil
         failure = nil
-        autoRetryKey = nil
+        automaticRetryUsedToken = nil
         processRecoveryKey = nil
-        stallRetryKey = nil
-        stallWatchdog?.cancel()
-        stallWatchdog = nil
+        // 不清 watchdogAbortedNavigations：别的旧导航可能还没回 -999。
+        cancelStallWatchdog()
         diagnostic = "阶段：加载完成\n地址：\(view.url?.absoluteString ?? "未知")"
         finishProgress()
         update(view)
@@ -1053,6 +1305,7 @@ struct BrowserView: UIViewRepresentable {
             existing.onAddressChange = onAddressChange
             existing.onNewTab = onNewTab
             existing.onFileDownload = onFileDownload
+            existing.tabAddress = address
             return existing
         }
         let coordinator = Coordinator(
@@ -1070,6 +1323,7 @@ struct BrowserView: UIViewRepresentable {
         coordinator.isDesktopMode = isDesktopMode
         coordinator.stripMobilePrefix = stripMobilePrefix
         coordinator.zoomLevel = zoomLevel
+        coordinator.tabAddress = address
         controller.retainedCoordinator = coordinator
         return coordinator
     }
@@ -1173,6 +1427,7 @@ struct BrowserView: UIViewRepresentable {
         context.coordinator.onCapture = onCapture
         context.coordinator.onAddressChange = onAddressChange
         context.coordinator.onNewTab = onNewTab
+        context.coordinator.tabAddress = address
         let adBlockToggled = context.coordinator.isAdRedirectBlockingEnabled != isAdRedirectBlockingEnabled
         context.coordinator.isAdRedirectBlockingEnabled = isAdRedirectBlockingEnabled
         context.coordinator.isPopupBlockingEnabled = isPopupBlockingEnabled
@@ -1236,6 +1491,8 @@ struct BrowserView: UIViewRepresentable {
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
         // Keep inactive tab WebViews and their navigation state alive.
+        // 只撤掉这一页的看门狗：切走的标签不该在后台悄悄断开连接再重发请求。
+        coordinator.controller.suspendNavigationTimers()
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
@@ -1255,6 +1512,9 @@ struct BrowserView: UIViewRepresentable {
         var isDesktopMode = false
         var stripMobilePrefix = false
         var zoomLevel: Double = 1
+        /// 标签自己记的地址（地址栏 / 标签列表里那一份），只用于诊断日志：
+        /// WKWebView.url 在起始页空白文档上就是 nil，靠它区分「空白页」和「有页面但地址丢了」。
+        var tabAddress = ""
         /// 元素规则变化后待执行的那次重载，连续的版本变化只保留最后一个。
         var pendingCosmeticReload: DispatchWorkItem?
         /// 上一次因为元素规则变化真正重载页面时间，用来压住连刷。
@@ -1652,12 +1912,12 @@ struct BrowserView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            controller.markProvisionalStart(webView)
+            controller.markProvisionalStart(webView, navigation: navigation)
             controller.update(webView)
         }
 
         func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
-            AppDiagnostics.shared.log("NAV", "服务器重定向 url=\(AppDiagnostics.safeURL(webView.url))")
+            controller.noteServerRedirect(webView)
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -1675,16 +1935,16 @@ struct BrowserView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-            controller.recordError(error, stage: "页面加载失败", view: webView)
+            controller.recordError(error, stage: "页面加载失败", view: webView, navigation: navigation)
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-            controller.recordError(error, stage: "连接阶段失败", view: webView)
+            controller.recordError(error, stage: "连接阶段失败", view: webView, navigation: navigation)
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             AppDiagnostics.shared.log("WEBKIT", "网页内容进程终止 url=\(AppDiagnostics.safeURL(webView.url))")
-            controller.handleContentProcessTermination(view: webView)
+            controller.handleContentProcessTermination(view: webView, tabURL: tabAddress)
         }
     }
 }
