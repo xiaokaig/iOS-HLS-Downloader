@@ -1,7 +1,30 @@
 import SwiftUI
 
+/// 海报地址三种情况：绝对地址直接用；`//host/x.jpg` 补 https；`/upload/x.jpg` 这类相对路径
+/// 要以站点根为基准——拿 api.php 当基准会多拼一截 /api.php/provide/vod/。
+private func tvboxPosterURL(raw: String, site: TVBoxSite) -> URL? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if trimmed.hasPrefix("//") { return URL(string: "https:" + trimmed) }
+    if let absolute = URL(string: trimmed), absolute.scheme != nil { return absolute }
+    guard var components = URLComponents(string: site.api) else { return nil }
+    components.path = "/"
+    components.query = nil
+    guard let root = components.url else { return nil }
+    return URL(string: trimmed, relativeTo: root)?.absoluteURL
+}
+
+/// 聚合搜索的一行结果：同一部片子可能来自不同站点，详情要用它自己的站点去读线路。
+struct TVBoxSearchHit: Identifiable {
+    let site: TVBoxSite
+    let video: TVBoxVideo
+    var id: String { "\(site.id)#\(video.id)" }
+}
+
 struct TVBoxCatalogView: View {
     let site: TVBoxSite
+    /// 聚合搜索要在同一份源里的所有站点之间搜，所以把整份站点表带进来。
+    var allSites: [TVBoxSite] = []
     let onPlay: (TVBoxPlayback) -> Void
 
     @State private var keyword = ""
@@ -14,12 +37,27 @@ struct TVBoxCatalogView: View {
     @State private var errorMessage: String?
     @State private var hasSearched = false
     @State private var page = 1
+    @AppStorage("tvboxAggregateSearch") private var aggregateSearch = false
+    @State private var aggregateHits: [TVBoxSearchHit] = []
+    @State private var aggregateDone = 0
+    @State private var aggregateTotal = 0
     @AppStorage("tvboxHideEmptyCategories") private var hideEmptyCategories = true
     @State private var emptyCategoryIDs: Set<String> = []
     @State private var probeDone = 0
     @State private var probeTotal = 0
 
     private var visibleVideos: [TVBoxVideo] { hasSearched ? searchResults : catalogVideos }
+
+    /// 普通搜索和片单只有一个站点，聚合搜索才需要在行里标出来源。
+    private var visibleHits: [TVBoxSearchHit] {
+        if hasSearched, aggregateSearch { return aggregateHits }
+        return visibleVideos.map { TVBoxSearchHit(site: site, video: $0) }
+    }
+
+    private var searchableSiteCount: Int {
+        let unique = allSites.filter { ($0.type == 0 || $0.type == 1) && $0.searchable }
+        return unique.isEmpty ? 0 : unique.count
+    }
 
     private var displayCategories: [TVBoxCategory] {
         guard hideEmptyCategories else { return categories }
@@ -45,11 +83,33 @@ struct TVBoxCatalogView: View {
                         Button("取消") {
                             hasSearched = false
                             searchResults = []
+                            aggregateHits = []
                             errorMessage = nil
                         }
                         .font(.caption)
                     }
                 }
+                HStack(spacing: 6) {
+                    Image(systemName: "square.stack.3d.up")
+                    Text("聚合搜索")
+                    if hasSearched, isSearching, aggregateTotal > 0 {
+                        Text("\(min(aggregateDone, aggregateTotal))/\(aggregateTotal)")
+                    } else if searchableSiteCount > 0 {
+                        Text("\(searchableSiteCount) 个站点")
+                    }
+                    Spacer()
+                    Toggle("聚合搜索", isOn: $aggregateSearch)
+                        .labelsHidden()
+                        .onChange(of: aggregateSearch) { isOn in
+                            aggregateHits = []
+                            if isOn, hasSearched {
+                                hasSearched = false
+                                searchResults = []
+                            }
+                        }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             }
 
             if !hasSearched {
@@ -106,42 +166,46 @@ struct TVBoxCatalogView: View {
             }
 
             Section(hasSearched ? "搜索结果" : "视频片单") {
-                if (hasSearched && isSearching || !hasSearched && isLoadingCatalog) && visibleVideos.isEmpty {
+                if (hasSearched && isSearching || !hasSearched && isLoadingCatalog) && visibleHits.isEmpty {
                     HStack { Spacer(); ProgressView(hasSearched ? "正在搜索…" : "正在加载片单…"); Spacer() }
-                } else if visibleVideos.isEmpty {
+                } else if visibleHits.isEmpty {
                     VStack(spacing: 8) {
                         Image(systemName: "film").font(.largeTitle).foregroundStyle(.tertiary)
                         Text(hasSearched ? "没有搜索结果" : "暂无片单")
                             .font(.headline)
-                        Text(hasSearched ? "换一个关键词试试。" : "可以切换分类，或使用上方搜索。")
+                        Text(hasSearched
+                             ? (aggregateSearch ? "已搜过 \(aggregateTotal) 个站点，换个关键词试试。" : "换一个关键词试试。")
+                             : "可以切换分类，或使用上方搜索。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 24)
                 } else {
-                    ForEach(visibleVideos) { video in
+                    ForEach(visibleHits) { hit in
                         NavigationLink {
-                            TVBoxVideoDetailView(site: site, video: video, onPlay: onPlay)
+                            TVBoxVideoDetailView(site: hit.site, video: hit.video, onPlay: onPlay)
                         } label: {
-                            videoRow(video)
+                            videoRow(hit.video, siteName: hasSearched && aggregateSearch ? hit.site.name : nil)
                         }
                     }
-                    HStack {
-                        Button("上一页") {
-                            if hasSearched { Task { await search(page: max(1, page - 1)) } }
-                            else { Task { await loadCatalog(categoryID: selectedCategoryID, page: max(1, page - 1)) } }
+                    if !(hasSearched && aggregateSearch) {
+                        HStack {
+                            Button("上一页") {
+                                if hasSearched { Task { await search(page: max(1, page - 1)) } }
+                                else { Task { await loadCatalog(categoryID: selectedCategoryID, page: max(1, page - 1)) } }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(page <= 1 || isSearching || isLoadingCatalog)
+                            Spacer()
+                            Text("第 \(page) 页").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                            Button("下一页") {
+                                if hasSearched { Task { await search(page: page + 1) } }
+                                else { Task { await loadCatalog(categoryID: selectedCategoryID, page: page + 1) } }
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(visibleVideos.count < 10 || isSearching || isLoadingCatalog)
                         }
-                        .buttonStyle(.borderless)
-                        .disabled(page <= 1 || isSearching || isLoadingCatalog)
-                        Spacer()
-                        Text("第 \(page) 页").font(.caption).foregroundStyle(.secondary)
-                        Spacer()
-                        Button("下一页") {
-                            if hasSearched { Task { await search(page: page + 1) } }
-                            else { Task { await loadCatalog(categoryID: selectedCategoryID, page: page + 1) } }
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(visibleVideos.count < 10 || isSearching || isLoadingCatalog)
                     }
                 }
             }
@@ -217,9 +281,9 @@ struct TVBoxCatalogView: View {
     }
 
     @ViewBuilder
-    private func videoRow(_ video: TVBoxVideo) -> some View {
+    private func videoRow(_ video: TVBoxVideo, siteName: String? = nil) -> some View {
         HStack(spacing: 12) {
-            if let url = URL(string: video.imageURL, relativeTo: URL(string: site.api))?.absoluteURL, !video.imageURL.isEmpty {
+            if let url = tvboxPosterURL(raw: video.imageURL, site: site) {
                 AsyncImage(url: url) { image in
                     image.resizable().scaledToFill()
                 } placeholder: {
@@ -238,7 +302,11 @@ struct TVBoxCatalogView: View {
                 if !video.remarks.isEmpty {
                     Text(video.remarks).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
-                Text("查看详情和选集").font(.caption2).foregroundStyle(.tertiary)
+                if let siteName {
+                    Text(siteName).font(.caption2).foregroundStyle(.blue).lineLimit(1)
+                } else {
+                    Text("查看详情和选集").font(.caption2).foregroundStyle(.tertiary)
+                }
             }
             Spacer(minLength: 0)
         }
@@ -249,6 +317,10 @@ struct TVBoxCatalogView: View {
     private func search(page targetPage: Int = 1) async {
         let term = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !term.isEmpty, !isSearching else { return }
+        if aggregateSearch {
+            await aggregateSearchAll(term: term)
+            return
+        }
         isSearching = true
         errorMessage = nil
         hasSearched = true
@@ -259,6 +331,56 @@ struct TVBoxCatalogView: View {
             page = targetPage
         } catch {
             errorMessage = "搜索失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// 并发搜这份源里所有能搜的站点：最多 6 个在飞，出一条追加一条。
+    /// 同名影视按名字去重——同名换源意义不大，几十行一样的反而更难挑。
+    @MainActor
+    private func aggregateSearchAll(term: String) async {
+        var targets: [TVBoxSite] = [site]
+        for candidate in allSites where (candidate.type == 0 || candidate.type == 1) && candidate.searchable {
+            if !targets.contains(where: { $0.api == candidate.api }) {
+                targets.append(candidate)
+            }
+        }
+
+        aggregateHits = []
+        aggregateDone = 0
+        aggregateTotal = targets.count
+        hasSearched = true
+        errorMessage = nil
+        isSearching = true
+        defer { isSearching = false }
+
+        var seenNames: Set<String> = []
+        let perSiteLimit = 20
+        let totalLimit = 200
+
+        await withTaskGroup(of: (TVBoxSite, [TVBoxVideo]).self) { group in
+            var iterator = targets.makeIterator()
+            var inflight = 0
+            while inflight < 6, let next = iterator.next() {
+                group.addTask {
+                    let videos = (try? await TVBoxAPIClient.search(site: next, keyword: term, page: 1)) ?? []
+                    return (next, videos)
+                }
+                inflight += 1
+            }
+            for await (target, videos) in group {
+                aggregateDone += 1
+                for video in videos.prefix(perSiteLimit) where aggregateHits.count < totalLimit {
+                    let key = video.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard !key.isEmpty, seenNames.insert(key).inserted else { continue }
+                    aggregateHits.append(TVBoxSearchHit(site: target, video: video))
+                }
+                if let next = iterator.next(), aggregateHits.count < totalLimit {
+                    group.addTask {
+                        let videos = (try? await TVBoxAPIClient.search(site: next, keyword: term, page: 1)) ?? []
+                        return (next, videos)
+                    }
+                }
+            }
         }
     }
 
@@ -311,10 +433,34 @@ struct TVBoxVideoDetailView: View {
     var body: some View {
         List {
             Section {
-                Text(video.name).font(.headline)
-                if !displayedContent.isEmpty {
-                    Text(displayedContent).font(.subheadline).foregroundStyle(.secondary)
+                HStack(alignment: .top, spacing: 12) {
+                    if let url = posterImageURL {
+                        AsyncImage(url: url) { image in
+                            image.resizable().scaledToFill()
+                        } placeholder: {
+                            RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.12))
+                        }
+                        .frame(width: 78, height: 108)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    } else {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Color.secondary.opacity(0.12))
+                            .frame(width: 78, height: 108)
+                            .overlay(Image(systemName: "film").foregroundStyle(.secondary))
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(video.name).font(.headline)
+                        if !video.remarks.isEmpty {
+                            Text(video.remarks).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if !displayedContent.isEmpty {
+                            Text(displayedContent)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
+                .padding(.vertical, 2)
             }
 
             if isLoading {
@@ -340,38 +486,25 @@ struct TVBoxVideoDetailView: View {
             if let detail {
                 ForEach(detail.playSources) { source in
                     Section(source.name) {
-                        ForEach(source.episodes) { episode in
-                            Button {
-                                guard !isStartingPlayback else { return }
-                                guard let url = URL(string: episode.url),
-                                      ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
-                                    errorMessage = TVBoxSourceError.noPlayableAddress.localizedDescription
-                                    return
+                        // 一集一行在长剧上要往下拖几十屏，改成自适应网格，一行放四五个。
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8)], spacing: 8) {
+                            ForEach(source.episodes) { episode in
+                                Button {
+                                    play(episode: episode, source: source, detail: detail)
+                                } label: {
+                                    Text(episode.name)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                        .foregroundStyle(.primary)
+                                        .frame(maxWidth: .infinity, minHeight: 38)
+                                        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
                                 }
-                                isStartingPlayback = true
-                                errorMessage = nil
-                                onPlay(TVBoxPlayback(
-                                    videoTitle: video.name,
-                                    sourceName: source.name,
-                                    episodeName: episode.name,
-                                    url: url,
-                                    playSources: detail.playSources,
-                                    selectedSourceID: source.id,
-                                    selectedEpisodeID: episode.id
-                                ))
-                                isStartingPlayback = false
-                            } label: {
-                                HStack {
-                                    Image(systemName: "play.circle.fill").foregroundStyle(.blue)
-                                    Text(episode.name).foregroundStyle(.primary)
-                                    Spacer()
-                                    if isStartingPlayback { ProgressView() }
-                                    else { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
-                                }
+                                .buttonStyle(.plain)
+                                .disabled(isStartingPlayback)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(isStartingPlayback)
                         }
+                        .padding(.vertical, 4)
                     }
                 }
             }
@@ -385,8 +518,63 @@ struct TVBoxVideoDetailView: View {
         }
     }
 
+    private var posterImageURL: URL? {
+        let detailPic = detail?.video.imageURL ?? ""
+        let raw = detailPic.isEmpty ? video.imageURL : detailPic
+        return tvboxPosterURL(raw: raw, site: site)
+    }
+
     private var displayedContent: String {
-        detail?.video.content.isEmpty == false ? detail!.video.content : video.content
+        let raw = detail?.video.content.isEmpty == false ? detail!.video.content : video.content
+        return Self.plainText(raw)
+    }
+
+    /// 采集站的简介基本是 HTML 片段（`<p>`、`<br/>`），塞进 Text 会把标签原样显示出来。
+    /// 先把段落标签换成换行，再统一剥标签、解实体，最后压掉空行。
+    private static func plainText(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        var text = raw
+        for broken in ["</p>", "<br/>", "<br />", "<br>", "</div>"] {
+            text = text.replacingOccurrences(of: broken, with: "\n", options: .caseInsensitive)
+        }
+        if let regex = try? NSRegularExpression(pattern: "<[^>]+>", options: []) {
+            text = regex.stringByReplacingMatches(
+                in: text,
+                range: NSRange(text.startIndex..<text.endIndex, in: text),
+                withTemplate: ""
+            )
+        }
+        // &amp; 必须最后解，否则 `&amp;lt;` 会被二次解码成 `<`。
+        let entities = [("&nbsp;", " "), ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&#39;", "'"), ("&middot;", "·"), ("&amp;", "&")]
+        for (entity, replacement) in entities {
+            text = text.replacingOccurrences(of: entity, with: replacement)
+        }
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return lines.joined(separator: "\n")
+    }
+
+    private func play(episode: TVBoxEpisode, source: TVBoxPlaySource, detail: TVBoxVideoDetail) {
+        guard !isStartingPlayback else { return }
+        guard let url = URL(string: episode.url),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
+            errorMessage = TVBoxSourceError.noPlayableAddress.localizedDescription
+            return
+        }
+        isStartingPlayback = true
+        errorMessage = nil
+        onPlay(TVBoxPlayback(
+            videoTitle: video.name,
+            sourceName: source.name,
+            episodeName: episode.name,
+            url: url,
+            playSources: detail.playSources,
+            selectedSourceID: source.id,
+            selectedEpisodeID: episode.id
+        ))
+        isStartingPlayback = false
     }
 
     @MainActor

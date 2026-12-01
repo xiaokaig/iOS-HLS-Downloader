@@ -102,6 +102,11 @@ private struct BrowserShortcutEditor: View {
                     Text("已下载文件").tag("files")
                     Text("书签").tag("bookmarks")
                 }
+                .disabled(shortcut.isTVBox)
+                if shortcut.isTVBox {
+                    Text("TVBox 是内置入口：可以改名，但类型不能改，也不能删除。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if shortcutType == "web" {
                     TextField("网址", text: $url)
                         .textInputAutocapitalization(.never)
@@ -139,9 +144,11 @@ private struct BrowserShortcutEditor: View {
                     .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (shortcutType == "web" && url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
                 ToolbarItem(placement: .bottomBar) {
-                    Button("删除此入口", role: .destructive) {
-                        onDelete(shortcut.id)
-                        dismiss()
+                    if !shortcut.isTVBox {
+                        Button("删除此入口", role: .destructive) {
+                            onDelete(shortcut.id)
+                            dismiss()
+                        }
                     }
                 }
             }
@@ -183,6 +190,7 @@ struct ContentView: View {
     @State private var downloadToast: DownloadToastMessage?
     @State private var showingFiles = false
     @State private var showingTabOverview = false
+    @State private var showingCloseAllTabsConfirm = false
     @State private var tabPreviews: [UUID: UIImage] = [:]
     // 桌面版 / 去 m. 前缀 / 网页缩放都按标签页保存（BrowserTab），不再读全局 @AppStorage。
     // 旧的 browserDesktopMode / browserStripMobilePrefix / browserZoomLevel 键留在 UserDefaults 里不动，也不再读。
@@ -226,6 +234,8 @@ struct ContentView: View {
     @State private var showingBrowsingHistory = false
     @State private var showingBookmarks = false
     @AppStorage("browserHomeShortcuts") private var browserHomeShortcutsData = ""
+    /// 和 TVBoxSourceView 共用同一个键，设置页这里只读，用来显示当前源。
+    @AppStorage("tvboxCurrentSourceAddress") private var tvboxCurrentSourceAddress = ""
     @State private var isEditingHomeShortcuts = false
     @State private var editingHomeShortcut: BrowserShortcut?
     @State private var showingTVBox = false
@@ -727,6 +737,14 @@ struct ContentView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(PressScaleStyle())
+                    // 长按标签图标：一键关掉全部标签，先确认再动手。
+                    .highPriorityGesture(
+                        LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            showingCloseAllTabsConfirm = true
+                        }
+                    )
+                    .accessibilityLabel("标签页，共 \(tabManager.tabs.count) 个，长按可关闭全部")
                     Button {
                         tapFeedback()
                         showingBrowserMenu = true
@@ -754,7 +772,12 @@ struct ContentView: View {
             .sheet(isPresented: $showingBrowserCandidates) { browserCandidatesSheet }
             .sheet(isPresented: $showingBrowsingHistory) { browsingHistorySheet }
             .sheet(isPresented: $showingBookmarks) { browserBookmarksSheet }
-            .sheet(isPresented: $showingDownloads) { downloadsTab }
+            .sheet(isPresented: $showingDownloads) {
+                downloadsTab
+                    // 打开先落在刚好能看见两张卡的高度，想看队列再往上拉。
+                    .presentationDetents([.fraction(0.72), .large])
+                    .presentationDragIndicator(.visible)
+            }
             .alert("下载文件", isPresented: Binding(
                 get: { pendingFileDownload != nil },
                 set: { if !$0 { pendingFileDownload = nil } }
@@ -783,6 +806,22 @@ struct ContentView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+            .confirmationDialog(
+                tabManager.tabs.count > 1
+                    ? "关闭全部 \(tabManager.tabs.count) 个标签页？"
+                    : "关闭当前标签页？",
+                isPresented: $showingCloseAllTabsConfirm,
+                titleVisibility: .visible
+            ) {
+                Button(tabManager.tabs.count > 1 ? "关闭全部" : "关闭", role: .destructive) {
+                    tabManager.closeAll()
+                    tabPreviews.removeAll()
+                    TabPreviewStore.prune(keeping: [tabManager.activeTabID] as Set<UUID>)
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("会保留一个新的空白标签页，已缓存的网页快照一并清空。")
+            }
             .sheet(isPresented: $showingTabOverview) {
                 tabOverviewSheet
                     .presentationDetents([.medium, .large])
@@ -801,7 +840,10 @@ struct ContentView: View {
                     }
                     saveHomeShortcuts(items)
                 } onDelete: { id in
-                    saveHomeShortcuts(homeShortcuts.filter { $0.id != id })
+                    // 内置 TVBox 入口不给删：删掉之后 App 里就再没有别的路进去了。
+                    let remaining = homeShortcuts.filter { $0.id != id }
+                    guard remaining.contains(where: { $0.isTVBox }) else { return }
+                    saveHomeShortcuts(remaining)
                 }
             }
         }
@@ -1533,10 +1575,17 @@ struct ContentView: View {
     }
 
     private var homeShortcuts: [BrowserShortcut] {
-        guard let data = browserHomeShortcutsData.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([BrowserShortcut].self, from: data),
-              !decoded.isEmpty else { return BrowserShortcut.defaults }
-        return decoded
+        var items = BrowserShortcut.defaults
+        if let data = browserHomeShortcutsData.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([BrowserShortcut].self, from: data),
+           !decoded.isEmpty {
+            items = decoded
+        }
+        // 旧版本允许把 TVBox 格删掉，删完就没有任何入口了；这里补回一格。
+        if !items.contains(where: { $0.isTVBox }) {
+            items.insert(BrowserShortcut.defaults[0], at: 0)
+        }
+        return items
     }
 
     private var shortcutSuggestions: [BrowserShortcut] {
@@ -1576,66 +1625,72 @@ struct ContentView: View {
     private var downloadsTab: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
+                VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("添加下载").font(.title2.bold())
-                        Text("粘贴 M3U8 地址解析清晰度，也可以从网页嗅探结果直接加入队列。")
-                            .font(.subheadline).foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("M3U8 解析").font(.headline)
+                            Spacer(minLength: 8)
+                            Text("解析后挑选清晰度").font(.caption2).foregroundStyle(.tertiary)
+                        }
                         HStack(spacing: 8) {
-                            TextField("https://example.com/video.m3u8", text: $directURL, axis: .vertical)
+                            TextField("粘贴 m3u8 地址", text: $directURL, axis: .vertical)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .keyboardType(.URL)
                                 .lineLimit(1...3)
-                                .padding(12)
+                                .padding(.horizontal, 11).padding(.vertical, 9)
                                 .background(Color(uiColor: .secondarySystemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
                             Button {
                                 if let value = UIPasteboard.general.string { directURL = value }
                             } label: {
-                                Image(systemName: "doc.on.clipboard").font(.title3).frame(width: 42, height: 46)
+                                Image(systemName: "doc.on.clipboard").font(.body).frame(width: 40, height: 40)
                             }.buttonStyle(.bordered)
                         }
                         Button(action: parseDirectURL) {
                             if isInspecting { ProgressView().frame(maxWidth: .infinity) }
-                            else { Label("解析 M3U8 地址", systemImage: "text.magnifyingglass").frame(maxWidth: .infinity) }
+                            else { Label("解析", systemImage: "text.magnifyingglass").frame(maxWidth: .infinity) }
                         }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
                         .disabled(directURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isInspecting)
                     }
-                    .padding()
-                    .background(.background, in: RoundedRectangle(cornerRadius: 18))
-                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color(uiColor: .separator).opacity(0.25)))
+                    .padding(14)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(uiColor: .separator).opacity(0.2)))
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("直接下载文件").font(.title3.bold())
-                        Text("输入任意 HTTP/HTTPS 文件直链，无需网页嗅探。支持视频、音频、APK、压缩包和文档。")
-                            .font(.caption).foregroundStyle(.secondary)
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("下载").font(.headline)
+                            Spacer(minLength: 8)
+                            Text("MP4 / MP3 / PDF / ZIP / APK").font(.caption2).foregroundStyle(.tertiary)
+                        }
                         HStack(spacing: 8) {
-                            TextField("粘贴文件下载地址（MP4 / MP3 / PDF / ZIP / APK…）", text: $directFileURL, axis: .vertical)
+                            TextField("粘贴文件直链", text: $directFileURL, axis: .vertical)
                                 .textInputAutocapitalization(.never)
                                 .autocorrectionDisabled()
                                 .keyboardType(.URL)
                                 .lineLimit(1...3)
-                                .padding(12)
+                                .padding(.horizontal, 11).padding(.vertical, 9)
                                 .background(Color(uiColor: .secondarySystemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
                             Button {
                                 if let value = UIPasteboard.general.string { directFileURL = value }
                             } label: {
-                                Image(systemName: "doc.on.clipboard").font(.title3).frame(width: 42, height: 46)
+                                Image(systemName: "doc.on.clipboard").font(.body).frame(width: 40, height: 40)
                             }.buttonStyle(.bordered)
                         }
                         Button(action: startDirectFileURLDownload) {
-                            Label("加入文件下载队列", systemImage: "arrow.down.circle")
+                            Label("下载", systemImage: "arrow.down.circle")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
+                        .controlSize(.regular)
                         .disabled(directFileURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .padding()
-                    .background(.background, in: RoundedRectangle(cornerRadius: 18))
-                    .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color(uiColor: .separator).opacity(0.25)))
+                    .padding(14)
+                    .background(.background, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(uiColor: .separator).opacity(0.2)))
 
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
@@ -1881,6 +1936,15 @@ struct ContentView: View {
                         settingsRow("下载与转封装", "分片 6 路并发 · 输出到 App 文稿目录", "arrow.down.circle")
                     }
                     NavigationLink {
+                        TVBoxSourceView(
+                            downloadQueue: downloadQueue,
+                            onOpenDownloads: { openDownloadsFromSettings() },
+                            onOpenFiles: { openFilesFromSettings() }
+                        )
+                    } label: {
+                        settingsRow("视频源", tvboxSourceSummary, "play.tv")
+                    }
+                    NavigationLink {
                         alistSettingsPage
                     } label: {
                         settingsRow("AList 连接", alistSummary, "icloud.and.arrow.up")
@@ -2024,6 +2088,29 @@ struct ContentView: View {
     /// 由它单独观察这两个单例，进度变化才不会让整个浏览器视图树跟着重算。
     private var adStore: AdBlockStore { AdBlockStore.shared }
     private var adRuleEngine: AdRuleEngine { AdRuleEngine.shared }
+
+    /// 视频源只说「有没有填」，不代表这个源一定能用——能不能解析只有 TVBox 页里那次加载知道。
+    /// 只展示 host，不显示路径和参数。
+    private var tvboxSourceSummary: String {
+        let raw = tvboxCurrentSourceAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "未配置，点按添加源" }
+        if let host = URL(string: raw.contains("://") ? raw : "https://\(raw)")?.host, !host.isEmpty {
+            return "已配置 · \(host)"
+        }
+        return "已配置"
+    }
+
+    /// 设置页本身就是叠在浏览器菜单上的 sheet，里面再开下载 / 文件面板必须先收起它，
+    /// 否则两层 sheet 同时 present 会被系统丢掉。
+    private func openDownloadsFromSettings() {
+        showingBrowserMenu = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showingDownloads = true }
+    }
+
+    private func openFilesFromSettings() {
+        showingBrowserMenu = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showingFiles = true }
+    }
 
     /// 只报「能不能用」，不冒充登录态：本机没存地址就是未配置，存了地址也只说已配置，
     /// 有没有真的连上服务器只能由 alistSettingsPage 里那次「测试连接并保存」说明。
@@ -2719,14 +2806,15 @@ struct ContentView: View {
     /// 快照是 TabPreviewStore 切后台时存的，恢复的标签 id 不变，所以能对上。
     private func loadColdStartSnapshotIfNeeded() {
         let tabID = tabManager.activeTabID
-        guard browserController.isColdStarting, !tabManager.activeTab.url.isEmpty else {
+        guard browserController.isColdStarting else {
             coldStartSnapshot = nil
             coldStartSnapshotTabID = nil
             coldStartSnapshotLoaded = false
             return
         }
-        if coldStartSnapshotTabID == tabID, coldStartSnapshotLoaded { return }
-        coldStartSnapshot = TabPreviewStore.load(for: tabID)
+        // 标签地址还是空的时候不能铺上一张像：那是别的页面，跟正要打开的没关系。
+        let hasRestorableURL = !tabManager.activeTab.url.isEmpty
+        coldStartSnapshot = hasRestorableURL ? TabPreviewStore.load(for: tabID) : nil
         coldStartSnapshotTabID = tabID
         coldStartSnapshotLoaded = true
     }
@@ -3050,7 +3138,7 @@ struct ContentView: View {
                 if let stripped = components.url { targetURL = stripped }
             }
             browserAddress = targetURL.absoluteString
-            browserController.load(targetURL)
+            openAddress(targetURL)
             return
         }
         let query = raw.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? raw
@@ -3063,6 +3151,16 @@ struct ContentView: View {
         }
         if let url = URL(string: prefix + query) {
             browserAddress = url.absoluteString
+            openAddress(url)
+        }
+    }
+
+    /// 地址栏提交时决定用不用占位：空标签页（起始页或者还没呈现出过内容）会先亮占位，
+    /// 已经有内容的页面则直接换，旧页面留到 didCommit 再退，中间不闪白。
+    private func openAddress(_ url: URL) {
+        if browserController.isShowingStartPage || !browserController.hasPresentedContent {
+            browserController.beginColdNavigation(to: url)
+        } else {
             browserController.load(url)
         }
     }

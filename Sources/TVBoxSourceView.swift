@@ -70,28 +70,25 @@ struct TVBoxSourceView: View {
                             if sourceHistory.isEmpty {
                                 Text("暂无源历史")
                             } else {
-                                Section("最近使用") {
+                                Section("历史源") {
+                                    // 一个源只占一条，展开后才是「填入 / 删除」，
+                                    // 免得同一串地址在上面选一次、在下面又删一次。
                                     ForEach(sourceHistory) { entry in
-                                        Button {
-                                            sourceAddress = entry.url
-                                            statusMessage = "已填入历史源地址；点击读取按钮才会切换。"
-                                        } label: {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(entry.title)
-                                                Text(historySubtitle(entry))
-                                                    .font(.caption2)
-                                                    .truncationMode(.middle)
-                                                    .lineLimit(1)
+                                        Menu {
+                                            Button {
+                                                sourceAddress = entry.url
+                                                statusMessage = "已填入历史源地址；点击读取按钮才会切换。"
+                                            } label: {
+                                                Label("填入这个源", systemImage: "arrow.right.circle")
                                             }
-                                        }
-                                    }
-                                }
-                                Section("管理历史") {
-                                    ForEach(sourceHistory) { entry in
-                                        Button(role: .destructive) {
-                                            removeHistoryEntry(entry.id)
+                                            Button(role: .destructive) {
+                                                removeHistoryEntry(entry.id)
+                                            } label: {
+                                                Label("删除", systemImage: "trash")
+                                            }
                                         } label: {
-                                            Label("删除：\(entry.title) · \(addressSummary(entry.url))", systemImage: "trash")
+                                            // Menu 里只会渲染一行，光写域名的话同域名下几个源长得一模一样。
+                                            Text(historyLabel(entry))
                                         }
                                     }
                                 }
@@ -226,7 +223,7 @@ struct TVBoxSourceView: View {
                         }
                         ForEach(supportedSites) { site in
                             NavigationLink {
-                                TVBoxCatalogView(site: site, onPlay: { playback in
+                                TVBoxCatalogView(site: site, allSites: supportedSites, onPlay: { playback in
                                     activeResumePosition = 0
                                     activePlayback = playback
                                     TVBoxPlaybackHistory.shared.record(playback, position: 0, duration: 0)
@@ -368,9 +365,19 @@ struct TVBoxSourceView: View {
         }
     }
 
-    /// 同域名下常有多个源，历史里只显示 scheme 剥离后的 域名/路径，且中间截断，保证末尾文件名可见。
-    private func historySubtitle(_ entry: TVBoxSourceHistoryEntry) -> String {
-        addressSummary(entry.url)
+    /// 同域名下常有多个源（clun.top 下面既有 fun.json 也有 box.json），
+    /// 历史菜单只渲染一行，所以把路径最后一段拼进标题，光看域名是分不出哪个是哪个的。
+    private func historyLabel(_ entry: TVBoxSourceHistoryEntry) -> String {
+        let raw = entry.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: raw) else { return raw }
+        let host = url.host ?? entry.title
+        let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !path.isEmpty else {
+            if let query = url.query, !query.isEmpty { return host + "?" + query }
+            return host
+        }
+        let tail = path.split(separator: "/").last.map(String.init) ?? path
+        return "\(host)/\(tail)"
     }
 
     private func addressSummary(_ raw: String) -> String {
