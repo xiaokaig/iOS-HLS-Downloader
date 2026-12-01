@@ -1672,42 +1672,38 @@ struct ContentView: View {
             List {
                 Section {
                     NavigationLink {
-                        downloadSettingsPage
+                        browsingSettingsPage
                     } label: {
-                        settingsRow("下载与转封装", "分片 6 路并发 · 输出到 App 文稿目录", "arrow.down.circle")
+                        settingsRow("主页与搜索", browsingSummary, "safari")
                     }
                     NavigationLink {
                         sniffingSettingsPage
                     } label: {
                         settingsRow("嗅探与拦截", sniffingSummary, "dot.radiowaves.left.and.right")
                     }
-                } header: {
-                    Text("下载")
-                }
-                Section {
-                    NavigationLink {
-                        browsingSettingsPage
-                    } label: {
-                        settingsRow("主页与搜索", browsingSummary, "safari")
-                    }
                     NavigationLink {
                         adFilterSettingsPage
                     } label: {
-                        settingsRow("广告过滤", adFilterSummary, "shield.lefthalf.filled")
+                        settingsRow("广告拦截", adFilterSummary, "shield.lefthalf.filled")
                     }
                     NavigationLink {
                         BrowserDataView(library: library)
                     } label: {
-                        settingsRow("清除浏览器数据", "Cookie、网站存储、缓存与历史", "trash")
+                        settingsRow("隐私与数据", "Cookie、网站存储、缓存与历史", "trash")
                     }
                 } header: {
                     Text("浏览")
                 }
                 Section {
                     NavigationLink {
+                        downloadSettingsPage
+                    } label: {
+                        settingsRow("下载与转封装", "分片 6 路并发 · 输出到 App 文稿目录", "arrow.down.circle")
+                    }
+                    NavigationLink {
                         alistSettingsPage
                     } label: {
-                        settingsRow("AList 上传", alistSummary, "icloud.and.arrow.up")
+                        settingsRow("AList 连接", alistSummary, "icloud.and.arrow.up")
                     }
                     Button {
                         downloadQueue.requestNotificationPermission()
@@ -1722,14 +1718,13 @@ struct ContentView: View {
                         }
                     }
                 } header: {
-                    Text("服务")
+                    Text("下载")
                 }
                 Section("关于") {
-                    LabeledContent("应用", value: "HLS 下载器")
                     NavigationLink {
                         AppUpdateView()
                     } label: {
-                        Label("检查更新", systemImage: "arrow.down.circle")
+                        settingsRow("检查更新", "当前 \(BuildIdentity.appVersion) (\(BuildIdentity.buildNumber))", "arrow.down.circle")
                     }
                 }
             }
@@ -1810,11 +1805,11 @@ struct ContentView: View {
         }
     }
 
+    /// 广告拦截有自己的设置行，这里不再重复报它的状态，只留嗅探与弹窗两类开关。
     private var sniffingSummary: String {
         [
             hlsSniffingEnabled ? "HLS 嗅探开" : "HLS 嗅探关",
             videoSniffingEnabled ? "普通视频开" : "普通视频关",
-            adRedirectBlockingEnabled ? "广告拦截开" : "广告拦截关",
             popupBlockingEnabled ? "弹窗拦截开" : "弹窗拦截关",
         ].joined(separator: " · ")
     }
@@ -1850,11 +1845,33 @@ struct ContentView: View {
     private var adStore: AdBlockStore { AdBlockStore.shared }
     private var adRuleEngine: AdRuleEngine { AdRuleEngine.shared }
 
+    /// 只报「能不能用」，不冒充登录态：本机没存地址就是未配置，存了地址也只说已配置，
+    /// 有没有真的连上服务器只能由 alistSettingsPage 里那次「测试连接并保存」说明。
+    ///
+    /// 手输的地址常常没有协议头，这里统一补 `http://` 再解析；已经有协议头的只认
+    /// http / https，其它协议（file、ftp 等）一律当未配置，避免把非网页地址说成可用。
+    /// 只展示 host(:port)，不显示账号、密码和路径。
     private var alistSummary: String {
-        let base = alistBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !base.isEmpty else { return "未配置服务器" }
-        let host = URL(string: base)?.host ?? base
-        return "\(host) · \(alistUsername.isEmpty ? "未登录" : alistUsername)"
+        let raw = alistBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return "未配置" }
+
+        let candidate = raw.contains("://") ? raw : "http://\(raw)"
+        guard let url = URL(string: candidate),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return "未配置"
+        }
+
+        // 只有真正不同于该协议的默认端口时才带出来，避免 https://host:443 这种噪音。
+        let defaultPort = scheme == "https" ? 443 : 80
+        if let port = url.port, port != defaultPort {
+            // Foundation 对 IPv6 一般已经去掉方括号，但别赌：已带括号就原样用，避免 [[::1]]。
+            let shownHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+            return "已配置 · \(shownHost):\(port)"
+        }
+        return "已配置 · \(host)"
     }
 
     private var downloadSettingsPage: some View {
@@ -1865,12 +1882,10 @@ struct ContentView: View {
                 LabeledContent("输出位置", value: "App 文稿目录")
             }
             Section {
-                Label("HLS VOD 播放列表", systemImage: "checkmark.circle.fill")
-                Label("AES-128 加密", systemImage: "checkmark.circle.fill")
-                Label("TS 兼容播放（VLC）", systemImage: "checkmark.circle.fill")
-                Label("TS 无损封装 MP4（尽力尝试）", systemImage: "checkmark.circle")
-                Label("直播 / DRM / SAMPLE-AES", systemImage: "xmark.circle")
-                    .foregroundStyle(.secondary)
+                // 数据源在 DownloadCapabilities，和「检查更新」页共用一份。
+                ForEach(DownloadCapabilities.items) { item in
+                    DownloadCapabilityRow(item: item)
+                }
             } header: {
                 Text("支持情况")
             }
@@ -2023,7 +2038,7 @@ struct ContentView: View {
 
     private var alistSettingsPage: some View {
         List {
-            Section("AList 上传") {
+            Section("AList 连接") {
                 TextField("AList 地址，例如 https://alist.example.com", text: $alistBaseURL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -2075,7 +2090,7 @@ struct ContentView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("AList 上传")
+        .navigationTitle("AList 连接")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -2698,7 +2713,7 @@ struct ContentView: View {
         guard !alistBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !alistUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !password.isEmpty else {
-            errorMessage = "请先到设置 → AList 上传，填写服务器地址、账号和密码并测试连接。"
+            errorMessage = "请先到设置 → AList 连接，填写服务器地址、账号和密码并测试连接。"
             return
         }
 

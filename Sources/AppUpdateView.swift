@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @MainActor
 struct AppUpdateView: View {
@@ -10,6 +11,15 @@ struct AppUpdateView: View {
             Section("当前版本") {
                 LabeledContent("版本", value: updateService.currentVersion)
                 LabeledContent("构建号", value: String(updateService.currentBuild))
+                LabeledContent("Commit", value: BuildIdentity.commit)
+                LabeledContent("系统版本", value: "iOS \(UIDevice.current.systemVersion)")
+            }
+            Section {
+                ForEach(DownloadCapabilities.items) { item in
+                    DownloadCapabilityRow(item: item)
+                }
+            } header: {
+                Text("支持格式")
             }
             Section("最新版本") {
                 if let latest = updateService.latest {
