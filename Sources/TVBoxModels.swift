@@ -1,7 +1,7 @@
 import Foundation
 import AVFoundation
 
-struct TVBoxSite: Identifiable, Hashable, Codable {
+struct TVBoxSite: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let name: String
     let api: String
@@ -43,7 +43,7 @@ struct TVBoxCategory: Identifiable, Hashable {
     let name: String
 }
 
-struct TVBoxVideo: Identifiable, Hashable {
+struct TVBoxVideo: Identifiable, Hashable, Sendable {
     let id: String
     let name: String
     let imageURL: String
@@ -219,20 +219,52 @@ enum TVBoxAPIClient {
         let videos: [TVBoxVideo]
     }
 
-    static func catalog(site: TVBoxSite, categoryID: String?, page: Int = 1) async throws -> CatalogResult {
+    /// - Parameter preferRichFields: 探测分类是否为空时关掉，省掉一次「先 videolist 再 detail」的往返。
+    static func catalog(site: TVBoxSite, categoryID: String?, page: Int = 1, preferRichFields: Bool = true) async throws -> CatalogResult {
         guard site.type == 0 || site.type == 1 else { throw TVBoxSourceError.unsupportedSite }
-        var parameters: [(String, String)] = [("ac", "list"), ("pg", String(max(1, page)))]
-        if let categoryID, !categoryID.isEmpty { parameters.append(("t", categoryID)) }
-        let data = try await request(site: site, parameters: parameters)
-        let categories = decodeCategories(data)
+        var pageQuery: [(String, String)] = [("pg", String(max(1, page)))]
+        if let categoryID, !categoryID.isEmpty { pageQuery.append(("t", categoryID)) }
+
+        // 采集站的 ac=list 只回精简字段，没有 vod_pic，列表页会是一排灰块；
+        // 先试 ac=videolist（一般带海报），拿不到再退回 ac=list。
+        if preferRichFields,
+           let rich = try? await request(site: site, parameters: [("ac", "videolist")] + pageQuery),
+           let richVideos = try? decodeVideos(rich), !richVideos.isEmpty {
+            return CatalogResult(
+                categories: decodeCategories(rich),
+                videos: await fillMissingPosters(site: site, videos: richVideos)
+            )
+        }
+
+        let data = try await request(site: site, parameters: [("ac", "list")] + pageQuery)
         let videos = (try? decodeVideos(data)) ?? []
-        return CatalogResult(categories: categories, videos: videos)
+        let resolved = preferRichFields ? await fillMissingPosters(site: site, videos: videos) : videos
+        return CatalogResult(categories: decodeCategories(data), videos: resolved)
+    }
+
+    /// ac=list 不带海报，按 id 批量补一次详情。补不到就保持占位，列表照常显示。
+    private static func fillMissingPosters(site: TVBoxSite, videos: [TVBoxVideo]) async -> [TVBoxVideo] {
+        let missingIDs = videos.filter { $0.imageURL.isEmpty && !$0.id.isEmpty }.prefix(20).map(\.id)
+        guard !missingIDs.isEmpty else { return videos }
+        guard let data = try? await request(site: site, parameters: [("ac", "detail"), ("ids", missingIDs.joined(separator: ","))]),
+              let records = try? decodeRecords(data) else { return videos }
+        var posters: [String: String] = [:]
+        for record in records {
+            let id = string(record, keys: ["vod_id", "id", "video_id"])
+            let pic = string(record, keys: ["vod_pic", "pic", "cover", "image"])
+            if !id.isEmpty, !pic.isEmpty { posters[id] = pic }
+        }
+        guard !posters.isEmpty else { return videos }
+        return videos.map { video in
+            guard video.imageURL.isEmpty, let pic = posters[video.id] else { return video }
+            return TVBoxVideo(id: video.id, name: video.name, imageURL: pic, remarks: video.remarks, content: video.content)
+        }
     }
 
     /// 只判定分类里有没有片单：成功且返回 0 条才算空，网络/解析失败返回 nil 表示“不知道”。
     static func categoryIsEmpty(site: TVBoxSite, categoryID: String) async -> Bool? {
         do {
-            let result = try await catalog(site: site, categoryID: categoryID, page: 1)
+            let result = try await catalog(site: site, categoryID: categoryID, page: 1, preferRichFields: false)
             return result.videos.isEmpty
         } catch {
             return nil

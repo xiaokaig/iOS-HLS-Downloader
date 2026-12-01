@@ -226,6 +226,16 @@ final class BrowserTabManager: ObservableObject {
         persist()
     }
 
+    /// 一键关掉所有标签：全部释放，只留一个新的空白标签，落到起始页。
+    func closeAll() {
+        guard !tabs.isEmpty else { return }
+        for tab in tabs { tab.controller.dispose() }
+        let replacement = BrowserTab(controller: BrowserController())
+        tabs = [replacement]
+        activeTabID = replacement.id
+        persist()
+    }
+
     func closeOthers(keeping id: UUID) {
         for tab in tabs where tab.id != id { tab.controller.dispose() }
         tabs = tabs.filter { $0.id == id }
