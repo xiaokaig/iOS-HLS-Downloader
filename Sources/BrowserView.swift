@@ -1369,7 +1369,16 @@ struct BrowserView: UIViewRepresentable {
             meta instanceof HTMLMetaElement &&
             (meta.getAttribute('name') || '').trim().toLowerCase() === 'viewport';
 
-          const dropRecord = meta => records.delete(meta);
+          // 放弃所有权前先撤销自己的写入：否则 name 改回来时页面的基准是 width=980，
+          // 切回移动模式已无记录可恢复，会一直停在桌面宽度。
+          // 只在「仍连接 + 内容还是最后写入值」时还原，不覆盖站点在此期间自己的修改。
+          const dropRecord = meta => {
+            const record = records.get(meta);
+            if (record && meta.isConnected && meta.getAttribute('content') === record.lastWritten) {
+              meta.setAttribute('content', record.original);
+            }
+            records.delete(meta);
+          };
 
           const restore = () => {
             stopObservers();
@@ -1391,11 +1400,9 @@ struct BrowserView: UIViewRepresentable {
               stopObservers();
               return;
             }
-            const previous = records.get(meta);
-            records.set(meta, {
-              original: previous ? previous.original : original,
-              lastWritten: transformed
-            });
+            // 原始值以「本次写入前的站点值」为准：站点在桌面模式下更新过 viewport 时，
+            // 切回移动模式要恢复到最后一次站点声明，而不是会话开始时的第一版。
+            records.set(meta, { original, lastWritten: transformed });
             meta.setAttribute('content', transformed);
             rewrites += 1;
             if (DISPATCH_RESIZE) window.dispatchEvent(new Event('resize'));
@@ -1414,7 +1421,7 @@ struct BrowserView: UIViewRepresentable {
 
             const next = [];
             let foundDeviceWidth = false;
-            for (const raw of content.split(',')) {
+            for (const raw of content.split(/[;,]/)) {
               const directive = raw.trim();
               if (!directive) continue;
               const pair = directive.split('=');
