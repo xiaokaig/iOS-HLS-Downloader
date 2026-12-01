@@ -184,7 +184,8 @@ struct ContentView: View {
     @AppStorage("browserZoomLevel") private var browserZoomLevel = 1.0
     @AppStorage("hlsSniffingEnabled") private var hlsSniffingEnabled = true
     @AppStorage("hlsDownloadStripMarkedAds") private var hlsDownloadStripMarkedAds = true
-    @AppStorage("hlsDeleteSourceAfterManualConvert") private var deleteSourceAfterManualConvert = false
+    @State private var pendingDeleteSourceURL: URL?
+    @State private var showingDeleteSourcePrompt = false
     @AppStorage("videoSniffingEnabled") private var videoSniffingEnabled = true
     @AppStorage("adRedirectBlockingEnabled") private var adRedirectBlockingEnabled = false
     @AppStorage("popupBlockingEnabled") private var popupBlockingEnabled = false
@@ -1631,6 +1632,22 @@ struct ContentView: View {
             .sheet(item: $sharingFile) { request in
                 FileShareSheet(url: request.url)
             }
+            .confirmationDialog(
+                "已生成 MP4",
+                isPresented: $showingDeleteSourcePrompt,
+                titleVisibility: .visible
+            ) {
+                Button("删除源 TS", role: .destructive) {
+                    if let url = pendingDeleteSourceURL {
+                        try? FileManager.default.removeItem(at: url)
+                        refreshFiles()
+                    }
+                    pendingDeleteSourceURL = nil
+                }
+                Button("保留", role: .cancel) { pendingDeleteSourceURL = nil }
+            } message: {
+                Text("是否删除源文件 \(pendingDeleteSourceURL?.lastPathComponent ?? "TS")？")
+            }
             .alert("重命名文件", isPresented: $showingRename) {
                 TextField("文件名", text: $renameText)
                 Button("保存") { renameSelectedFile() }
@@ -1706,15 +1723,6 @@ struct ContentView: View {
                     }
                 } header: {
                     Text("服务")
-                }
-                Section {
-                    NavigationLink {
-                        diagnosticsSettingsPage
-                    } label: {
-                        settingsRow("运行状态与日志", "诊断日志 · 重建浏览器", "stethoscope")
-                    }
-                } header: {
-                    Text("诊断")
                 }
                 Section("关于") {
                     LabeledContent("应用", value: "HLS 下载器")
@@ -1880,7 +1888,17 @@ struct ContentView: View {
                 Text("嗅探")
             }
             Section {
-                Toggle("广告域名拦截", isOn: $adRedirectBlockingEnabled)
+                // 开关本身只在「去广告」页里留一份，这里给个入口带状态，避免同一个开关摆两处。
+                NavigationLink {
+                    adFilterSettingsPage
+                } label: {
+                    HStack {
+                        Text("广告域名拦截")
+                        Spacer()
+                        Text(adRedirectBlockingEnabled ? "已开启" : "已关闭")
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Toggle("弹窗 / 新窗口拦截", isOn: $popupBlockingEnabled)
             } header: {
                 Text("拦截")
@@ -2894,10 +2912,10 @@ struct ContentView: View {
             let packager = HLSDownloadManager()
             do {
                 _ = try await packager.packageExistingTransportStream(url)
-                if deleteSourceAfterManualConvert {
-                    try? FileManager.default.removeItem(at: url)
-                }
                 refreshFiles()
+                // 转换成功再问一次要不要删源 TS：不同文件情况不一样，别用一个全局开关替用户决定。
+                pendingDeleteSourceURL = url
+                showingDeleteSourcePrompt = true
             } catch {
                 errorMessage = "TS 封装失败：\(error.localizedDescription)"
             }

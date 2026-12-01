@@ -2,6 +2,16 @@ import SwiftUI
 import AVKit
 import UIKit
 import CoreMedia
+import AVFoundation
+import MediaPlayer
+
+/// 手势操作时屏幕中央的实时提示：滑动距离、目标时间、当前亮度/音量。
+private struct PlayerGestureHUD: Equatable {
+    let symbol: String
+    let title: String
+    let detail: String?
+    let progress: Double?
+}
 
 private struct AVPlayerSurface: UIViewRepresentable {
     let player: AVPlayer?
@@ -39,11 +49,16 @@ struct HLSPlayerScreen: View {
     let onClose: () -> Void
 
     @State private var activePlayback: TVBoxPlayback?
+    private enum PlayerPanel { case more, orientation }
+
     @State private var showingEpisodePicker = false
+    @State private var showingMorePanel = false
+    @State private var showingOrientationPanel = false
+    @State private var showRateOptions = false
     @State private var downloadFeedback: String?
     @AppStorage("hlsStripMarkedAds") private var stripMarkedAds = true
     @AppStorage("hlsDownloadStripMarkedAds") private var stripAdsOnDownload = true
-    @AppStorage("hlsDeleteSourceAfterManualConvert") private var deleteSourceAfterManualConvert = false
+    @AppStorage("hlsDeleteSourceAfterDownload") private var deleteSourceAfterDownload = true
 
     init(
         url: URL,
@@ -122,6 +137,16 @@ struct HLSPlayerScreen: View {
     @State private var lastDoubleTapDate = Date.distantPast
     @State private var hideControlsTask: Task<Void, Never>?
     @State private var seekFeedback: String?
+    /// 手势方向：一次拖动只做一件事，避免中途在亮度/音量/进度之间跳。
+    private enum DragAxis { case none, seek, brightness, volume }
+    @State private var dragAxis: DragAxis = .none
+    @State private var seekStartPosition: Double = 0
+    @State private var seekPreviewTarget: Double = 0
+    @State private var brightnessStart: CGFloat = 1
+    @State private var volumeStart: Float = 0
+    @State private var gestureHUD: PlayerGestureHUD?
+    @State private var hudClearTask: Task<Void, Never>?
+    private static var volumeSlider: UISlider?
     @State private var avIsPlaying = true
     @State private var playbackInfoText: String?
 
@@ -187,13 +212,9 @@ struct HLSPlayerScreen: View {
                     }
             )
             .simultaneousGesture(
-                DragGesture(minimumDistance: 28)
-                    .onEnded { value in
-                        guard !isLocked,
-                              abs(value.translation.width) > 55,
-                              abs(value.translation.width) > abs(value.translation.height) * 1.25 else { return }
-                        seekBySwipe(value.translation.width)
-                    }
+                DragGesture(minimumDistance: 12)
+                    .onChanged { value in handlePlayerDrag(value) }
+                    .onEnded { value in finishPlayerDrag(value) }
             )
 
             if isPreparingFilteredPlaylist {
@@ -219,6 +240,10 @@ struct HLSPlayerScreen: View {
                 }
                 .padding(18)
                 .background(.black.opacity(0.48), in: RoundedRectangle(cornerRadius: 14))
+            }
+
+            if let hud = gestureHUD {
+                gestureHUDView(hud)
             }
 
             if let playerErrorMessage {
@@ -308,9 +333,17 @@ struct HLSPlayerScreen: View {
                         .ignoresSafeArea()
                         .onTapGesture {
                             withAnimation(.easeInOut(duration: 0.2)) { showingEpisodePicker = false }
+                            scheduleControlsHide()
                         }
                 )
                 .transition(.opacity)
+            }
+
+            if showingMorePanel {
+                panelOverlay { morePanelContent }
+            }
+            if showingOrientationPanel {
+                panelOverlay { orientationPanelContent }
             }
         }
         .overlay(alignment: .bottom) {
@@ -339,6 +372,7 @@ struct HLSPlayerScreen: View {
             DragGesture(minimumDistance: 18)
                 .onChanged { value in
                     guard !isLocked,
+                          value.startLocation.y < 110,
                           value.translation.height > 0,
                           abs(value.translation.height) > abs(value.translation.width) * 1.2 else { return }
                     dragOffset = min(value.translation.height, 260)
@@ -348,7 +382,7 @@ struct HLSPlayerScreen: View {
                         withAnimation(.interactiveSpring(response: 0.32, dampingFraction: 0.82)) { dragOffset = 0 }
                         return
                     }
-                    let isDownward = value.translation.height > 0 &&
+                    let isDownward = value.startLocation.y < 110 && value.translation.height > 0 &&
                         abs(value.translation.height) > abs(value.translation.width) * 1.2
                     if isDownward && (value.translation.height > 105 || value.predictedEndTranslation.height > 165) {
                         closePlayer()
@@ -443,16 +477,8 @@ struct HLSPlayerScreen: View {
 
     /// 屏幕方向：横屏看片时随时能切回竖屏，不用再翻「更多」菜单。
     private var orientationMenu: some View {
-        Menu {
-            Button { setOrientation(.portrait) } label: {
-                Label("竖屏", systemImage: orientationMode == .portrait ? "checkmark" : "iphone")
-            }
-            Button { setOrientation(.landscape) } label: {
-                Label("横屏", systemImage: orientationMode == .landscape ? "checkmark" : "iphone.landscape")
-            }
-            Button { setOrientation(.automatic) } label: {
-                Label("跟随系统旋转", systemImage: orientationMode == .automatic ? "checkmark" : "arrow.triangle.2.circlepath")
-            }
+        Button {
+            togglePanel(showingOrientationPanel ? nil : .orientation)
         } label: {
             Image(systemName: orientationSymbol)
                 .font(.system(size: 19, weight: .semibold))
@@ -472,45 +498,8 @@ struct HLSPlayerScreen: View {
     }
 
     private var moreMenu: some View {
-        Menu {
-            if activePlayback != nil {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.22)) { showingEpisodePicker = true }
-                } label: {
-                    Label("选集与线路", systemImage: "list.bullet")
-                }
-            }
-            if canDownloadCurrent {
-                Button(action: downloadCurrent) {
-                    Label("下载当前视频", systemImage: "arrow.down.to.line")
-                }
-            }
-            if !usesVLC {
-                Menu("播放速度") {
-                    ForEach([0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { value in
-                        Button {
-                            setPlaybackRate(value)
-                        } label: {
-                            if abs(playbackRate - value) < 0.001 {
-                                Label(rateText(value), systemImage: "checkmark")
-                            } else {
-                                Text(rateText(value))
-                            }
-                        }
-                    }
-                }
-            }
-            Toggle("播放时跳过广告片段", isOn: $stripMarkedAds)
-            Toggle("下载时跳过广告分片", isOn: $stripAdsOnDownload)
-            Toggle("转换后删除源 TS", isOn: $deleteSourceAfterManualConvert)
-            Divider()
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) { fillScreen.toggle() }
-                scheduleControlsHide()
-            } label: {
-                Label(fillScreen ? "还原画面" : "填充画面",
-                      systemImage: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-            }
+        Button {
+            togglePanel(showingMorePanel ? nil : .more)
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 21, weight: .semibold))
@@ -521,14 +510,141 @@ struct HLSPlayerScreen: View {
         .accessibilityLabel("更多")
     }
 
-    private func seekBySwipe(_ translation: CGFloat) {
-        let delta = Double(translation) * 0.25
-        let target = seek(to: currentPosition + delta)
-        let signed = delta >= 0 ? "+" : "−"
-        seekFeedback = "\(signed)\(formattedPlaybackTime(abs(delta)))  ·  \(formattedPlaybackTime(target))"
+    /// 一次拖动只认一个方向：横滑调进度，左半屏竖滑调亮度、右半屏竖滑调音量。
+    private func handlePlayerDrag(_ value: DragGesture.Value) {
+        guard !isLocked else { return }
+        pendingTapTask?.cancel()
+        let dx = value.translation.width
+        let dy = value.translation.height
+
+        if dragAxis == .none {
+            // 顶部 110pt 以内是「下拉关闭播放器」的区域，那一下不抢去调亮度/音量。
+            guard value.startLocation.y >= 110 else { return }
+            guard max(abs(dx), abs(dy)) > 14 else { return }
+            if abs(dx) > abs(dy) * 1.2 {
+                dragAxis = .seek
+                seekStartPosition = currentPosition
+                seekPreviewTarget = currentPosition
+            } else if abs(dy) > abs(dx) * 1.2 {
+                if value.startLocation.x < windowWidth / 2 {
+                    dragAxis = .brightness
+                    brightnessStart = UIScreen.main.brightness
+                } else {
+                    dragAxis = .volume
+                    volumeStart = currentSystemVolume()
+                }
+            }
+            hideControlsTask?.cancel()
+            hudClearTask?.cancel()
+        }
+
+        switch dragAxis {
+        case .seek:
+            let span = max(windowWidth, 1)
+            // 横滑一整屏宽 ≈ ±180 秒，短距离拖动也能精确到 1-2 秒。
+            let offset = Double(dx / span) * 180
+            let total = max(lastKnownPlaybackDuration, 0)
+            var target = seekStartPosition + offset
+            target = max(target, 0)
+            if total > 0 { target = min(target, total) }
+            seekPreviewTarget = target
+            let moved = abs(target - seekStartPosition)
+            let signed = target >= seekStartPosition ? "+" : "−"
+            gestureHUD = PlayerGestureHUD(
+                symbol: target >= seekStartPosition ? "goforward" : "gobackward",
+                title: "\(signed)\(formattedPlaybackTime(moved))",
+                detail: "\(formattedPlaybackTime(seekStartPosition)) → \(formattedPlaybackTime(target))",
+                progress: total > 0 ? target / total : nil
+            )
+        case .brightness:
+            let next = min(max(brightnessStart - dy / 260, 0.02), 1)
+            UIScreen.main.brightness = next
+            gestureHUD = PlayerGestureHUD(
+                symbol: "sun.max.fill",
+                title: "亮度 \(Int((next * 100).rounded()))%",
+                detail: nil,
+                progress: Double(next)
+            )
+        case .volume:
+            let next = min(max(volumeStart - Float(dy / 260), 0), 1)
+            applySystemVolume(next)
+            gestureHUD = PlayerGestureHUD(
+                symbol: next <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill",
+                title: "音量 \(Int((next * 100).rounded()))%",
+                detail: nil,
+                progress: Double(next)
+            )
+        case .none:
+            break
+        }
+    }
+
+    private func finishPlayerDrag(_ value: DragGesture.Value) {
+        let axis = dragAxis
+        dragAxis = .none
+        defer { scheduleHUDClear() }
+        guard axis == .seek else { return }
+        // 松手才真正跳转，拖动过程只更新提示，避免反复 seek 造成卡顿。
+        _ = seek(to: seekPreviewTarget)
         withAnimation(.easeInOut(duration: 0.18)) { controlsVisible = true }
         scheduleControlsHide()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { seekFeedback = nil }
+    }
+
+    private func scheduleHUDClear() {
+        hudClearTask?.cancel()
+        hudClearTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.2)) { gestureHUD = nil }
+        }
+    }
+
+    private func currentSystemVolume() -> Float {
+        AVAudioSession.sharedInstance().outputVolume
+    }
+
+    /// 系统音量没有公开写接口，这里借 MPVolumeView 内部的 slider 来设，和实体音量键效果一致。
+    private func applySystemVolume(_ value: Float) {
+        if Self.volumeSlider == nil {
+            let volumeView = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 40, height: 40))
+            volumeView.showsRouteButton = false
+            if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+               let window = scene.windows.first(where: \.isKeyWindow) ?? scene.windows.first {
+                window.addSubview(volumeView)
+            }
+            Self.volumeSlider = volumeView.subviews.compactMap { $0 as? UISlider }.first
+        }
+        Self.volumeSlider?.value = min(max(value, 0), 1)
+    }
+
+    private func gestureHUDView(_ hud: PlayerGestureHUD) -> some View {
+        VStack(spacing: 7) {
+            HStack(spacing: 8) {
+                Image(systemName: hud.symbol).font(.system(size: 15, weight: .semibold))
+                Text(hud.title).font(.headline.monospacedDigit())
+            }
+            .foregroundStyle(.white)
+            if let detail = hud.detail {
+                Text(detail)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.white.opacity(0.75))
+            }
+            if let progress = hud.progress {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule().fill(Color.white.opacity(0.22))
+                        Capsule()
+                            .fill(Color.white)
+                            .frame(width: max(2, geo.size.width * CGFloat(min(max(progress, 0), 1))))
+                    }
+                }
+                .frame(width: 150, height: 3)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 14)
+        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
+        .transition(.opacity)
     }
 
     private func formattedPlaybackTime(_ value: Double) -> String {
@@ -559,6 +675,7 @@ struct HLSPlayerScreen: View {
                 Spacer(minLength: 0)
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) { showingEpisodePicker = false }
+                    scheduleControlsHide()
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 12, weight: .bold))
@@ -929,8 +1046,171 @@ struct HLSPlayerScreen: View {
     }
 
     private func toggleControls() {
+        // 面板开着时，单击先收面板，控制层保持不动。
+        if showingMorePanel || showingOrientationPanel {
+            closePanels()
+            return
+        }
         withAnimation(.easeInOut(duration: 0.18)) { controlsVisible.toggle() }
         if controlsVisible { scheduleControlsHide() } else { hideControlsTask?.cancel() }
+    }
+
+    private func togglePanel(_ panel: PlayerPanel?) {
+        hideControlsTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            controlsVisible = true
+            showingMorePanel = panel == .more
+            showingOrientationPanel = panel == .orientation
+            if panel != .more { showRateOptions = false }
+        }
+        // 面板全关回去了才恢复自动隐藏
+        if panel == nil { scheduleControlsHide() }
+    }
+
+    private func closePanels() {
+        withAnimation(.easeInOut(duration: 0.18)) {
+            showingMorePanel = false
+            showingOrientationPanel = false
+            showRateOptions = false
+        }
+        scheduleControlsHide()
+    }
+
+    private func panelOverlay<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            content()
+                .padding(.top, 66)
+                .padding(.trailing, 14)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .background(
+            Color.black.opacity(0.28)
+                .ignoresSafeArea()
+                .onTapGesture { closePanels() }
+        )
+        .transition(.opacity)
+    }
+
+    private func popupRow(_ title: String, _ symbol: String, checked: Bool = false, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol).font(.system(size: 15)).frame(width: 22, alignment: .center)
+                Text(title).font(.subheadline)
+                Spacer(minLength: 8)
+                if checked {
+                    Image(systemName: "checkmark").font(.caption.weight(.semibold))
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .frame(height: 42)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func popupToggle(_ title: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            Text(title).font(.subheadline).foregroundStyle(.white)
+        }
+        .toggleStyle(.switch)
+        .tint(.blue)
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+    }
+
+    private var panelBackground: some View {
+        RoundedRectangle(cornerRadius: 18)
+            .fill(.ultraThinMaterial)
+            .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.white.opacity(0.10), lineWidth: 0.5))
+    }
+
+    private var orientationPanelContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("屏幕方向")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.55))
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 4)
+            popupRow("竖屏", "iphone", checked: orientationMode == .portrait) {
+                setOrientation(.portrait)
+                closePanels()
+            }
+            popupRow("横屏", "iphone.landscape", checked: orientationMode == .landscape) {
+                setOrientation(.landscape)
+                closePanels()
+            }
+            popupRow("跟随系统旋转", "arrow.triangle.2.circlepath", checked: orientationMode == .automatic) {
+                setOrientation(.automatic)
+                closePanels()
+            }
+        }
+        .padding(.bottom, 6)
+        .frame(width: min(260, windowWidth - 60))
+        .background(panelBackground)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private var morePanelContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if activePlayback != nil {
+                popupRow("选集与线路", "list.bullet") {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showingMorePanel = false
+                        showingEpisodePicker = true
+                    }
+                }
+            }
+            if canDownloadCurrent {
+                popupRow("下载当前视频", "arrow.down.to.line") {
+                    downloadCurrent()
+                    closePanels()
+                }
+            }
+            if !usesVLC {
+                popupRow("播放速度 · \(rateText(playbackRate))", "speedometer") {
+                    withAnimation(.easeInOut(duration: 0.18)) { showRateOptions.toggle() }
+                }
+                if showRateOptions {
+                    HStack(spacing: 6) {
+                        ForEach([0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { value in
+                            Button {
+                                setPlaybackRate(value)
+                                withAnimation(.easeInOut(duration: 0.18)) { showRateOptions = false }
+                            } label: {
+                                Text(rateText(value))
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(abs(playbackRate - value) < 0.001 ? .black : .white)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 28)
+                                    .background(
+                                        abs(playbackRate - value) < 0.001 ? Color.white : Color.white.opacity(0.14),
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 6)
+                }
+            }
+            Divider().overlay(Color.white.opacity(0.12))
+            popupToggle("播放时跳过广告片段", isOn: $stripMarkedAds)
+            popupToggle("下载时跳过广告分片", isOn: $stripAdsOnDownload)
+            popupToggle("下载后删除源 TS（转 MP4 成功时）", isOn: $deleteSourceAfterDownload)
+            Divider().overlay(Color.white.opacity(0.12))
+            popupRow(fillScreen ? "还原画面" : "填充画面",
+                     fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right") {
+                withAnimation(.easeInOut(duration: 0.2)) { fillScreen.toggle() }
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(width: min(300, windowWidth - 60))
+        .background(panelBackground)
+        .environment(\.colorScheme, .dark)
     }
 
     private func togglePlayback() {
@@ -1057,6 +1337,8 @@ struct HLSPlayerScreen: View {
 
     private func scheduleControlsHide() {
         hideControlsTask?.cancel()
+        // 面板（更多 / 方向 / 选集）还开着就不该自己消失：用户打开二级菜单说明他要操作。
+        guard !showingMorePanel, !showingOrientationPanel, !showingEpisodePicker, !isLocked else { return }
         hideControlsTask = Task {
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             guard !Task.isCancelled else { return }

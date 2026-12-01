@@ -296,10 +296,16 @@ final class HLSDownloadManager: ObservableObject {
         }
         outputURL = finalURL
         preserveDestination = true
-        // 转封装成功就把中间产物 TS 清掉，只留 MP4；失败才保留 TS 供重试。
+        // 转封装成功后是否保留中间产物 TS，交给「下载后删除源 TS」这个开关决定（默认删除）。
+        // 以前是无条件删，用户想留一份原始 TS 就没机会。
         if finalURL != destination, finalURL.pathExtension.lowercased() == "mp4",
            destination.pathExtension.lowercased() == "ts" {
-            try? FileManager.default.removeItem(at: destination)
+            let deleteSource = UserDefaults.standard.object(forKey: "hlsDeleteSourceAfterDownload") as? Bool ?? true
+            if deleteSource {
+                try? FileManager.default.removeItem(at: destination)
+            } else {
+                await AppDiagnostics.shared.log("HLSRemux", "转封装完成，按设置保留源 TS：\(destination.lastPathComponent)")
+            }
         }
         try? FileManager.default.removeItem(at: taskDirectory)
         let adSummary = stripMarkedAds && markedAdCount > 0 ? "（已跳过 \(markedAdCount) 个广告分片）" : ""
