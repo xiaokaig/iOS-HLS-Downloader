@@ -65,11 +65,12 @@ enum HLSPlaybackAdFilter {
                     if carryDiscontinuity, hasEmittedSegment, !pendingSegmentTags.contains("#EXT-X-DISCONTINUITY") {
                         output.append("#EXT-X-DISCONTINUITY")
                     }
-                    if hasEmittedSegment {
-                        output.append(contentsOf: pendingSegmentTags)
-                    } else {
-                        output.append(contentsOf: pendingSegmentTags.filter { $0 != "#EXT-X-DISCONTINUITY" })
-                    }
+                    // KEY 行里也是相对 URI。过滤后的列表落在沙盒里，原样带过去会被解析成
+                    // file:///... 的密钥地址，AVPlayer 拉不到 key 就一直卡在 unknown。
+                    let emittedTags = hasEmittedSegment
+                        ? pendingSegmentTags
+                        : pendingSegmentTags.filter { $0 != "#EXT-X-DISCONTINUITY" }
+                    output.append(contentsOf: emittedTags.map { rewriteURIAttributes(in: $0, relativeTo: playlistURL) })
                     output.append(absoluteURL.absoluteString)
                     carryDiscontinuity = false
                     hasEmittedSegment = true
