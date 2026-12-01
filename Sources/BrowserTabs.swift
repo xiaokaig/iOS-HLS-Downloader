@@ -13,10 +13,15 @@ struct BrowserTab: Identifiable {
     /// 入口在地址栏左侧的网站工具面板，不再从全局设置里读。
     var desktopMode: Bool
     var stripMobilePrefix: Bool
+    /// 网页缩放同样按标签保存：面板是「本页」的，缩放跟着本页走才说得通。
+    var zoomLevel: Double
+    /// 网页控制台（eruda）：手动打开才注入，按标签记住，站内跳转后依然生效。
+    var showConsole: Bool
 
     init(id: UUID = UUID(), url: String = "", title: String = "起始页",
          controller: BrowserController, openedAsLinkTarget: Bool = false,
-         desktopMode: Bool = false, stripMobilePrefix: Bool = false) {
+         desktopMode: Bool = false, stripMobilePrefix: Bool = false,
+         zoomLevel: Double = 1.0, showConsole: Bool = false) {
         self.id = id
         self.url = url
         self.title = title
@@ -24,6 +29,8 @@ struct BrowserTab: Identifiable {
         self.openedAsLinkTarget = openedAsLinkTarget
         self.desktopMode = desktopMode
         self.stripMobilePrefix = stripMobilePrefix
+        self.zoomLevel = zoomLevel
+        self.showConsole = showConsole
     }
 }
 
@@ -33,13 +40,15 @@ private struct SavedBrowserTab: Codable {
     var title: String
     var desktopMode: Bool
     var stripMobilePrefix: Bool
+    var zoomLevel: Double
+    var showConsole: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case id, url, title, desktopMode, stripMobilePrefix
+        case id, url, title, desktopMode, stripMobilePrefix, zoomLevel, showConsole
     }
 
-    /// 自定义解码：老版本存下来的 browserTabs.v1 没有这两个键，
-    /// 缺键时按 false 补齐，别让整份标签列表因为解码失败被丢掉。
+    /// 自定义解码：老版本存下来的 browserTabs.v1 没有这些键，
+    /// 缺键时按默认值补齐，别让整份标签列表因为解码失败被丢掉。
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(UUID.self, forKey: .id)
@@ -47,9 +56,14 @@ private struct SavedBrowserTab: Codable {
         title = try container.decode(String.self, forKey: .title)
         desktopMode = try container.decodeIfPresent(Bool.self, forKey: .desktopMode) ?? false
         stripMobilePrefix = try container.decodeIfPresent(Bool.self, forKey: .stripMobilePrefix) ?? false
+        // 老存档没有 zoomLevel：用旧全局键的值兜底，升级后页面不会突然跳回 100%。
+        zoomLevel = try container.decodeIfPresent(Double.self, forKey: .zoomLevel)
+            ?? (UserDefaults.standard.object(forKey: "browserZoomLevel") as? Double)
+            ?? 1.0
+        showConsole = try container.decodeIfPresent(Bool.self, forKey: .showConsole) ?? false
     }
 
-    /// 编码保持常规写法：两个字段都写进去，新数据才能原样读回。
+    /// 编码保持常规写法：字段都写进去，新数据才能原样读回。
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id)
@@ -57,14 +71,18 @@ private struct SavedBrowserTab: Codable {
         try container.encode(title, forKey: .title)
         try container.encode(desktopMode, forKey: .desktopMode)
         try container.encode(stripMobilePrefix, forKey: .stripMobilePrefix)
+        try container.encode(zoomLevel, forKey: .zoomLevel)
+        try container.encode(showConsole, forKey: .showConsole)
     }
 
-    init(id: UUID, url: String, title: String, desktopMode: Bool, stripMobilePrefix: Bool) {
+    init(id: UUID, url: String, title: String, desktopMode: Bool, stripMobilePrefix: Bool, zoomLevel: Double, showConsole: Bool) {
         self.id = id
         self.url = url
         self.title = title
         self.desktopMode = desktopMode
         self.stripMobilePrefix = stripMobilePrefix
+        self.zoomLevel = zoomLevel
+        self.showConsole = showConsole
     }
 }
 
@@ -102,7 +120,8 @@ final class BrowserTabManager: ObservableObject {
                     controller.beginColdNavigation(to: url)
                 }
                 return BrowserTab(id: item.id, url: item.url, title: item.title, controller: controller,
-                                  desktopMode: item.desktopMode, stripMobilePrefix: item.stripMobilePrefix)
+                                  desktopMode: item.desktopMode, stripMobilePrefix: item.stripMobilePrefix,
+                                  zoomLevel: item.zoomLevel, showConsole: item.showConsole)
             }
             tabs = restoredTabs
             let requested = (UserDefaults.standard.string(forKey: activeKey)).flatMap(UUID.init(uuidString:))
@@ -176,6 +195,23 @@ final class BrowserTabManager: ObservableObject {
         persist()
     }
 
+    /// 改某个标签的网页缩放：范围与设置页原来的 50%–200% 保持一致，按 10% 一档。
+    func setZoom(tabID id: UUID, zoomLevel: Double) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let clamped = min(2.0, max(0.5, zoomLevel))
+        guard tabs[index].zoomLevel != clamped else { return }
+        tabs[index].zoomLevel = clamped
+        persist()
+    }
+
+    /// 开关某个标签的网页控制台（eruda）。关掉时页面里的悬浮球由 BrowserView 负责销毁。
+    func setConsole(tabID id: UUID, enabled: Bool) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        guard tabs[index].showConsole != enabled else { return }
+        tabs[index].showConsole = enabled
+        persist()
+    }
+
     func close(_ id: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         tabs[index].controller.dispose()
@@ -207,7 +243,8 @@ final class BrowserTabManager: ObservableObject {
     private func persist() {
         let values = tabs.map {
             SavedBrowserTab(id: $0.id, url: $0.url, title: $0.title,
-                            desktopMode: $0.desktopMode, stripMobilePrefix: $0.stripMobilePrefix)
+                            desktopMode: $0.desktopMode, stripMobilePrefix: $0.stripMobilePrefix,
+                            zoomLevel: $0.zoomLevel, showConsole: $0.showConsole)
         }
         if let data = try? JSONEncoder().encode(values) {
             UserDefaults.standard.set(data, forKey: storageKey)

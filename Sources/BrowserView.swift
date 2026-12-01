@@ -1284,10 +1284,29 @@ struct BrowserView: UIViewRepresentable {
     let isDesktopMode: Bool
     let stripMobilePrefix: Bool
     let zoomLevel: Double
+    /// 网页控制台（eruda）：只在工具箱里手动打开的标签上注入，默认关。
+    let showConsole: Bool
 
     /// 桌面版的 UA：光靠它不够（很多站点按 viewport 排版），还要配合
     /// 导航回调里给的 preferredContentMode。写成常量避免三处各写一份。
     private static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+
+    /// eruda 直接打进 App，不走 CDN：多数站点的 CSP 会拦掉外部脚本，而且控制台会在静默中不出现。
+    private static let erudaSource: String = {
+        guard let url = Bundle.main.url(forResource: "eruda", withExtension: "js"),
+              let text = try? String(contentsOf: url, encoding: .utf8) else {
+            AppDiagnostics.shared.log("CONSOLE", "eruda.js 未打进 App，网页控制台不可用")
+            return ""
+        }
+        return text
+    }()
+
+    /// 源码 + 一次初始化。__erudaBooted 保证同一文档里只 init 一次；
+    /// 关闭时那条销毁脚本会把它清掉，下次打开还能重新初始化。
+    private static let erudaBootstrap: String = erudaSource + "\n;(function(){if(!window.eruda||window.__erudaBooted)return;window.__erudaBooted=true;window.eruda.init({useShadowDom:true,tool:['console','elements','network','resources','info','settings']});})();"
+
+    /// 关闭控制台：移除悬浮球，并清掉幂等标记。
+    private static let erudaTeardown = ";(function(){try{if(window.eruda&&window.eruda.destroy)window.eruda.destroy();}catch(e){}window.__erudaBooted=false;})();"
 
     private static let dplayerLayoutScript = """
     (() => {
@@ -1777,6 +1796,7 @@ struct BrowserView: UIViewRepresentable {
         in contentController: WKUserContentController,
         coordinator: Coordinator,
         desktopMode: Bool,
+        showConsole: Bool,
         cosmeticForce: Bool = false
     ) {
         contentController.removeAllUserScripts()
@@ -1794,6 +1814,15 @@ struct BrowserView: UIViewRepresentable {
             injectionTime: .atDocumentStart,
             forMainFrameOnly: true
         ))
+        // 网页控制台只在开关打开的标签上注入；documentEnd 才拿得到完整的 DOM。
+        // 只注主框架：eruda 在 iframe 里跑会把悬浮球塞进小窗，反而碍事。
+        if showConsole {
+            contentController.addUserScript(WKUserScript(
+                source: Self.erudaBootstrap,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true
+            ))
+        }
 
         coordinator.appliedCosmeticVersion = -1
         if coordinator.isAdRedirectBlockingEnabled {
@@ -1974,7 +2003,8 @@ struct BrowserView: UIViewRepresentable {
             installUserScripts(
                 in: contentController,
                 coordinator: context.coordinator,
-                desktopMode: isDesktopMode
+                desktopMode: isDesktopMode,
+                showConsole: showConsole
             )
             installContentRules(in: contentController, coordinator: context.coordinator)
             context.coordinator.webView = existing
@@ -1986,6 +2016,7 @@ struct BrowserView: UIViewRepresentable {
             in: contentController,
             coordinator: context.coordinator,
             desktopMode: isDesktopMode,
+            showConsole: showConsole,
             cosmeticForce: true
         )
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "hls")
@@ -2064,20 +2095,32 @@ struct BrowserView: UIViewRepresentable {
             context.coordinator.zoomLevel = zoomLevel
             webView.evaluateJavaScript("document.documentElement.style.zoom = '\(zoomLevel)'", completionHandler: nil)
         }
+        let consoleChanged = context.coordinator.isConsoleEnabled != showConsole
+        if consoleChanged {
+            context.coordinator.isConsoleEnabled = showConsole
+            // 不等下一次导航，当前页立刻生效：开→注入 eruda 并初始化，关→销毁悬浮球。
+            // 幂等标记在脚本里，重复注入不会叠出第二个控制台。
+            webView.evaluateJavaScript(showConsole ? Self.erudaBootstrap : Self.erudaTeardown, completionHandler: nil)
+            AppDiagnostics.shared.log(
+                "CONSOLE",
+                "网页控制台 \(showConsole ? "开启" : "关闭") url=\(AppDiagnostics.safeURL(webView.url))"
+            )
+        }
         if controller.webView !== webView {
             controller.webViewDidAttach(webView)
             context.coordinator.webView = webView
         }
 
         let needsScriptRebuild = desktopModeChanged || sniffingChanged || videoSniffingChanged ||
-            cosmeticRulesChanged || adBlockToggled
+            cosmeticRulesChanged || adBlockToggled || consoleChanged
         if needsScriptRebuild {
             context.coordinator.isSniffingEnabled = isSniffingEnabled
             context.coordinator.isVideoSniffingEnabled = isVideoSniffingEnabled
             installUserScripts(
                 in: webView.configuration.userContentController,
                 coordinator: context.coordinator,
-                desktopMode: isDesktopMode
+                desktopMode: isDesktopMode,
+                showConsole: showConsole
             )
             AppDiagnostics.shared.log(
                 "SNIFF",
@@ -2135,6 +2178,8 @@ struct BrowserView: UIViewRepresentable {
         var isDesktopMode = false
         var stripMobilePrefix = false
         var zoomLevel: Double = 1
+        /// 网页控制台是否已在这个标签上生效：只在值真正变化时注入 / 销毁，避免每轮刷新都跑一遍。
+        var isConsoleEnabled = false
         /// 标签自己记的地址（地址栏 / 标签列表里那一份），只用于诊断日志：
         /// WKWebView.url 在起始页空白文档上就是 nil，靠它区分「空白页」和「有页面但地址丢了」。
         var tabAddress = ""
