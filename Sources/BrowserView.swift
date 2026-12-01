@@ -2349,6 +2349,7 @@ struct BrowserView: UIViewRepresentable {
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            viewportDiagnosticGeneration += 1
             controller.markProvisionalStart(webView, navigation: navigation)
             controller.update(webView)
         }
@@ -2365,9 +2366,74 @@ struct BrowserView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             controller.navigationFinished(webView, navigation: navigation)
+            logViewportDiagnostics(webView, url: webView.url)
             webView.evaluateJavaScript("document.documentElement.style.zoom = '\(zoomLevel)'", completionHandler: nil)
             if let url = webView.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
                 onAddressChange(url.absoluteString)
+            }
+        }
+
+        /// 仅供 [VIEWPORT] 诊断使用：每次主框架开始新导航就 +1，
+        /// 用来丢弃同一 WebView、同一 URL 连续刷新时残留的过期 JS 回调。
+        /// 不接入导航身份判断、重试、看门狗或任何业务逻辑。
+        private var viewportDiagnosticGeneration = 0
+
+        /// 只读诊断：主文档加载完成后回读网页运行环境，原始数据交给人看，不在代码里下结论。
+        /// 不改任何导航状态；异步回调里用「实例 + webViewID + URL」三重校验，防止串到别的标签页或新页面。
+        private func logViewportDiagnostics(_ webView: WKWebView, url: URL?) {
+            guard let url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+            let expectedURL = url
+            let expectedWebViewID = controller.webViewID
+            let expectedGeneration = viewportDiagnosticGeneration
+            let desktopMode = isDesktopMode
+            let defaultConfigMode = webView.configuration.defaultWebpagePreferences.preferredContentMode
+            let defaultConfigModeText = (defaultConfigMode == .desktop) ? "desktop" : "recommended"
+            let js = """
+            JSON.stringify({
+              userAgent: navigator.userAgent,
+              innerWidth: window.innerWidth,
+              clientWidth: document.documentElement.clientWidth,
+              screenWidth: screen.width,
+              visualViewportWidth: window.visualViewport ? window.visualViewport.width : null,
+              devicePixelRatio: window.devicePixelRatio,
+              viewportMeta: (document.querySelector('meta[name="viewport"]') || {}).content || null
+            })
+            """
+            webView.evaluateJavaScript(js) { [weak self, weak webView] result, error in
+                guard let self, let webView else { return }
+                // 回调到达时页面可能已经换标签、换 WebView 或跳走：任一不符就丢弃，不写正文。
+                guard self.controller.webView === webView,
+                      self.controller.webViewID == expectedWebViewID,
+                      webView.url == expectedURL else {
+                    AppDiagnostics.shared.log(
+                        "VIEWPORT",
+                        "结果作废：页面已换绑或已跳转 url=\(AppDiagnostics.safeURL(expectedURL))",
+                        deduplicateFor: 0
+                    )
+                    return
+                }
+                guard self.viewportDiagnosticGeneration == expectedGeneration else {
+                    AppDiagnostics.shared.log(
+                        "VIEWPORT",
+                        "结果作废：同一页面已开始新的导航 url=\(AppDiagnostics.safeURL(expectedURL))",
+                        deduplicateFor: 0
+                    )
+                    return
+                }
+                if let error {
+                    AppDiagnostics.shared.log(
+                        "VIEWPORT",
+                        "读取失败 url=\(AppDiagnostics.safeURL(expectedURL)) desktopMode=\(desktopMode) error=\(error.localizedDescription)",
+                        deduplicateFor: 0
+                    )
+                    return
+                }
+                let payload = (result as? String) ?? "<无法序列化>"
+                AppDiagnostics.shared.log(
+                    "VIEWPORT",
+                    "url=\(AppDiagnostics.safeURL(expectedURL)) desktopMode=\(desktopMode) defaultConfigMode=\(defaultConfigModeText) payload=\(payload)",
+                    deduplicateFor: 0
+                )
             }
         }
 
