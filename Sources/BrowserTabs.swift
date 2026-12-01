@@ -9,14 +9,21 @@ struct BrowserTab: Identifiable {
     /// 这个标签是点网页里的 target=_blank 链接临时开出来的：
     /// 如果那次导航结果是文件（zip/ipa），确认下载后可以把这个「载着下载的标签」直接关掉。
     var openedAsLinkTarget: Bool
+    /// 这个标签的显示状态：只影响自己，切换 / 新建标签互不干扰。
+    /// 入口在地址栏左侧的网站工具面板，不再从全局设置里读。
+    var desktopMode: Bool
+    var stripMobilePrefix: Bool
 
     init(id: UUID = UUID(), url: String = "", title: String = "起始页",
-         controller: BrowserController, openedAsLinkTarget: Bool = false) {
+         controller: BrowserController, openedAsLinkTarget: Bool = false,
+         desktopMode: Bool = false, stripMobilePrefix: Bool = false) {
         self.id = id
         self.url = url
         self.title = title
         self.controller = controller
         self.openedAsLinkTarget = openedAsLinkTarget
+        self.desktopMode = desktopMode
+        self.stripMobilePrefix = stripMobilePrefix
     }
 }
 
@@ -24,6 +31,41 @@ private struct SavedBrowserTab: Codable {
     var id: UUID
     var url: String
     var title: String
+    var desktopMode: Bool
+    var stripMobilePrefix: Bool
+
+    private enum CodingKeys: String, CodingKey {
+        case id, url, title, desktopMode, stripMobilePrefix
+    }
+
+    /// 自定义解码：老版本存下来的 browserTabs.v1 没有这两个键，
+    /// 缺键时按 false 补齐，别让整份标签列表因为解码失败被丢掉。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        url = try container.decode(String.self, forKey: .url)
+        title = try container.decode(String.self, forKey: .title)
+        desktopMode = try container.decodeIfPresent(Bool.self, forKey: .desktopMode) ?? false
+        stripMobilePrefix = try container.decodeIfPresent(Bool.self, forKey: .stripMobilePrefix) ?? false
+    }
+
+    /// 编码保持常规写法：两个字段都写进去，新数据才能原样读回。
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encode(url, forKey: .url)
+        try container.encode(title, forKey: .title)
+        try container.encode(desktopMode, forKey: .desktopMode)
+        try container.encode(stripMobilePrefix, forKey: .stripMobilePrefix)
+    }
+
+    init(id: UUID, url: String, title: String, desktopMode: Bool, stripMobilePrefix: Bool) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.desktopMode = desktopMode
+        self.stripMobilePrefix = stripMobilePrefix
+    }
 }
 
 @MainActor
@@ -59,7 +101,8 @@ final class BrowserTabManager: ObservableObject {
                 if let url = URL(string: item.url) {
                     controller.beginColdNavigation(to: url)
                 }
-                return BrowserTab(id: item.id, url: item.url, title: item.title, controller: controller)
+                return BrowserTab(id: item.id, url: item.url, title: item.title, controller: controller,
+                                  desktopMode: item.desktopMode, stripMobilePrefix: item.stripMobilePrefix)
             }
             tabs = restoredTabs
             let requested = (UserDefaults.standard.string(forKey: activeKey)).flatMap(UUID.init(uuidString:))
@@ -121,6 +164,18 @@ final class BrowserTabManager: ObservableObject {
         persist()
     }
 
+    /// 改某个标签的显示状态（桌面版 / 去 m. 前缀）：只动这一个标签，其它标签不受影响。
+    /// 桌面版关掉时「去 m. 前缀」跟着归零：没有桌面版，这个开关本来也不该留住。
+    func setSiteDisplay(tabID id: UUID, desktopMode: Bool, stripMobilePrefix: Bool) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let normalizedStrip = desktopMode ? stripMobilePrefix : false
+        guard tabs[index].desktopMode != desktopMode
+            || tabs[index].stripMobilePrefix != normalizedStrip else { return }
+        tabs[index].desktopMode = desktopMode
+        tabs[index].stripMobilePrefix = normalizedStrip
+        persist()
+    }
+
     func close(_ id: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
         tabs[index].controller.dispose()
@@ -150,7 +205,10 @@ final class BrowserTabManager: ObservableObject {
     }
 
     private func persist() {
-        let values = tabs.map { SavedBrowserTab(id: $0.id, url: $0.url, title: $0.title) }
+        let values = tabs.map {
+            SavedBrowserTab(id: $0.id, url: $0.url, title: $0.title,
+                            desktopMode: $0.desktopMode, stripMobilePrefix: $0.stripMobilePrefix)
+        }
         if let data = try? JSONEncoder().encode(values) {
             UserDefaults.standard.set(data, forKey: storageKey)
         }
