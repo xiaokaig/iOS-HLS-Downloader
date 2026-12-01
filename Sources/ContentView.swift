@@ -205,8 +205,10 @@ struct ContentView: View {
     @AppStorage("browserHomePage") private var browserHomePage = "start"
     @AppStorage("restoreTabsOnLaunch") private var restoreTabsOnLaunch = true
     @AppStorage("browserCustomHomeURL") private var browserCustomHomeURL = ""
-    @AppStorage("browserMenuDownloadOrder") private var browserMenuDownloadOrder = "downloads,files,sniff"
-    @AppStorage("browserMenuBrowseOrder") private var browserMenuBrowseOrder = "history,bookmarks,share,refresh,copy"
+    // 菜单分组内部的顺序可以自己拖（「开始排序」按钮），组与组之间固定。
+    @AppStorage("browserMenuDownloadOrder") private var browserMenuDownloadOrder = "downloads,files"
+    @AppStorage("browserMenuPageOrder") private var browserMenuPageOrder = "sniff,tabs"
+    @AppStorage("browserMenuRecordOrder") private var browserMenuRecordOrder = "history,bookmarks"
     @AppStorage("alistBaseURL") private var alistBaseURL = ""
     @AppStorage("alistUsername") private var alistUsername = ""
     @AppStorage("alistTargetDirectory") private var alistTargetDirectory = "/"
@@ -230,6 +232,11 @@ struct ContentView: View {
 
     // Browser
     @State private var browserAddress = ""
+    // 冷启动占位：优先铺上一次的快照。三个状态把「还没读完 / 读完了但没有 / 有图」分开，
+    // 不然首帧会先闪一下域名再变图。
+    @State private var coldStartSnapshot: UIImage?
+    @State private var coldStartSnapshotTabID: UUID?
+    @State private var coldStartSnapshotLoaded = false
     @State private var candidates: [URL] = []
     @State private var candidateCookies: [String: [HTTPCookie]] = [:]
     @State private var candidateMetadata: [String: String] = [:]
@@ -284,7 +291,6 @@ struct ContentView: View {
             refreshFiles()
             if alistPassword.isEmpty { alistPassword = AListCredentialStore.loadPassword() ?? "" }
             checkAdRulesAutoUpdate()
-            migrateBrowserMenuOrderIfNeeded()
             configureAdRules()
             downloadQueue.onCompleted = { url, sourceURL in
                 library.recordDownload(fileURL: url, sourceURL: sourceURL)
@@ -487,16 +493,23 @@ struct ContentView: View {
                         .buttonStyle(PressScaleStyle())
                         .disabled(currentPageURL == nil)
                     }
-                    Button {
-                        tapFeedback()
-                        toggleCurrentBookmark()
-                    } label: {
-                        Image(systemName: currentPageIsBookmarked ? "bookmark.fill" : "bookmark")
-                            .frame(width: 34, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressScaleStyle())
-                    .disabled(currentPageURL == nil)
+                    // 书签图标：点按看书签列表（浏览目的地的高频动作），长按收藏/取消收藏当前页。
+                    Image(systemName: currentPageIsBookmarked ? "bookmark.fill" : "bookmark")
+                        .frame(width: 34, height: 44)
+                        .contentShape(Rectangle())
+                        .opacity(currentPageURL == nil ? 0.35 : 1)
+                        .onTapGesture {
+                            guard currentPageURL != nil else { return }
+                            tapFeedback()
+                            showingBookmarks = true
+                        }
+                        .onLongPressGesture(minimumDuration: 0.45) {
+                            guard currentPageURL != nil else { return }
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            toggleCurrentBookmark()
+                        }
+                        .accessibilityLabel(currentPageIsBookmarked ? "已收藏，长按取消收藏" : "书签，长按收藏本页")
+                        .accessibilityAddTraits(.isButton)
                 }
                 .font(.system(size: 16))
                 .padding(.horizontal, 14)
@@ -559,7 +572,11 @@ struct ContentView: View {
 
                     if browserController.isColdStarting {
                         coldStartPlaceholder
-                            .transition(.opacity)
+                            // 网页先淡入，占位晚 0.06s 再退，两层重叠着，慢站也不会闪白。
+                            .transition(.asymmetric(
+                                insertion: .identity,
+                                removal: .opacity.animation(.easeOut(duration: 0.22).delay(0.06))
+                            ))
                             .allowsHitTesting(false)
                     }
 
@@ -973,11 +990,29 @@ struct ContentView: View {
         NavigationStack {
             List {
                 Section {
-                    ForEach(orderedMenuItems(browserMenuDownloadOrder, defaults: browserMenuDownloadDefaults), id: \.self) { item in
+                    HStack(spacing: 0) {
+                        menuQuickAction("刷新", "arrow.clockwise", enabled: currentPageURL != nil) {
+                            browserController.reload()
+                            showingBrowserMenu = false
+                        }
+                        menuQuickAction("复制网址", "doc.on.doc", enabled: currentPageURL != nil) {
+                            if let url = currentPageURL { UIPasteboard.general.string = url.absoluteString }
+                            showingBrowserMenu = false
+                        }
+                        menuQuickAction(currentPageIsBookmarked ? "取消收藏" : "收藏本页",
+                                        currentPageIsBookmarked ? "bookmark.slash" : "bookmark",
+                                        enabled: currentPageURL != nil) {
+                            toggleCurrentBookmark()
+                        }
+                    }
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                }
+                Section {
+                    ForEach(orderedMenuItems(browserMenuDownloadOrder, defaults: menuDownloadDefaults), id: \.self) { item in
                         browserMenuRow(item)
                     }
                     .onMove { source, destination in
-                        moveMenuItems(source, to: destination, raw: browserMenuDownloadOrder, defaults: browserMenuDownloadDefaults) {
+                        moveMenuItems(source, to: destination, raw: browserMenuDownloadOrder, defaults: menuDownloadDefaults) {
                             browserMenuDownloadOrder = $0
                         }
                     }
@@ -985,30 +1020,28 @@ struct ContentView: View {
                     Text("下载")
                 }
                 Section {
-                    ForEach(orderedMenuItems(browserMenuBrowseOrder, defaults: browserMenuBrowseDefaults), id: \.self) { item in
+                    ForEach(orderedMenuItems(browserMenuPageOrder, defaults: menuPageDefaults), id: \.self) { item in
                         browserMenuRow(item)
                     }
                     .onMove { source, destination in
-                        moveMenuItems(source, to: destination, raw: browserMenuBrowseOrder, defaults: browserMenuBrowseDefaults) {
-                            browserMenuBrowseOrder = $0
+                        moveMenuItems(source, to: destination, raw: browserMenuPageOrder, defaults: menuPageDefaults) {
+                            browserMenuPageOrder = $0
                         }
                     }
                 } header: {
-                    Text("浏览")
+                    Text("这一页")
                 }
                 Section {
-                    NavigationLink {
-                        alistSettingsPage
-                    } label: {
-                        settingsRow("AList 上传", alistSummary, "icloud.and.arrow.up")
+                    ForEach(orderedMenuItems(browserMenuRecordOrder, defaults: menuRecordDefaults), id: \.self) { item in
+                        browserMenuRow(item)
                     }
-                    Button {
-                        downloadQueue.requestNotificationPermission()
-                    } label: {
-                        settingsRow("下载完成通知", "点按申请通知权限", "bell.badge")
+                    .onMove { source, destination in
+                        moveMenuItems(source, to: destination, raw: browserMenuRecordOrder, defaults: menuRecordDefaults) {
+                            browserMenuRecordOrder = $0
+                        }
                     }
                 } header: {
-                    Text("服务")
+                    Text("记录")
                 }
                 Section {
                     NavigationLink {
@@ -1016,17 +1049,13 @@ struct ContentView: View {
                     } label: {
                         settingsRow("运行状态与日志", "诊断日志 · 重建浏览器", "stethoscope")
                     }
-                } header: {
-                    Text("诊断")
-                }
-                Section {
                     NavigationLink {
                         settingsTab
                     } label: {
                         settingsRow("设置", "下载、浏览、服务与关于", "gearshape")
                     }
                 } header: {
-                    Text("设置")
+                    Text("排障与设置")
                 }
             }
             .environment(\.editMode, $menuEditMode)
@@ -1046,8 +1075,29 @@ struct ContentView: View {
         }
     }
 
-    private var browserMenuDownloadDefaults: [String] { ["downloads", "files", "sniff"] }
-    private var browserMenuBrowseDefaults: [String] { ["history", "bookmarks", "refresh", "copy"] }
+    /// 菜单顶部的页面动作：点完直接生效，不再多一层。
+    private func menuQuickAction(_ title: String, _ icon: String, enabled: Bool = true,
+                                 action: @escaping () -> Void) -> some View {
+        Button {
+            AppDiagnostics.shared.log("UI", "菜单快捷：\(title)")
+            action()
+        } label: {
+            VStack(spacing: 6) {
+                Image(systemName: icon).font(.system(size: 19))
+                Text(title).font(.caption2).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(enabled ? Color.primary : Color.secondary)
+        .disabled(!enabled)
+    }
+
+    private var menuDownloadDefaults: [String] { ["downloads", "files"] }
+    private var menuPageDefaults: [String] { ["sniff", "tabs"] }
+    private var menuRecordDefaults: [String] { ["history", "bookmarks"] }
 
     @ViewBuilder
     private func browserMenuRow(_ item: String) -> some View {
@@ -1069,6 +1119,11 @@ struct ContentView: View {
                 showingBrowserMenu = false
                 showingBrowserCandidates = true
             }
+        case "tabs":
+            menuRow("标签页", "\(tabManager.tabs.count) 个标签", "square.on.square") {
+                showingBrowserMenu = false
+                showingTabOverview = true
+            }
         case "history":
             menuRow("历史记录", "\(library.browsingHistory.count) 条记录", "clock.arrow.circlepath") {
                 showingBrowserMenu = false
@@ -1079,19 +1134,21 @@ struct ContentView: View {
                 showingBrowserMenu = false
                 showingBookmarks = true
             }
-        case "refresh":
-            menuRow("刷新网页", "重新加载当前页面", "arrow.clockwise") {
-                browserController.reload()
-                showingBrowserMenu = false
-            }
-        case "copy":
-            menuRow("复制当前网址", "复制到剪贴板", "doc.on.doc") {
-                if let url = currentPageURL { UIPasteboard.general.string = url.absoluteString }
-                showingBrowserMenu = false
-            }
         default:
             EmptyView()
         }
+    }
+
+    private func orderedMenuItems(_ raw: String, defaults: [String]) -> [String] {
+        let saved = raw.split(separator: ",").map(String.init)
+        return saved.filter { defaults.contains($0) } + defaults.filter { !saved.contains($0) }
+    }
+
+    private func moveMenuItems(_ source: IndexSet, to destination: Int, raw: String,
+                               defaults: [String], save: (String) -> Void) {
+        var items = orderedMenuItems(raw, defaults: defaults)
+        items.move(fromOffsets: source, toOffset: destination)
+        save(items.joined(separator: ","))
     }
 
     private func menuRow(_ title: String, _ subtitle: String, _ icon: String, action: @escaping () -> Void) -> some View {
@@ -1104,27 +1161,6 @@ struct ContentView: View {
                 .foregroundStyle(.primary)
         }
         .buttonStyle(.plain)
-    }
-
-    /// 旧版本把菜单分成「浏览器 / 网页显示 / 页面操作」三组，升级后并成一组。
-    private func migrateBrowserMenuOrderIfNeeded() {
-        let defaults = UserDefaults.standard
-        guard defaults.string(forKey: "browserMenuBrowseOrder") == nil else { return }
-        let legacyKeys = ["browserMenuBrowserOrder", "browserMenuDisplayOrder", "browserMenuActionOrder"]
-        let legacy = legacyKeys.compactMap { defaults.string(forKey: $0) }.joined(separator: ",")
-        browserMenuBrowseOrder = legacy
-        legacyKeys.forEach { defaults.removeObject(forKey: $0) }
-    }
-
-    private func orderedMenuItems(_ raw: String, defaults: [String]) -> [String] {
-        let saved = raw.split(separator: ",").map(String.init)
-        return saved.filter { defaults.contains($0) } + defaults.filter { !saved.contains($0) }
-    }
-
-    private func moveMenuItems(_ source: IndexSet, to destination: Int, raw: String, defaults: [String], save: (String) -> Void) {
-        var items = orderedMenuItems(raw, defaults: defaults)
-        items.move(fromOffsets: source, toOffset: destination)
-        save(items.joined(separator: ","))
     }
 
     private var tabOverviewSheet: some View {
@@ -1385,6 +1421,12 @@ struct ContentView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { showingBookmarks = false }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(currentPageIsBookmarked ? "取消收藏" : "收藏本页") {
+                        toggleCurrentBookmark()
+                    }
+                    .disabled(currentPageURL == nil)
                 }
             }
         }
@@ -2643,24 +2685,50 @@ struct ContentView: View {
             .replacingOccurrences(of: "https://", with: "")
             .replacingOccurrences(of: "http://", with: "")
         let host = raw.split(separator: "/").first.map(String.init) ?? "新标签页"
-        return VStack(spacing: 14) {
-            ProgressView(value: browserController.showsNavigationProgress ? browserController.estimatedProgress : 0)
-                .progressViewStyle(.linear)
-                .tint(.blue)
-                .frame(width: 140)
-            ProgressView()
-                .controlSize(.large)
-            Text(host)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Text("正在打开新标签页…")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .opacity(0.75)
+        return GeometryReader { proxy in
+            ZStack {
+                Color(uiColor: .systemBackground)
+                if let snapshot = coldStartSnapshot {
+                    // 上一次的画面直接铺满：内容一样，只差一条线走完，用户读不出"换过一张画"。
+                    Image(uiImage: snapshot)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: proxy.size.width, height: proxy.size.height)
+                        .clipped()
+                        .overlay(Color(uiColor: .systemBackground).opacity(0.06))
+                } else if coldStartSnapshotLoaded {
+                    // 没有快照（首次安装、或关掉了恢复标签）：退回极简态，只留域名与一颗点。
+                    VStack(spacing: 16) {
+                        Text(host)
+                            .font(.system(size: 19, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        ColdStartDot()
+                    }
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(uiColor: .systemBackground))
+        .task(id: tabManager.activeTabID) {
+            loadColdStartSnapshotIfNeeded()
+        }
+    }
+
+    /// 只在冷启动、且这个标签确实有上次的地址时才取快照。
+    /// 快照是 TabPreviewStore 切后台时存的，恢复的标签 id 不变，所以能对上。
+    private func loadColdStartSnapshotIfNeeded() {
+        let tabID = tabManager.activeTabID
+        guard browserController.isColdStarting, !tabManager.activeTab.url.isEmpty else {
+            coldStartSnapshot = nil
+            coldStartSnapshotTabID = nil
+            coldStartSnapshotLoaded = false
+            return
+        }
+        if coldStartSnapshotTabID == tabID, coldStartSnapshotLoaded { return }
+        coldStartSnapshot = TabPreviewStore.load(for: tabID)
+        coldStartSnapshotTabID = tabID
+        coldStartSnapshotLoaded = true
     }
 
     /// 关掉最后一个标签页时不能留在原来那个页面：重建的空标签会复用已有 WebView 的当前状态，
@@ -3360,5 +3428,43 @@ private struct PressScaleStyle: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.86 : 1)
             .opacity(configuration.isPressed ? 0.55 : 1)
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// 冷启动占位里唯一的动效。夜间靠外发光，日间靠一圈涟漪——
+/// 白底上没有发光可言，加 glow 只会变灰雾，所以两种外观换的是表达，不是亮度。
+private struct ColdStartDot: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var animating = false
+
+    var body: some View {
+        ZStack {
+            if colorScheme == .dark {
+                Circle()
+                    .fill(Color(uiColor: .systemBlue))
+                    .frame(width: 6, height: 6)
+                    .shadow(color: Color(uiColor: .systemBlue).opacity(0.85), radius: 7)
+                    .scaleEffect(animating ? 1 : 0.82)
+                    .opacity(animating ? 1 : 0.62)
+            } else {
+                Circle()
+                    .stroke(Color(uiColor: .systemBlue).opacity(0.28), lineWidth: 1)
+                    .frame(width: 22, height: 22)
+                    .scaleEffect(animating ? 1.5 : 0.62)
+                    .opacity(animating ? 0 : 0.9)
+                Circle()
+                    .fill(Color(uiColor: .systemBlue))
+                    .frame(width: 8, height: 8)
+            }
+        }
+        .frame(width: 26, height: 26)
+        .onAppear {
+            guard !animating else { return }
+            withAnimation(colorScheme == .dark
+                          ? .easeInOut(duration: 1.4).repeatForever(autoreverses: true)
+                          : .easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
+                animating = true
+            }
+        }
     }
 }
