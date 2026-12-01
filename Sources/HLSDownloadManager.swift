@@ -13,6 +13,7 @@ enum HLSDownloadError: LocalizedError {
     case invalidKey
     case invalidRange
     case emptyDownload
+    case insufficientDiskSpace(need: Int64, available: Int64)
 
     var errorDescription: String? {
         switch self {
@@ -24,6 +25,11 @@ enum HLSDownloadError: LocalizedError {
         case .invalidKey: return "AES-128 密钥无效（应为 16 字节）"
         case .invalidRange: return "服务器未能提供请求的字节范围"
         case .emptyDownload: return "下载结果为空"
+        case .insufficientDiskSpace(let need, let available):
+            let formatter = ByteCountFormatter()
+            formatter.countStyle = .file
+            formatter.allowedUnits = [.useMB, .useGB]
+            return "存储空间不足：预计需要 \(formatter.string(fromByteCount: need))，当前可用 \(formatter.string(fromByteCount: available))"
         }
     }
 }
@@ -35,9 +41,32 @@ final class HLSDownloadManager: ObservableObject {
     @Published private(set) var outputURL: URL?
     @Published private(set) var isDownloading = false
     @Published private(set) var conversionWarning: String?
+    /// 当前任务自己的速度（字节/秒）和预计剩余秒数，只在本任务下载期间有意义。
+    @Published private(set) var transferSpeed: Double = 0
+    @Published private(set) var estimatedRemainingSeconds: Double?
+
+    /// 分片下载专用会话。默认 shared 会话每主机只有 6 个连接，正好等于我们的分片并发，
+    /// 再往上没有余量；小分片也不该按 30 秒去等。
+    /// 只影响 HLS 取数，playlist / key / 其它网络请求继续走各自的会话。
+    private static let hlsSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.httpMaximumConnectionsPerHost = 8
+        configuration.timeoutIntervalForRequest = 20
+        configuration.timeoutIntervalForResource = 60
+        configuration.waitsForConnectivity = false
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        configuration.urlCache = nil
+        return URLSession(configuration: configuration)
+    }()
 
     private var keyCache: [URL: Data] = [:]
     private var lastTaskDirectory: URL?
+    private var transferredBytes: Int64 = 0
+    private var lastSampleBytes: Int64 = 0
+    private var lastSampleAt = Date()
+    private var smoothedSpeed: Double = 0
+    private var estimatedTotalBytes: Int64?
+    private var speedMonitor: Task<Void, Never>?
     /// 本次下载保留分片的时长总和；广告被摘掉后 MP4 容器时长会虚长，用它来判定封装是否完整。
     private var expectedContentSeconds: Double?
 
@@ -64,8 +93,15 @@ final class HLSDownloadManager: ObservableObject {
         outputURL = nil
         conversionWarning = nil
         keyCache.removeAll()
+        resetTransferStats()
         status = "读取播放列表…"
-        defer { isDownloading = false }
+        defer {
+            isDownloading = false
+            speedMonitor?.cancel()
+            speedMonitor = nil
+            transferSpeed = 0
+            estimatedRemainingSeconds = nil
+        }
 
         var playlistURL = url
         var playlist: HLSPlaylist?
@@ -157,7 +193,31 @@ final class HLSDownloadManager: ObservableObject {
         }
         try signature.write(to: signatureURL, atomically: true, encoding: String.Encoding.utf8)
 
-        status = "并发下载分片…"
+        // 续跑：上一轮失败时已经把分片落在盘上，这里先把还能用的数量出来，进度不用从 0 重爬。
+        var reusableCount = 0
+        var reusedBytes: Int64 = 0
+        for (index, segment) in downloadSegments.enumerated() {
+            if cachedSegmentStatus(segment, index: index, directory: taskDirectory) != nil {
+                reusableCount += 1
+                reusedBytes += Self.fileSize(cachedSegmentURL(index: index, directory: taskDirectory))
+            }
+        }
+        // 已复用的分片算进已传输字节，ETA 才不会把"已下完的部分"又算一遍。
+        transferredBytes = reusedBytes
+        lastSampleBytes = reusedBytes
+        estimatedTotalBytes = await estimatedDownloadBytes(segments: downloadSegments, cookies: cookies)
+        if let estimated = estimatedTotalBytes {
+            // 临时文件与最终合并各占一份，再留一点余量，别下到 99% 没空间。
+            try ensureDiskSpace(required: Int64(Double(estimated) * 1.35) + 300 * 1024 * 1024)
+        }
+        if reusableCount > 0 {
+            progress = Double(reusableCount) / Double(total) * 0.75
+        }
+        startSpeedMonitor()
+
+        status = reusableCount > 0
+            ? "复用 \(reusableCount)/\(total) 片，继续下载剩余分片…"
+            : "并发下载分片…"
         var completed = 0
         try await withThrowingTaskGroup(of: (Int, Int).self) { group in
             var nextIndex = 0
@@ -174,7 +234,9 @@ final class HLSDownloadManager: ObservableObject {
             }
             while let _ = try await group.next() {
                 completed += 1
-                self.progress = Double(completed) / Double(total) * 0.75
+                let done = min(total, reusableCount + completed)
+                self.progress = max(self.progress, Double(done) / Double(total) * 0.75)
+                if completed % 20 == 0 { try self.ensureOngoingDiskSpace() }
                 if nextIndex < total {
                     let index = nextIndex
                     let segment = downloadSegments[index]
@@ -356,6 +418,169 @@ final class HLSDownloadManager: ObservableObject {
         return root.appendingPathComponent(digest, isDirectory: true)
     }
 
+    // MARK: - 速度统计
+
+    private func resetTransferStats() {
+        transferredBytes = 0
+        lastSampleBytes = 0
+        lastSampleAt = Date()
+        smoothedSpeed = 0
+        estimatedTotalBytes = nil
+        transferSpeed = 0
+        estimatedRemainingSeconds = nil
+    }
+
+    private static func fileSize(_ url: URL) -> Int64 {
+        (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    private func recordTransferred(bytes: Int64) {
+        guard bytes > 0 else { return }
+        transferredBytes += bytes
+    }
+
+    private func startSpeedMonitor() {
+        speedMonitor?.cancel()
+        lastSampleBytes = transferredBytes
+        lastSampleAt = Date()
+        smoothedSpeed = 0
+        transferSpeed = 0
+        estimatedRemainingSeconds = nil
+        speedMonitor = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self else { return }
+                self.sampleSpeed()
+            }
+        }
+    }
+
+    /// 每秒采一次增量，用指数平滑压掉网络抖动；ETA 只在总量估得出来时给。
+    private func sampleSpeed() {
+        let now = Date()
+        let interval = now.timeIntervalSince(lastSampleAt)
+        guard interval > 0.2 else { return }
+        let delta = max(0, transferredBytes - lastSampleBytes)
+        let instant = Double(delta) / interval
+        smoothedSpeed = smoothedSpeed <= 0 ? instant : smoothedSpeed * 0.65 + instant * 0.35
+        lastSampleBytes = transferredBytes
+        lastSampleAt = now
+        transferSpeed = max(0, smoothedSpeed)
+        if let total = estimatedTotalBytes, total > transferredBytes, smoothedSpeed > 1024 {
+            estimatedRemainingSeconds = Double(total - transferredBytes) / smoothedSpeed
+        } else {
+            estimatedRemainingSeconds = nil
+        }
+    }
+
+    // MARK: - 空间预估
+
+    /// 能拿到 Content-Length 的就算实际大小，拿不到就抽样估一个平均值再乘片数。
+    /// 一个样本都拿不到时返回 nil，宁可跳过预检，也不把大小当成 0 去误判。
+    private func estimatedDownloadBytes(segments: [HLSSegment], cookies: [HTTPCookie]) async -> Int64? {
+        var known: Int64 = 0
+        var unknownCount = 0
+        for segment in segments {
+            if let range = segment.byteRange {
+                known += range.length
+            } else {
+                unknownCount += 1
+            }
+        }
+        guard unknownCount > 0 else { return known > 0 ? known : nil }
+
+        // 探测只是辅助，不能挡住开跑：三个 HEAD 并发发出，各自 8 秒封顶。
+        var probes: [URLRequest] = []
+        for index in Self.sampleIndices(count: segments.count, limit: 3) {
+            let segment = segments[index]
+            guard segment.byteRange == nil else { continue }
+            var request = URLRequest(url: segment.url)
+            request.httpMethod = "HEAD"
+            request.timeoutInterval = 8
+            applyCookies(cookies, for: segment.url, to: &request)
+            probes.append(request)
+        }
+        guard !probes.isEmpty else { return known > 0 ? known : nil }
+
+        var samples: [Int64] = []
+        await withTaskGroup(of: Int64?.self) { group in
+            for request in probes {
+                group.addTask { await Self.probeContentLength(request: request) }
+            }
+            for await size in group {
+                if let size, size > 0 { samples.append(size) }
+            }
+        }
+        guard !samples.isEmpty else { return known > 0 ? known : nil }
+        let average = samples.reduce(0, +) / Int64(samples.count)
+        return known + average * Int64(unknownCount)
+    }
+
+    private static func sampleIndices(count: Int, limit: Int) -> [Int] {
+        guard count > 0 else { return [] }
+        guard count > limit else { return Array(0..<count) }
+        return (0..<limit).map { step in
+            min(count - 1, Int(Double(step) * Double(count) / Double(limit)))
+        }
+    }
+
+    private nonisolated static func probeContentLength(request: URLRequest) async -> Int64? {
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else { return nil }
+        if http.expectedContentLength > 0 { return http.expectedContentLength }
+        if let value = http.value(forHTTPHeaderField: "Content-Length"),
+           let parsed = Int64(value), parsed > 0 {
+            return parsed
+        }
+        return nil
+    }
+
+    /// 取不到容量时返回 -1，调用方跳过检查，别拿 0 当"没空间"。
+    private func availableDiskBytes() -> Int64 {
+        let directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        if let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let capacity = values.volumeAvailableCapacityForImportantUsage, capacity > 0 {
+            return capacity
+        }
+        if let values = try? directory.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let capacity = values.volumeAvailableCapacity, capacity > 0 {
+            return Int64(capacity)
+        }
+        return -1
+    }
+
+    private func ensureDiskSpace(required: Int64) throws {
+        let available = availableDiskBytes()
+        guard available >= 0, available < required else { return }
+        throw HLSDownloadError.insufficientDiskSpace(need: required, available: available)
+    }
+
+    /// 下载途中每 20 片看一眼，剩下不到 200 MB 就提前停，别把空间耗到 0 再失败。
+    private func ensureOngoingDiskSpace() throws {
+        let reserve: Int64 = 200 * 1024 * 1024
+        let available = availableDiskBytes()
+        guard available >= 0, available < reserve else { return }
+        throw HLSDownloadError.insufficientDiskSpace(need: reserve, available: available)
+    }
+
+    /// 缓存分片可用就返回它记录的 HTTP 状态码，不可用返回 nil（调用方负责删掉重下）。
+    /// 续跑和「启动时统计已完成多少片」共用这一套判定，避免两处规则漂移。
+    private func cachedSegmentStatus(_ segment: HLSSegment, index: Int, directory: URL) -> Int? {
+        let destination = cachedSegmentURL(index: index, directory: directory)
+        let statusFile = cachedStatusURL(index: index, directory: directory)
+        guard FileManager.default.fileExists(atPath: destination.path),
+              let raw = try? String(contentsOf: statusFile, encoding: .utf8),
+              let status = Int(raw),
+              (200..<300).contains(status),
+              let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value,
+              size > 0 else { return nil }
+        guard let range = segment.byteRange else { return status }
+        if status == 206 { return size == range.length ? status : nil }
+        if status == 200 { return size >= range.offset + range.length ? status : nil }
+        return nil
+    }
+
     private func cachedSegmentURL(index: Int, directory: URL) -> URL {
         directory.appendingPathComponent(String(format: "segment-%06d.bin", index))
     }
@@ -369,19 +594,8 @@ final class HLSDownloadManager: ObservableObject {
     ) async throws -> (Int, Int) {
         let destination = cachedSegmentURL(index: index, directory: directory)
         let statusFile = cachedStatusURL(index: index, directory: directory)
-        if FileManager.default.fileExists(atPath: destination.path),
-           let raw = try? String(contentsOf: statusFile, encoding: .utf8),
-           let status = Int(raw),
-           (200..<300).contains(status),
-           let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? NSNumber)?.int64Value,
-           size > 0 {
-            let validRange: Bool
-            if let range = segment.byteRange {
-                if status == 206 { validRange = size == range.length }
-                else if status == 200 { validRange = size >= range.offset + range.length }
-                else { validRange = false }
-            } else { validRange = true }
-            if validRange { return (index, status) }
+        if let status = cachedSegmentStatus(segment, index: index, directory: directory) {
+            return (index, status)
         }
         try? FileManager.default.removeItem(at: destination)
         try? FileManager.default.removeItem(at: statusFile)
@@ -391,9 +605,11 @@ final class HLSDownloadManager: ObservableObject {
             try Task.checkCancellation()
             do {
                 let temp = try await fetchTemporaryFile(segment.url, range: segment.byteRange, cookies: cookies)
+                let written = (try? FileManager.default.attributesOfItem(atPath: temp.fileURL.path)[.size] as? NSNumber)?.int64Value ?? 0
                 try? FileManager.default.removeItem(at: destination)
                 try FileManager.default.moveItem(at: temp.fileURL, to: destination)
                 try String(temp.statusCode).write(to: statusFile, atomically: true, encoding: .utf8)
+                recordTransferred(bytes: written)
                 return (index, temp.statusCode)
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
@@ -1195,12 +1411,11 @@ final class HLSDownloadManager: ObservableObject {
 
     private func fetchTemporaryFile(_ url: URL, range: HLSByteRange?, cookies: [HTTPCookie]) async throws -> (fileURL: URL, statusCode: Int) {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 120
         applyCookies(cookies, for: url, to: &request)
         if let range {
             request.setValue("bytes=\(range.offset)-\(range.offset + range.length - 1)", forHTTPHeaderField: "Range")
         }
-        let (fileURL, response) = try await URLSession.shared.download(for: request)
+        let (fileURL, response) = try await Self.hlsSession.download(for: request)
         guard let http = response as? HTTPURLResponse else { throw HLSDownloadError.invalidResponse }
         guard (200..<300).contains(http.statusCode) else { throw HLSDownloadError.httpStatus(http.statusCode) }
         if range != nil && http.statusCode != 200 && http.statusCode != 206 {
