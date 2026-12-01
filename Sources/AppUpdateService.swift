@@ -17,15 +17,26 @@ final class AppUpdateService: ObservableObject {
     @Published private(set) var errorMessage: String?
     @Published private(set) var status = "点击按钮检查最新版本"
 
-    /// 内置的 AList 分享地址；分享一旦重建 ID 就变，所以在「检查更新」页留了覆盖入口，
-    /// 不必为了换个地址重新打包。
-    private static let defaultManifestURL = "https://alist.xiaokaig.top/sp/Os4q5ImL?type=preview"
+    /// 更新源由构建期注入（Info.plist 的 UpdateManifestURL），源码里不带任何私有地址。
+    /// 为空表示这个构建没有内置更新源：检查按钮置灰，仍允许在「检查更新」页手填地址覆盖。
+    private static let bundledManifestURL: String? = {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: "UpdateManifestURL") as? String else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 工程里没传这个变量时，Info.plist 可能留下未展开的 $(UPDATE_MANIFEST_URL)。
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("$(") else { return nil }
+        return trimmed
+    }()
 
-    private var manifestURL: URL {
+    private var manifestURL: URL? {
         let override = (UserDefaults.standard.string(forKey: "updateManifestURLOverride") ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return URL(string: override.isEmpty ? Self.defaultManifestURL : override) ?? URL(string: Self.defaultManifestURL)!
+        if !override.isEmpty, let url = URL(string: override) { return url }
+        guard let bundled = Self.bundledManifestURL else { return nil }
+        return URL(string: bundled)
     }
+
+    /// 没有内置源也没手填时，检查按钮要置灰，避免点了发一个无效请求。
+    var isUpdateConfigured: Bool { manifestURL != nil }
 
     var currentVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知"
@@ -83,6 +94,10 @@ final class AppUpdateService: ObservableObject {
         isChecking = true
         errorMessage = nil
         defer { isChecking = false }
+        guard let manifestURL else {
+            status = "未配置更新源，可在下方手动填写"
+            return
+        }
         do {
             var request = URLRequest(url: manifestURL)
             request.cachePolicy = .reloadIgnoringLocalCacheData

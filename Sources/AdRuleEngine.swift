@@ -426,7 +426,7 @@ final class AdRuleEngine: ObservableObject {
 private let adNeverBlock: Set<String> = [
     "baidu.com", "deepseek.com", "github.com", "apple.com", "icloud.com",
     "bilibili.com", "zhihu.com", "weibo.com", "qq.com", "weixin.qq.com",
-    "taobao.com", "tmall.com", "jd.com", "alipay.com", "xiaokaig.top",
+    "taobao.com", "tmall.com", "jd.com", "alipay.com",
     "doubao.com", "douyin.com", "youtube.com", "bing.com"
 ]
 

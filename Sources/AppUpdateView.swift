@@ -55,10 +55,10 @@ struct AppUpdateView: View {
                         Spacer()
                     }
                 }
-                .disabled(updateService.isChecking)
+                .disabled(updateService.isChecking || !updateService.isUpdateConfigured)
             }
             Section {
-                TextField("留空则用内置地址", text: $manifestOverride)
+                TextField("填入更新源地址", text: $manifestOverride)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
@@ -66,7 +66,7 @@ struct AppUpdateView: View {
             } header: {
                 Text("更新源")
             } footer: {
-                Text("AList 分享重建后 ID 会变，在这里填新地址即可，不用重新打包。")
+                Text("内置地址由构建时注入；没有内置时在这里填一个地址即可检查更新。")
             }
         }
         .navigationTitle("检查更新")
