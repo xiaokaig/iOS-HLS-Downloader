@@ -67,7 +67,7 @@ enum DownloadCapabilities {
     ]
 }
 
-/// 能力表的一行，两个页面共用，保证图标与置灰规则只有一份。
+/// 能力表的一行，只在「下载与转封装」页展示，图标与置灰规则只有一份。
 struct DownloadCapabilityRow: View {
     let item: DownloadCapabilities.Item
 
