@@ -230,8 +230,15 @@ enum TVBoxAPIClient {
         if preferRichFields,
            let rich = try? await request(site: site, parameters: [("ac", "videolist")] + pageQuery),
            let richVideos = try? decodeVideos(rich), !richVideos.isEmpty {
+            // 不少采集站的 videolist 只给 data.list，不给 class；分类缺失时补一次 list 专拿分类，
+            // 否则片单页会显示“该站点未提供分类”，切不了分类。
+            var categories = decodeCategories(rich)
+            if categories.isEmpty,
+               let listData = try? await request(site: site, parameters: [("ac", "list")] + pageQuery) {
+                categories = decodeCategories(listData)
+            }
             return CatalogResult(
-                categories: decodeCategories(rich),
+                categories: categories,
                 videos: await fillMissingPosters(site: site, videos: richVideos)
             )
         }

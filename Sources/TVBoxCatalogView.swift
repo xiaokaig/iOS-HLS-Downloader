@@ -45,6 +45,8 @@ struct TVBoxCatalogView: View {
     @State private var emptyCategoryIDs: Set<String> = []
     @State private var probeDone = 0
     @State private var probeTotal = 0
+    /// 正在跑的搜索；点“取消”要真的把它停掉，否则后台还在逐个站点请求，转圈停不下来。
+    @State private var searchTask: Task<Void, Never>?
 
     private var visibleVideos: [TVBoxVideo] { hasSearched ? searchResults : catalogVideos }
 
@@ -74,16 +76,21 @@ struct TVBoxCatalogView: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .submitLabel(.search)
-                        .onSubmit { Task { await search() } }
-                    Button { Task { await search() } } label: {
+                        .onSubmit { searchTask = Task { await search() } }
+                    Button { searchTask = Task { await search() } } label: {
                         if isSearching { ProgressView() } else { Image(systemName: "magnifyingglass") }
                     }
                     .disabled(isSearching || keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     if hasSearched {
                         Button("取消") {
+                            searchTask?.cancel()
+                            searchTask = nil
+                            isSearching = false
                             hasSearched = false
                             searchResults = []
                             aggregateHits = []
+                            aggregateDone = 0
+                            aggregateTotal = 0
                             errorMessage = nil
                         }
                         .font(.caption)
@@ -191,7 +198,7 @@ struct TVBoxCatalogView: View {
                     if !(hasSearched && aggregateSearch) {
                         HStack {
                             Button("上一页") {
-                                if hasSearched { Task { await search(page: max(1, page - 1)) } }
+                                if hasSearched { searchTask = Task { await search(page: max(1, page - 1)) } }
                                 else { Task { await loadCatalog(categoryID: selectedCategoryID, page: max(1, page - 1)) } }
                             }
                             .buttonStyle(.borderless)
@@ -200,7 +207,7 @@ struct TVBoxCatalogView: View {
                             Text("第 \(page) 页").font(.caption).foregroundStyle(.secondary)
                             Spacer()
                             Button("下一页") {
-                                if hasSearched { Task { await search(page: page + 1) } }
+                                if hasSearched { searchTask = Task { await search(page: page + 1) } }
                                 else { Task { await loadCatalog(categoryID: selectedCategoryID, page: page + 1) } }
                             }
                             .buttonStyle(.borderless)
@@ -256,10 +263,13 @@ struct TVBoxCatalogView: View {
             }
             return found
         }
-        emptyCategoryIDs = found
+        // 抽到的分类全被判空，多半是站点对探测请求的口径不同（比如 ac=list 不吃 t 参数），
+        // 这时宁可全部保留，也不要把整个分类栏藏成空的。
+        let reliable = (!targets.isEmpty && found.count >= targets.count) ? Set<String>() : found
+        emptyCategoryIDs = reliable
         probeDone = 0
         probeTotal = 0
-        TVBoxCategoryProbeCache.save(found, api: site.api)
+        TVBoxCategoryProbeCache.save(reliable, api: site.api)
     }
 
     private func categoryButton(title: String, id: String?) -> some View {
@@ -327,9 +337,12 @@ struct TVBoxCatalogView: View {
         searchResults = []
         defer { isSearching = false }
         do {
-            searchResults = try await TVBoxAPIClient.search(site: site, keyword: term, page: targetPage)
+            let videos = try await TVBoxAPIClient.search(site: site, keyword: term, page: targetPage)
+            guard !Task.isCancelled else { return }
+            searchResults = videos
             page = targetPage
         } catch {
+            if Task.isCancelled || error is CancellationError { return }
             errorMessage = "搜索失败：\(error.localizedDescription)"
         }
     }
@@ -368,6 +381,10 @@ struct TVBoxCatalogView: View {
                 inflight += 1
             }
             for await (target, videos) in group {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    break
+                }
                 aggregateDone += 1
                 for video in videos.prefix(perSiteLimit) where aggregateHits.count < totalLimit {
                     let key = video.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
