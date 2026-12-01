@@ -1037,13 +1037,25 @@ final class BrowserController: ObservableObject {
     func markProvisionalStart(_ view: WKWebView, navigation: WKNavigation?) {
         // 身份核对必须排在所有状态写入之前：旧导航迟到的 didStart 完全可能在新导航之后到达，
         // 它一旦先写了计时和阶段诊断，就会把当前可信导航的状态顶掉。
-        guard let accepted = acceptedProgrammaticNavigation,
-              let started = navigation,
-              started === accepted.navigation,
-              accepted.token == navigationToken else {
+        guard let accepted = acceptedProgrammaticNavigation else {
+            // 网页自主导航、规则重载、起始页这类没经过 load() 的导航都走这里：本来就没有快照可核对。
             AppDiagnostics.shared.log(
                 "WEBKIT",
-                "didStart 身份未确认（不覆盖当前导航状态） started=\(navigation == nil ? "nil" : "对象与快照不一致") url=\(AppDiagnostics.safeURL(view.url))"
+                "didStart 无待核对导航快照（不覆盖当前导航状态）url=\(AppDiagnostics.safeURL(view.url))"
+            )
+            return
+        }
+        guard let started = navigation else {
+            AppDiagnostics.shared.log(
+                "WEBKIT",
+                "didStart 回调没有导航对象（不覆盖当前导航状态）url=\(AppDiagnostics.safeURL(view.url))"
+            )
+            return
+        }
+        guard started === accepted.navigation, accepted.token == navigationToken else {
+            AppDiagnostics.shared.log(
+                "WEBKIT",
+                "didStart 导航身份不匹配（不覆盖当前导航状态）对象一致=\(started === accepted.navigation) token一致=\(accepted.token == navigationToken) url=\(AppDiagnostics.safeURL(view.url))"
             )
             return
         }
@@ -1590,7 +1602,8 @@ struct BrowserView: UIViewRepresentable {
           return '';
         })();
         """
-        webView.evaluateJavaScript(script) { result, error in
+        webView.evaluateJavaScript(script) { [weak webView] result, error in
+            guard let webView else { return }
             // 这段时间里页面已经换了，就别再拿旧判断去重载新页面。
             guard webView.url == target else {
                 AppDiagnostics.shared.log("ADBLOCK", "规则已更新，页面已变化，放弃本次刷新（规则下次导航生效）")
@@ -1612,8 +1625,14 @@ struct BrowserView: UIViewRepresentable {
             } else if reason == "typing" {
                 AppDiagnostics.shared.log("ADBLOCK", "规则已更新，用户正在输入，跳过强制刷新，规则下次导航生效")
             } else {
+                // 走控制器正式入口：这样这条重载会登记导航身份，看门狗 / 自动重试 / 失败卡片才跟得上。
+                // webView 已经不是当前在用的那个（切标签过程中）就不动，避免把别的页面刷掉。
+                guard self.webView === webView else {
+                    AppDiagnostics.shared.log("ADBLOCK", "规则已更新，但页面已换绑，放弃本次刷新（规则下次导航生效）")
+                    return
+                }
                 AppDiagnostics.shared.log("ADBLOCK", "规则已更新，重载当前页面让规则立即生效")
-                webView.reload()
+                self.controller.reload()
             }
         }
     }
@@ -1737,6 +1756,9 @@ struct BrowserView: UIViewRepresentable {
 
         let configuration = WKWebViewConfiguration()
         configuration.userContentController = contentController
+        // 默认内容模式跟着标签的桌面版设置走：逐次导航的 preferences 只覆盖那一次导航，
+        // 创建时先对齐，reload / 复用文档这类导航也不会退回移动布局。
+        configuration.defaultWebpagePreferences.preferredContentMode = isDesktopMode ? .desktop : .recommended
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         // Keep media inside the page: website controls and player remain in charge.
         configuration.allowsInlineMediaPlayback = true
@@ -1783,10 +1805,27 @@ struct BrowserView: UIViewRepresentable {
         let stripPrefixChanged = context.coordinator.stripMobilePrefix != stripMobilePrefix
         // 桌面版换的是「UA + 主文档内容模式」两件事，只有它变了才需要重来一遍。
         // 只改「去 m. 前缀」不刷新页面：它只影响下一次导航的地址改写，刷新也修不好当前页。
+        // 这一轮已经为桌面模式切换发起过一次重载：规则更新的重载要让位，别把刚发起的那次顶掉。
+        var reloadedForDesktopMode = false
         if desktopModeChanged {
             context.coordinator.isDesktopMode = isDesktopMode
             webView.customUserAgent = isDesktopMode ? Self.desktopUserAgent : nil
-            if webView.url != nil { webView.reload() }
+            AppDiagnostics.shared.log(
+                "DESKTOP",
+                "桌面模式切换 desktopMode=\(isDesktopMode) UA=\(isDesktopMode ? "Macintosh 桌面 UA" : "默认 UA") url=\(AppDiagnostics.safeURL(webView.url))"
+            )
+            // 不再用 webView.reload()：那条路径不经过控制器，导航身份无从登记，
+            // 而且复用现有文档时不保证按新的内容模式重排。改走正式入口重发一次主文档。
+            // 放到下一个 runloop：这里正处在 SwiftUI 的视图更新中，直接改 @Published 会触发
+            // “Publishing changes from within view updates” 警告。
+            // 只对真正的网页重载：起始页是 about:blank，重载它没有意义，也避免把起始页覆盖层顶掉。
+            if let url = webView.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20)
+                reloadedForDesktopMode = true
+                DispatchQueue.main.async {
+                    controller.load(request)
+                }
+            }
         }
         if stripPrefixChanged {
             context.coordinator.stripMobilePrefix = stripMobilePrefix
@@ -1800,8 +1839,12 @@ struct BrowserView: UIViewRepresentable {
             context.coordinator.webView = webView
         }
         // 放在挂载之后：引擎编译完成时要靠这里的 webView 触发一次重载，让新规则立刻生效。
-        if installContentRules(in: webView.configuration.userContentController, coordinator: context.coordinator),
-           webView.url != nil {
+        // 规则照装，只是本轮已经因为桌面模式切换重载过就不再排第二次。
+        let contentRulesInstalled = installContentRules(
+            in: webView.configuration.userContentController,
+            coordinator: context.coordinator
+        )
+        if contentRulesInstalled, !reloadedForDesktopMode, webView.url != nil {
             reloadAfterRulesChangedIfIdle(webView)
         }
 
