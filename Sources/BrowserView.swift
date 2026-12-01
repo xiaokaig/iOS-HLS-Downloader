@@ -1328,6 +1328,191 @@ struct BrowserView: UIViewRepresentable {
     })();
     """;
 
+    /// 桌面模式只改写页面自己声明的 width=device-width viewport，不创建或删除 meta。
+    /// 脚本仅注入主框架；模式切换时由 Coordinator 通过 __dsViewport.setEnabled 同步。
+    private static func desktopViewportScript(enabled: Bool) -> String {
+        let enabledLiteral = enabled ? "true" : "false"
+        return """
+        (() => {
+          const ENABLED_AT_INSTALL = \(enabledLiteral);
+          const DESKTOP_LAYOUT_WIDTH = 980;
+          const MAX_REWRITES = 24;
+          const DISPATCH_RESIZE = false;
+
+          if (window.__dsViewport) {
+            window.__dsViewport.setEnabled(ENABLED_AT_INSTALL);
+            return;
+          }
+
+          const records = new Map();
+          let enabled = false;
+          let rewrites = 0;
+          let gaveUp = false;
+          let docWatcher = null;
+          let rootWatcher = null;
+          let headWatcher = null;
+          let observedRoot = null;
+          let observedHead = null;
+
+          const stopObservers = () => {
+            if (docWatcher) docWatcher.disconnect();
+            if (rootWatcher) rootWatcher.disconnect();
+            if (headWatcher) headWatcher.disconnect();
+            docWatcher = null;
+            rootWatcher = null;
+            headWatcher = null;
+            observedRoot = null;
+            observedHead = null;
+          };
+
+          const isViewportMeta = meta =>
+            meta instanceof HTMLMetaElement &&
+            (meta.getAttribute('name') || '').trim().toLowerCase() === 'viewport';
+
+          const dropRecord = meta => records.delete(meta);
+
+          const restore = () => {
+            stopObservers();
+            for (const [meta, record] of records) {
+              if (!meta.isConnected || !isViewportMeta(meta)) continue;
+              if (meta.getAttribute('content') === record.lastWritten) {
+                if (record.original === null) meta.removeAttribute('content');
+                else meta.setAttribute('content', record.original);
+              }
+            }
+            records.clear();
+            rewrites = 0;
+            gaveUp = false;
+          };
+
+          const writeMeta = (meta, original, transformed) => {
+            if (rewrites >= MAX_REWRITES) {
+              gaveUp = true;
+              stopObservers();
+              return;
+            }
+            const previous = records.get(meta);
+            records.set(meta, {
+              original: previous ? previous.original : original,
+              lastWritten: transformed
+            });
+            meta.setAttribute('content', transformed);
+            rewrites += 1;
+            if (DISPATCH_RESIZE) window.dispatchEvent(new Event('resize'));
+            if (rewrites >= MAX_REWRITES) {
+              gaveUp = true;
+              stopObservers();
+            }
+          };
+
+          const processMeta = meta => {
+            if (!enabled || gaveUp || !isViewportMeta(meta)) return;
+            const content = meta.getAttribute('content');
+            if (content === null) return;
+            const previous = records.get(meta);
+            if (previous && content === previous.lastWritten) return;
+
+            const next = [];
+            let foundDeviceWidth = false;
+            for (const raw of content.split(',')) {
+              const directive = raw.trim();
+              if (!directive) continue;
+              const pair = directive.split('=');
+              const key = (pair.shift() || '').trim().toLowerCase();
+              const value = pair.join('=').trim().toLowerCase();
+              if (['initial-scale', 'minimum-scale', 'maximum-scale', 'user-scalable'].includes(key)) continue;
+              if (key === 'width' && value === 'device-width') {
+                next.push('width=' + DESKTOP_LAYOUT_WIDTH);
+                foundDeviceWidth = true;
+              } else {
+                next.push(directive);
+              }
+            }
+            if (!foundDeviceWidth) return;
+            const transformed = next.join(', ');
+            if (transformed === content) return;
+            writeMeta(meta, content, transformed);
+          };
+
+          const processAll = () => {
+            if (!enabled || gaveUp) return;
+            document.querySelectorAll('meta[name="viewport" i]').forEach(processMeta);
+          };
+
+          const syncHeadWatcher = () => {
+            const nextHead = document.head;
+            if (nextHead === observedHead) return;
+            if (headWatcher) headWatcher.disconnect();
+            headWatcher = null;
+            observedHead = nextHead;
+            if (!nextHead || !enabled || gaveUp) return;
+            headWatcher = new MutationObserver(mutations => {
+              for (const mutation of mutations) {
+                if (mutation.type === 'attributes' && mutation.attributeName === 'name') {
+                  // name 被改走时丢弃旧记录，不把 viewport 内容写回非 viewport meta。
+                  dropRecord(mutation.target);
+                }
+              }
+              processAll();
+            });
+            headWatcher.observe(nextHead, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              attributeFilter: ['name', 'content']
+            });
+          };
+
+          const syncRootWatcher = () => {
+            const nextRoot = document.documentElement;
+            if (nextRoot !== observedRoot) {
+              if (rootWatcher) rootWatcher.disconnect();
+              rootWatcher = null;
+              observedRoot = nextRoot;
+              if (nextRoot && enabled && !gaveUp) {
+                rootWatcher = new MutationObserver(() => {
+                  syncHeadWatcher();
+                  processAll();
+                });
+                // 只观察 documentElement 的直接子节点，不监听整个页面内容树。
+                rootWatcher.observe(nextRoot, { childList: true });
+              }
+            }
+            syncHeadWatcher();
+          };
+
+          const start = () => {
+            if (!enabled || gaveUp) return;
+            if (!docWatcher) {
+              docWatcher = new MutationObserver(() => {
+                syncRootWatcher();
+                processAll();
+              });
+              // document 只观察直接子节点，用于捕获 html 根节点被替换。
+              docWatcher.observe(document, { childList: true });
+            }
+            syncRootWatcher();
+            processAll();
+          };
+
+          const setEnabled = value => {
+            const next = Boolean(value);
+            if (!next) {
+              enabled = false;
+              restore();
+              return;
+            }
+            if (enabled) return;
+            enabled = true;
+            start();
+          };
+
+          window.__dsViewport = { setEnabled };
+          setEnabled(ENABLED_AT_INSTALL);
+        })();
+        """;
+    }
+
     private static let nativeMediaScript = """
     (() => {
       if (window.__nativePageMediaReady) return;
@@ -1548,6 +1733,36 @@ struct BrowserView: UIViewRepresentable {
     })();
     """#
 
+    /// 统一重建用户脚本，确保 makeUIView 复用、新建与 updateUIView 使用同一清单。
+    /// 消息处理器和 WKContentRuleList 不属于 user scripts，不在这里改动。
+    private func installUserScripts(
+        in contentController: WKUserContentController,
+        coordinator: Coordinator,
+        desktopMode: Bool,
+        cosmeticForce: Bool = false
+    ) {
+        contentController.removeAllUserScripts()
+        contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        contentController.addUserScript(WKUserScript(source: Self.dplayerLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        if isSniffingEnabled {
+            contentController.addUserScript(WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
+        if isVideoSniffingEnabled {
+            contentController.addUserScript(WKUserScript(source: Self.videoSniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
+        contentController.addUserScript(WKUserScript(
+            source: Self.desktopViewportScript(enabled: desktopMode),
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+
+        coordinator.appliedCosmeticVersion = -1
+        if coordinator.isAdRedirectBlockingEnabled {
+            installCosmeticRules(in: contentController, coordinator: coordinator, force: cosmeticForce)
+        }
+    }
+
     private func installCosmeticRules(in contentController: WKUserContentController, coordinator: Coordinator, force: Bool = false) {
         guard isAdRedirectBlockingEnabled else { return }
         guard force || coordinator.appliedCosmeticVersion != adRuleEngine.ruleVersion else { return }
@@ -1718,37 +1933,23 @@ struct BrowserView: UIViewRepresentable {
             context.coordinator.isAdRedirectBlockingEnabled = isAdRedirectBlockingEnabled
             context.coordinator.isPopupBlockingEnabled = isPopupBlockingEnabled
             let contentController = existing.configuration.userContentController
-            contentController.removeAllUserScripts()
-            contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            contentController.addUserScript(WKUserScript(source: Self.dplayerLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            if isSniffingEnabled {
-                contentController.addUserScript(WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            }
-            if isVideoSniffingEnabled {
-                contentController.addUserScript(WKUserScript(source: Self.videoSniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            }
-            // 上面刚清空了所有用户脚本，元素隐藏脚本要重新装一次。
-            context.coordinator.appliedCosmeticVersion = -1
-            installCosmeticRules(in: contentController, coordinator: context.coordinator)
+            installUserScripts(
+                in: contentController,
+                coordinator: context.coordinator,
+                desktopMode: isDesktopMode
+            )
             installContentRules(in: contentController, coordinator: context.coordinator)
             context.coordinator.webView = existing
             if settingsChanged, existing.url != nil { existing.reload() }
             return existing
         }
         let contentController = WKUserContentController()
-        contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        contentController.addUserScript(WKUserScript(source: Self.dplayerLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        if isSniffingEnabled {
-            contentController.addUserScript(
-                WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false)
-            )
-        }
-        if isVideoSniffingEnabled {
-            contentController.addUserScript(WKUserScript(source: Self.videoSniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        }
-        installCosmeticRules(in: contentController, coordinator: context.coordinator, force: true)
+        installUserScripts(
+            in: contentController,
+            coordinator: context.coordinator,
+            desktopMode: isDesktopMode,
+            cosmeticForce: true
+        )
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "hls")
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "video")
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "newTab")
@@ -1797,16 +1998,19 @@ struct BrowserView: UIViewRepresentable {
         context.coordinator.onAddressChange = onAddressChange
         context.coordinator.onNewTab = onNewTab
         context.coordinator.tabAddress = address
+
         let adBlockToggled = context.coordinator.isAdRedirectBlockingEnabled != isAdRedirectBlockingEnabled
         context.coordinator.isAdRedirectBlockingEnabled = isAdRedirectBlockingEnabled
         context.coordinator.isPopupBlockingEnabled = isPopupBlockingEnabled
-        let cosmeticRulesChanged = context.coordinator.appliedCosmeticVersion != adRuleEngine.ruleVersion
+
+        let cosmeticRulesChanged = isAdRedirectBlockingEnabled &&
+            context.coordinator.appliedCosmeticVersion != adRuleEngine.ruleVersion
         let desktopModeChanged = context.coordinator.isDesktopMode != isDesktopMode
         let stripPrefixChanged = context.coordinator.stripMobilePrefix != stripMobilePrefix
-        // 桌面版换的是「UA + 主文档内容模式」两件事，只有它变了才需要重来一遍。
-        // 只改「去 m. 前缀」不刷新页面：它只影响下一次导航的地址改写，刷新也修不好当前页。
-        // 这一轮已经为桌面模式切换发起过一次重载：规则更新的重载要让位，别把刚发起的那次顶掉。
-        var reloadedForDesktopMode = false
+        let sniffingChanged = context.coordinator.isSniffingEnabled != isSniffingEnabled
+        let videoSniffingChanged = context.coordinator.isVideoSniffingEnabled != isVideoSniffingEnabled
+
+        // 先同步 Coordinator 状态：正式导航和导航回调都读取这个模式。
         if desktopModeChanged {
             context.coordinator.isDesktopMode = isDesktopMode
             webView.customUserAgent = isDesktopMode ? Self.desktopUserAgent : nil
@@ -1814,18 +2018,6 @@ struct BrowserView: UIViewRepresentable {
                 "DESKTOP",
                 "桌面模式切换 desktopMode=\(isDesktopMode) UA=\(isDesktopMode ? "Macintosh 桌面 UA" : "默认 UA") url=\(AppDiagnostics.safeURL(webView.url))"
             )
-            // 不再用 webView.reload()：那条路径不经过控制器，导航身份无从登记，
-            // 而且复用现有文档时不保证按新的内容模式重排。改走正式入口重发一次主文档。
-            // 放到下一个 runloop：这里正处在 SwiftUI 的视图更新中，直接改 @Published 会触发
-            // “Publishing changes from within view updates” 警告。
-            // 只对真正的网页重载：起始页是 about:blank，重载它没有意义，也避免把起始页覆盖层顶掉。
-            if let url = webView.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
-                let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20)
-                reloadedForDesktopMode = true
-                DispatchQueue.main.async {
-                    controller.load(request)
-                }
-            }
         }
         if stripPrefixChanged {
             context.coordinator.stripMobilePrefix = stripMobilePrefix
@@ -1838,48 +2030,45 @@ struct BrowserView: UIViewRepresentable {
             controller.webViewDidAttach(webView)
             context.coordinator.webView = webView
         }
-        // 放在挂载之后：引擎编译完成时要靠这里的 webView 触发一次重载，让新规则立刻生效。
-        // 规则照装，只是本轮已经因为桌面模式切换重载过就不再排第二次。
+
+        let needsScriptRebuild = desktopModeChanged || sniffingChanged || videoSniffingChanged ||
+            cosmeticRulesChanged || adBlockToggled
+        if needsScriptRebuild {
+            context.coordinator.isSniffingEnabled = isSniffingEnabled
+            context.coordinator.isVideoSniffingEnabled = isVideoSniffingEnabled
+            installUserScripts(
+                in: webView.configuration.userContentController,
+                coordinator: context.coordinator,
+                desktopMode: isDesktopMode
+            )
+            AppDiagnostics.shared.log(
+                "SNIFF",
+                "脚本更新 HLS=\(isSniffingEnabled) 普通视频=\(isVideoSniffingEnabled) 元素规则变化=\(cosmeticRulesChanged) 桌面视口=\(isDesktopMode)"
+            )
+        }
+
+        // 内容规则与用户脚本分开管理；这里只安装规则，不在此处单独触发重载。
         let contentRulesInstalled = installContentRules(
             in: webView.configuration.userContentController,
             coordinator: context.coordinator
         )
-        if contentRulesInstalled, !reloadedForDesktopMode, webView.url != nil {
-            reloadAfterRulesChangedIfIdle(webView)
-        }
 
-        // The address field is presentation state, never a navigation command.
-        // All user navigation is routed explicitly through BrowserController.
-        let sniffingChanged = context.coordinator.isSniffingEnabled != isSniffingEnabled
-        let videoSniffingChanged = context.coordinator.isVideoSniffingEnabled != isVideoSniffingEnabled
-        if sniffingChanged || videoSniffingChanged || cosmeticRulesChanged {
-            context.coordinator.isSniffingEnabled = isSniffingEnabled
-            context.coordinator.isVideoSniffingEnabled = isVideoSniffingEnabled
-            let contentController = webView.configuration.userContentController
-            contentController.removeAllUserScripts()
-            contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            if isSniffingEnabled {
-                contentController.addUserScript(WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        // 每轮 updateUIView 只选一个重载动作。makeUIView 复用分支的 existing.reload()
+        // 是另一个生命周期入口，保留原行为，不宣称全局只有一次重载。
+        if desktopModeChanged,
+           let url = webView.url,
+           ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+            let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20)
+            DispatchQueue.main.async {
+                controller.load(request)
             }
-            if isVideoSniffingEnabled {
-                contentController.addUserScript(WKUserScript(source: Self.videoSniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-            }
-            installCosmeticRules(in: contentController, coordinator: context.coordinator)
-            AppDiagnostics.shared.log("SNIFF", "脚本更新 HLS=\(isSniffingEnabled) 普通视频=\(isVideoSniffingEnabled) 元素规则变化=\(cosmeticRulesChanged)")
-            if sniffingChanged || videoSniffingChanged {
-                // 用户自己改嗅探开关：立即生效，维持原行为。
-                if webView.url != nil { webView.reload() }
-            } else if isAdRedirectBlockingEnabled {
-                // 纯元素规则变化可能连打好几次（订阅更新里每次 rebuildMerged 都会涨版本），
-                // 合并 + 判断在播/在输入，别把用户正在看的页面刷掉。
-                // 广告拦截关掉时这里没有新脚本要生效，别排一个空的重载。
-                scheduleCosmeticReload(webView, coordinator: context.coordinator)
-            }
-        }
-        // 关掉广告拦截后，已经注入的元素隐藏脚本要随页面一起清掉。
-        if adBlockToggled, !isAdRedirectBlockingEnabled, webView.url != nil {
-            webView.reload()
+        } else if contentRulesInstalled {
+            reloadAfterRulesChangedIfIdle(webView)
+        } else if cosmeticRulesChanged && isAdRedirectBlockingEnabled {
+            scheduleCosmeticReload(webView, coordinator: context.coordinator)
+        } else if sniffingChanged || videoSniffingChanged ||
+                    (adBlockToggled && !isAdRedirectBlockingEnabled) {
+            if webView.url != nil { webView.reload() }
         }
     }
 
@@ -2348,6 +2537,16 @@ struct BrowserView: UIViewRepresentable {
             return base.allSatisfy { $0.isHexDigit }
         }
 
+        /// 导航提交/完成后补同步当前文档模式，主要覆盖 bfcache 恢复；不保证早于页面内联脚本。
+        func syncViewportScriptMode(_ webView: WKWebView) {
+            guard controller.webView === webView else { return }
+            let enabled = isDesktopMode ? "true" : "false"
+            webView.evaluateJavaScript(
+                "window.__dsViewport && window.__dsViewport.setEnabled(\(enabled));",
+                completionHandler: nil
+            )
+        }
+
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
             viewportDiagnosticGeneration += 1
             controller.markProvisionalStart(webView, navigation: navigation)
@@ -2362,10 +2561,12 @@ struct BrowserView: UIViewRepresentable {
             controller.recordStage("页面开始呈现", view: webView)
             controller.markContentPresented()
             controller.update(webView)
+            syncViewportScriptMode(webView)
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             controller.navigationFinished(webView, navigation: navigation)
+            syncViewportScriptMode(webView)
             logViewportDiagnostics(webView, url: webView.url)
             webView.evaluateJavaScript("document.documentElement.style.zoom = '\(zoomLevel)'", completionHandler: nil)
             if let url = webView.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
