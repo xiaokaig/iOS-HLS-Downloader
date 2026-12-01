@@ -179,8 +179,8 @@ struct ContentView: View {
     @State private var showingFiles = false
     @State private var showingTabOverview = false
     @State private var tabPreviews: [UUID: UIImage] = [:]
-    @AppStorage("browserDesktopMode") private var browserDesktopMode = false
-    @AppStorage("browserStripMobilePrefix") private var browserStripMobilePrefix = false
+    // 桌面版 / 去 m. 前缀改成按标签页保存（BrowserTab），不再读全局 @AppStorage。
+    // 旧的 browserDesktopMode / browserStripMobilePrefix 键留在 UserDefaults 里不动，也不再读。
     @AppStorage("browserZoomLevel") private var browserZoomLevel = 1.0
     @AppStorage("hlsSniffingEnabled") private var hlsSniffingEnabled = true
     @AppStorage("hlsDownloadStripMarkedAds") private var hlsDownloadStripMarkedAds = true
@@ -533,8 +533,8 @@ struct ContentView: View {
                         isAdRedirectBlockingEnabled: adRedirectBlockingEnabled,
                         isPopupBlockingEnabled: popupBlockingEnabled,
                         adRuleEngine: adRuleEngine,
-                        isDesktopMode: browserDesktopMode,
-                        stripMobilePrefix: browserStripMobilePrefix,
+                        isDesktopMode: tabManager.activeTab.desktopMode,
+                        stripMobilePrefix: tabManager.activeTab.stripMobilePrefix,
                         zoomLevel: browserZoomLevel
                     )
                     // 冷启动时网页是空的，先藏起来，等页面真正开始呈现再淡入。
@@ -1909,6 +1909,34 @@ struct ContentView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
+    /// 「页面显示」里这两个开关现在只改当前活动标签页：写入统一走 BrowserTabManager，
+    /// 关掉桌面版时由 setSiteDisplay 把「去 m. 前缀」一起归零。
+    private var activeDesktopModeBinding: Binding<Bool> {
+        Binding(
+            get: { tabManager.activeTab.desktopMode },
+            set: { newValue in
+                tabManager.setSiteDisplay(
+                    tabID: tabManager.activeTabID,
+                    desktopMode: newValue,
+                    stripMobilePrefix: tabManager.activeTab.stripMobilePrefix
+                )
+            }
+        )
+    }
+
+    private var activeStripMobilePrefixBinding: Binding<Bool> {
+        Binding(
+            get: { tabManager.activeTab.stripMobilePrefix },
+            set: { newValue in
+                tabManager.setSiteDisplay(
+                    tabID: tabManager.activeTabID,
+                    desktopMode: tabManager.activeTab.desktopMode,
+                    stripMobilePrefix: newValue
+                )
+            }
+        )
+    }
+
     private var browsingSettingsPage: some View {
         List {
             Section("主页") {
@@ -1931,12 +1959,12 @@ struct ContentView: View {
                     Text("DuckDuckGo").tag("duckduckgo")
                 }
             }
-            // 这三个开关原来在浏览器菜单里，现在统一收到设置里；绑定还是同一批
-            // @AppStorage，BrowserView 拿到的 props 没变，不存在两套状态。
+            // 这两个开关原来在浏览器菜单里，现在统一收到设置里；绑定的是当前活动标签页
+            // （BrowserTab.desktopMode / stripMobilePrefix），改的只是这一个标签。
             Section {
-                Toggle("桌面版网站", isOn: $browserDesktopMode)
-                Toggle("桌面版时去除 m. 前缀", isOn: $browserStripMobilePrefix)
-                    .disabled(!browserDesktopMode)
+                Toggle("桌面版网站", isOn: activeDesktopModeBinding)
+                Toggle("桌面版时去除 m. 前缀", isOn: activeStripMobilePrefixBinding)
+                    .disabled(!tabManager.activeTab.desktopMode)
                 HStack {
                     Text("网页缩放")
                     Spacer()
@@ -2800,7 +2828,7 @@ struct ContentView: View {
         if !hasWhitespace, let url = URL(string: normalized),
            let host = url.host, host.contains("."), !host.hasPrefix(".") {
             var targetURL = url
-            if browserDesktopMode && browserStripMobilePrefix,
+            if tabManager.activeTab.desktopMode && tabManager.activeTab.stripMobilePrefix,
                let host = url.host, host.lowercased().hasPrefix("m."),
                var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
                 components.host = String(host.dropFirst(2))
