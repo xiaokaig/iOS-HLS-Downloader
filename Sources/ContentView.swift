@@ -168,6 +168,11 @@ struct ContentView: View {
     @StateObject private var appUpdateService = AppUpdateService()
     private var browserController: BrowserController { tabManager.activeController }
     @State private var showingBrowserMenu = false
+    /// 地址栏左侧的站点工具箱：桌面版、去 m. 前缀、网页缩放都收在这里，只作用于当前标签。
+    @State private var showingSiteToolbox = false
+    /// 工具箱里本站 Cookie 的快照，打开面板时异步取一次；长按整行复制成请求头格式。
+    @State private var siteCookies: [HTTPCookie] = []
+    @State private var siteCookieCopyHint: String?
     @State private var showingDownloads = false
     /// 转下载待确认：主文档是文件时先弹改名框，点「下载」才入队。
     @State private var pendingFileDownload: BrowserFileDownload?
@@ -179,9 +184,8 @@ struct ContentView: View {
     @State private var showingFiles = false
     @State private var showingTabOverview = false
     @State private var tabPreviews: [UUID: UIImage] = [:]
-    // 桌面版 / 去 m. 前缀改成按标签页保存（BrowserTab），不再读全局 @AppStorage。
-    // 旧的 browserDesktopMode / browserStripMobilePrefix 键留在 UserDefaults 里不动，也不再读。
-    @AppStorage("browserZoomLevel") private var browserZoomLevel = 1.0
+    // 桌面版 / 去 m. 前缀 / 网页缩放都按标签页保存（BrowserTab），不再读全局 @AppStorage。
+    // 旧的 browserDesktopMode / browserStripMobilePrefix / browserZoomLevel 键留在 UserDefaults 里不动，也不再读。
     @AppStorage("hlsSniffingEnabled") private var hlsSniffingEnabled = true
     @AppStorage("hlsDownloadStripMarkedAds") private var hlsDownloadStripMarkedAds = true
     @State private var pendingDeleteSourceURL: URL?
@@ -401,10 +405,21 @@ struct ContentView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
-                    Image(systemName: addressBarLeadingSymbol)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(addressBarLeadingTint)
-                        .frame(width: 18)
+                    // 小锁既是连接状态，也是站点工具箱的入口：桌面版、去 m. 前缀、缩放都在里面，
+                    // 不用再走「菜单 → 设置 → 页面显示」三层。编辑地址或无页面时不响应。
+                    Button {
+                        tapFeedback()
+                        showingSiteToolbox = true
+                    } label: {
+                        Image(systemName: addressBarLeadingSymbol)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(addressBarLeadingTint)
+                            .frame(width: 28, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(addressBarFocused || currentPageURL == nil)
+                    .accessibilityLabel("站点设置")
                     ZStack(alignment: .leading) {
                         TextField("搜索或输入网址", text: Binding(
                             get: { addressBarDisplayValue },
@@ -535,7 +550,8 @@ struct ContentView: View {
                         adRuleEngine: adRuleEngine,
                         isDesktopMode: tabManager.activeTab.desktopMode,
                         stripMobilePrefix: tabManager.activeTab.stripMobilePrefix,
-                        zoomLevel: browserZoomLevel
+                        zoomLevel: tabManager.activeTab.zoomLevel,
+                        showConsole: tabManager.activeTab.showConsole
                     )
                     // 冷启动时网页是空的，先藏起来，等页面真正开始呈现再淡入。
                     .opacity(browserController.isColdStarting ? 0 : 1)
@@ -745,6 +761,11 @@ struct ContentView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+            .sheet(isPresented: $showingSiteToolbox) {
+                siteToolboxSheet
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+            }
             .sheet(isPresented: $showingTabOverview) {
                 tabOverviewSheet
                     .presentationDetents([.medium, .large])
@@ -860,6 +881,94 @@ struct ContentView: View {
         }
     }
 
+    /// 站点工具箱：点地址栏左侧的小锁打开。
+    /// 桌面版 / 去 m. 前缀 / 网页缩放都在这里，改的都是当前标签（BrowserTab），
+    /// 不再从「菜单 → 设置 → 页面显示」三层入口绕。
+    private var siteToolboxSheet: some View {
+        NavigationStack {
+            List {
+                Section {
+                    LabeledContent("站点", value: currentPageURL?.host ?? "未加载页面")
+                    LabeledContent("连接", value: isSecurePage ? "HTTPS 加密" : "未加密")
+                    HStack {
+                        Text("Cookie")
+                        Spacer(minLength: 12)
+                        Text(siteCookieSummary)
+                            .foregroundStyle(.secondary)
+                    }
+                    // 长按整行把本站 Cookie 复制成请求头格式：name=value; name2=value2
+                    .contentShape(Rectangle())
+                    .onLongPressGesture(minimumDuration: 0.5) {
+                        copySiteCookies()
+                    }
+                    if let siteCookieCopyHint {
+                        Text(siteCookieCopyHint)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("本站")
+                } footer: {
+                    if !siteCookies.isEmpty {
+                        Text("长按 Cookie 行可复制为请求头格式。")
+                    }
+                }
+                Section {
+                    Toggle("桌面版网站", isOn: activeDesktopModeBinding)
+                    Toggle("桌面版时去除 m. 前缀", isOn: activeStripMobilePrefixBinding)
+                        .disabled(!tabManager.activeTab.desktopMode)
+                    HStack {
+                        Text("网页缩放")
+                        Spacer(minLength: 12)
+                        Button {
+                            stepBrowserZoom(by: -0.1)
+                        } label: {
+                            Image(systemName: "minus.circle")
+                        }
+                        .disabled(tabManager.activeTab.zoomLevel <= 0.5)
+                        Text("\(Int((tabManager.activeTab.zoomLevel * 100).rounded()))%")
+                            .monospacedDigit()
+                            .frame(minWidth: 46)
+                        Button {
+                            stepBrowserZoom(by: 0.1)
+                        } label: {
+                            Image(systemName: "plus.circle")
+                        }
+                        .disabled(tabManager.activeTab.zoomLevel >= 2.0)
+                    }
+                    Button("恢复 100%") {
+                        tabManager.setZoom(tabID: tabManager.activeTabID, zoomLevel: 1)
+                        applyBrowserZoom()
+                    }
+                    .font(.subheadline)
+                    .disabled(tabManager.activeTab.zoomLevel == 1)
+                } header: {
+                    Text("页面显示")
+                } footer: {
+                    Text("只作用于当前标签页。切换桌面版会按电脑版身份重新加载本页；缩放只影响网页内容，设置页与播放器不受影响。")
+                }
+                Section {
+                    Toggle("网页控制台", isOn: activeConsoleBinding)
+                } header: {
+                    Text("调试")
+                } footer: {
+                    Text("用的时候再开：打开后本页右下出现可拖动的悬浮球，可看日志、DOM、网络；关掉立即移除。只在当前标签生效。")
+                }
+            }
+            .navigationTitle("站点工具箱")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showingSiteToolbox = false }
+                }
+            }
+            .onAppear {
+                siteCookieCopyHint = nil
+                loadSiteCookies()
+            }
+        }
+    }
+
     private var browserMenuSheet: some View {
         NavigationStack {
             List {
@@ -938,7 +1047,7 @@ struct ContentView: View {
     }
 
     private var browserMenuDownloadDefaults: [String] { ["downloads", "files", "sniff"] }
-    private var browserMenuBrowseDefaults: [String] { ["history", "bookmarks", "share", "refresh", "copy"] }
+    private var browserMenuBrowseDefaults: [String] { ["history", "bookmarks", "refresh", "copy"] }
 
     @ViewBuilder
     private func browserMenuRow(_ item: String) -> some View {
@@ -969,11 +1078,6 @@ struct ContentView: View {
             menuRow("书签", "已收藏 \(library.bookmarks.count) 个页面", "bookmark") {
                 showingBrowserMenu = false
                 showingBookmarks = true
-            }
-        case "share":
-            menuRow("分享网页", "复制当前页面地址", "square.and.arrow.up") {
-                if let url = currentPageURL { UIPasteboard.general.string = url.absoluteString }
-                showingBrowserMenu = false
             }
         case "refresh":
             menuRow("刷新网页", "重新加载当前页面", "arrow.clockwise") {
@@ -1144,9 +1248,57 @@ struct ContentView: View {
         }
     }
 
+    /// 应用当前标签的缩放。取值走 BrowserTab，注入用「当前活动标签的 WebView」。
     private func applyBrowserZoom() {
-        let script = "document.documentElement.style.zoom = '\(browserZoomLevel)'"
+        let script = "document.documentElement.style.zoom = '\(tabManager.activeTab.zoomLevel)'"
         browserController.webView?.evaluateJavaScript(script, completionHandler: nil)
+    }
+
+    /// 面板里的加/减/重置：先写标签状态，再立刻注入一次（不用等下一轮界面刷新）。
+    private func stepBrowserZoom(by delta: Double) {
+        let current = tabManager.activeTab.zoomLevel
+        // 10% 一档：浮点累加会跑出 1.2000000000000002，按一位小数收一下。
+        let target = ((current + delta) * 10).rounded() / 10
+        tabManager.setZoom(tabID: tabManager.activeTabID, zoomLevel: target)
+        applyBrowserZoom()
+    }
+
+    /// 本站 Cookie 的数量摘要。0 条时写「无」，免得空着看不出是没取到还是真没有。
+    private var siteCookieSummary: String {
+        siteCookies.isEmpty ? "无" : "\(siteCookies.count) 条"
+    }
+
+    /// 取当前标签 WebView 的 Cookie，只留域名能覆盖当前站点的条目。
+    /// getAllCookies 的回调不保证在主线程，统一回主线程写状态。
+    private func loadSiteCookies() {
+        guard let host = currentPageURL?.host?.lowercased(), !host.isEmpty else {
+            siteCookies = []
+            return
+        }
+        let store = browserController.webView?.configuration.websiteDataStore
+            ?? WKWebsiteDataStore.default()
+        store.httpCookieStore.getAllCookies { cookies in
+            let matched = cookies.filter { cookie in
+                let raw = cookie.domain.lowercased()
+                let domain = raw.hasPrefix(".") ? String(raw.dropFirst()) : raw
+                return !domain.isEmpty && (host == domain || host.hasSuffix("." + domain))
+            }
+            DispatchQueue.main.async {
+                siteCookies = matched.sorted { $0.name < $1.name }
+            }
+        }
+    }
+
+    /// 长按 Cookie 行：复制成请求头格式 `name=value; name2=value2`，可直接贴进抓包工具。
+    private func copySiteCookies() {
+        guard !siteCookies.isEmpty else {
+            siteCookieCopyHint = "本站没有 Cookie"
+            return
+        }
+        UIPasteboard.general.string = siteCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        siteCookieCopyHint = "已复制 \(siteCookies.count) 条"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { siteCookieCopyHint = nil }
     }
 
     private var browsingHistorySheet: some View {
@@ -1909,7 +2061,7 @@ struct ContentView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    /// 「页面显示」里这两个开关现在只改当前活动标签页：写入统一走 BrowserTabManager，
+    /// 站点工具箱里这两个开关只改当前活动标签页：写入统一走 BrowserTabManager，
     /// 关掉桌面版时由 setSiteDisplay 把「去 m. 前缀」一起归零。
     private var activeDesktopModeBinding: Binding<Bool> {
         Binding(
@@ -1937,8 +2089,15 @@ struct ContentView: View {
         )
     }
 
-    private var browsingSettingsPage: some View {
-        List {
+    /// 工具箱里的网页控制台开关：按标签保存，只影响当前标签。
+    private var activeConsoleBinding: Binding<Bool> {
+        Binding(
+            get: { tabManager.activeTab.showConsole },
+            set: { tabManager.setConsole(tabID: tabManager.activeTabID, enabled: $0) }
+        )
+    }
+
+    private var browsingSettingsPage: some View {        List {
             Section("主页") {
                 Picker("主页内容", selection: $browserHomePage) {
                     Text("起始页").tag("start")
@@ -1959,25 +2118,8 @@ struct ContentView: View {
                     Text("DuckDuckGo").tag("duckduckgo")
                 }
             }
-            // 这两个开关原来在浏览器菜单里，现在统一收到设置里；绑定的是当前活动标签页
-            // （BrowserTab.desktopMode / stripMobilePrefix），改的只是这一个标签。
-            Section {
-                Toggle("桌面版网站", isOn: activeDesktopModeBinding)
-                Toggle("桌面版时去除 m. 前缀", isOn: activeStripMobilePrefixBinding)
-                    .disabled(!tabManager.activeTab.desktopMode)
-                HStack {
-                    Text("网页缩放")
-                    Spacer()
-                    Button { browserZoomLevel = max(0.5, browserZoomLevel - 0.1); applyBrowserZoom() } label: { Image(systemName: "minus.circle") }
-                    Text("\(Int(browserZoomLevel * 100))%").monospacedDigit().frame(minWidth: 48)
-                    Button { browserZoomLevel = min(2.0, browserZoomLevel + 0.1); applyBrowserZoom() } label: { Image(systemName: "plus.circle") }
-                    Button("重置") { browserZoomLevel = 1; applyBrowserZoom() }.font(.caption)
-                }
-            } header: {
-                Text("页面显示")
-            } footer: {
-                Text("桌面版以电脑版身份请求网页，切换后当前页面会重新加载；网页缩放只作用于浏览页面，设置页与播放器不受影响。")
-            }
+            // 桌面版 / 去 m. 前缀 / 网页缩放已经搬到地址栏的小锁（站点工具箱），
+            // 那一处是本页开关的唯一入口，这里不再重复放一份。
             Section {
                 Toggle("恢复上次打开的标签页", isOn: $restoreTabsOnLaunch)
             } footer: {
@@ -2546,6 +2688,11 @@ struct ContentView: View {
         let url = browserController.webView?.url ?? URL(string: browserAddress)
         guard let url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
         return url
+    }
+
+    /// 站点工具箱里那行「连接」用的口径，与地址栏小锁图标保持一致。
+    private var isSecurePage: Bool {
+        currentPageURL?.scheme?.lowercased() == "https"
     }
 
     private var currentPageTitle: String? {
