@@ -83,6 +83,9 @@ final class DownloadQueueItem: ObservableObject, Identifiable {
     @Published var outputURL: URL?
     @Published var errorMessage: String?
     @Published var conversionWarning: String?
+    /// 仅 HLS 任务有效：来自它自己的下载器，不会和别的任务混在一起。
+    @Published var transferSpeed: Double = 0
+    @Published var remainingSeconds: Double?
 
     var runner: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
@@ -104,6 +107,12 @@ final class DownloadQueueItem: ObservableObject, Identifiable {
             }.store(in: &cancellables)
             manager.$conversionWarning.receive(on: DispatchQueue.main).sink { [weak self] in
                 self?.conversionWarning = $0
+            }.store(in: &cancellables)
+            manager.$transferSpeed.receive(on: DispatchQueue.main).sink { [weak self] in
+                self?.transferSpeed = $0
+            }.store(in: &cancellables)
+            manager.$estimatedRemainingSeconds.receive(on: DispatchQueue.main).sink { [weak self] in
+                self?.remainingSeconds = $0
             }.store(in: &cancellables)
         case .direct(_, _, _, _):
             let manager = DirectVideoDownloadManager()
@@ -277,7 +286,7 @@ final class DownloadQueueManager: ObservableObject {
     func retry(_ item: DownloadQueueItem) {
         guard item.state == .failed || item.state == .cancelled else { return }
         item.errorMessage = nil
-        item.progress = 0
+        // 进度保留：续跑会立刻把已完成的分片算回去，先清 0 会闪一下再跳回来。
         item.state = .queued
         item.status = "等待重试"
         pump()
@@ -426,6 +435,26 @@ struct DownloadQueueRow: View {
     let onRetry: () -> Void
     let onRemove: () -> Void
 
+    private var speedText: String {
+        let bytes = item.transferSpeed
+        if bytes >= 1024 * 1024 * 1024 { return String(format: "%.1f GB/s", bytes / 1024 / 1024 / 1024) }
+        if bytes >= 1024 * 1024 { return String(format: "%.1f MB/s", bytes / 1024 / 1024) }
+        if bytes >= 1024 { return String(format: "%.0f KB/s", bytes / 1024) }
+        return String(format: "%.0f B/s", bytes)
+    }
+
+    private var etaText: String {
+        guard let seconds = item.remainingSeconds, seconds.isFinite, seconds > 0 else { return "" }
+        let total = Int(seconds.rounded())
+        if total >= 3600 {
+            return String(format: "剩余 %d 小时 %d 分", total / 3600, (total % 3600) / 60)
+        }
+        if total >= 60 {
+            return String(format: "剩余 %d 分 %d 秒", total / 60, total % 60)
+        }
+        return String(format: "剩余 %d 秒", total)
+    }
+
     /// 和「已下载」共用一套外观：分类色图标 + 两行标题 + 状态。
     private var stateColor: Color {
         switch item.state {
@@ -468,9 +497,18 @@ struct DownloadQueueRow: View {
                     if item.state == .downloading || item.state == .paused {
                         ProgressView(value: item.progress)
                             .tint(stateColor)
-                        Text(item.progress, format: .percent.precision(.fractionLength(0)))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            Text(item.progress, format: .percent.precision(.fractionLength(0)))
+                            if item.state == .downloading, item.transferSpeed > 0 {
+                                Text(speedText)
+                                if !etaText.isEmpty {
+                                    Text(etaText)
+                                }
+                            }
+                        }
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
