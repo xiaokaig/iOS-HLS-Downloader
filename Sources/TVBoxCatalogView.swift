@@ -244,6 +244,23 @@ struct TVBoxCatalogView: View {
                 await probeEmptyCategories()
             }
         }
+        .onChange(of: emptyCategoryIDs) { _ in
+            reconcileSelectedCategoryIfHidden()
+        }
+    }
+
+    /// 当前选中的分类被判空、chip 一起被隐藏后，列表不能停在一个已经看不见的分类上。
+    /// 回落到「全部」并重拉一次片单，否则用户会以为卡住、或者不知道自己看的是哪一档。
+    @MainActor
+    private func reconcileSelectedCategoryIfHidden() {
+        guard hideEmptyCategories, let current = selectedCategoryID else { return }
+        guard !displayCategories.contains(where: { $0.id == current }) else { return }
+        selectedCategoryID = nil
+        catalogTask?.cancel()
+        catalogVideos = []
+        isLoadingCatalog = true
+        catalogTask = Task { await loadCatalog(categoryID: nil, page: 1) }
+        AppDiagnostics.shared.log("TVBOX", "当前分类被判空并隐藏，回落到「全部」 api=\(site.api)")
     }
 
     /// 逐个分类拉第一页，明确返回 0 条才判定为空；请求失败一律不算空，宁可多显示不错删。

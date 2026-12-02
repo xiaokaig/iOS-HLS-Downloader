@@ -157,6 +157,8 @@ final class BrowserController: ObservableObject {
     /// 控制器出生时刻。冷启动那几秒里元素规则才装好，而首条导航往往已经响应完，
     /// 这时补一次整页重载就是白屏翻倍 + 闪烁，所以这段时间里不补刷，规则留给下次导航。
     let launchedAt = Date()
+    /// 冷启动跳过的日志只打一条：内容规则和元素规则两条路径会各触发一次，重复记没有信息量。
+    var loggedColdStartSkip = false
     struct BlockedNavigation: Identifiable {
         let id = UUID()
         let url: URL
@@ -2129,10 +2131,13 @@ struct BrowserView: UIViewRepresentable {
                 // 页面这时通常刚响应完，补重载等于把白屏翻倍再闪一下。留给下次导航生效。
                 let sinceLaunch = Date().timeIntervalSince(controller.launchedAt)
                 if sinceLaunch < 10 {
-                    AppDiagnostics.shared.log(
-                        "ADBLOCK",
-                        "冷启动首屏（启动后 \(String(format: "%.1f", sinceLaunch)) 秒），跳过补重载，规则下次导航生效 url=\(AppDiagnostics.safeURL(target))"
-                    )
+                    if !controller.loggedColdStartSkip {
+                        controller.loggedColdStartSkip = true
+                        AppDiagnostics.shared.log(
+                            "ADBLOCK",
+                            "冷启动首屏（启动后 \(String(format: "%.1f", sinceLaunch)) 秒），跳过补重载，规则下次导航生效 url=\(AppDiagnostics.safeURL(target))"
+                        )
+                    }
                     return
                 }
                 let key = target.absoluteString
