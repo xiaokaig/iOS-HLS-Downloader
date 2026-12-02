@@ -235,7 +235,17 @@ enum FileSortOrder: String, CaseIterable, Identifiable {
 struct FileGroup: Identifiable {
     let title: String
     let files: [URL]
-    var id: String { title }
+    /// Section 身份必须稳定。以前直接用 title 当 id，"共 N 个文件" 会随文件数变化，
+    /// 每加一个文件 Section 就被判成"删旧建新"，同时行数也变，
+    /// UICollectionView 就报 Invalid Number of Items 直接 abort。
+    /// 现在聚合分组固定用 "all"，按时间分组用分组名（今天/昨天/…）。
+    let id: String
+
+    init(id: String? = nil, title: String, files: [URL]) {
+        self.title = title
+        self.files = files
+        self.id = id ?? title
+    }
 }
 
 // MARK: - 文件类型图标

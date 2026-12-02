@@ -307,6 +307,9 @@ struct ContentView: View {
     /// 手动封装 TS 的实时状态：以前只有一个转圈图标，长片封装几分钟看不到任何进展。
     @State private var packageStatus: [String: String] = [:]
     @State private var packageCancellables: [String: AnyCancellable] = [:]
+    /// 文件列表刷新的合并句柄：下载完成、上传完成、封装完成会在同一轮里各刷一次，
+    /// 同一帧连着改两次数据源，UICollectionView 的 diff 就会对不上。
+    @State private var pendingFileRefresh: DispatchWorkItem?
     @State private var playingURL: URL?
     @State private var localPlayingURL: URL?
     @State private var playingHeaders: [String: String] = [:]
@@ -318,7 +321,7 @@ struct ContentView: View {
     var body: some View {
         browserTab
             .onAppear {
-            refreshFiles()
+            refreshFiles(immediate: true)
             if alistPassword.isEmpty { alistPassword = AListCredentialStore.loadPassword() ?? "" }
             checkAdRulesAutoUpdate()
             configureAdRules()
@@ -3617,21 +3620,39 @@ struct ContentView: View {
         showingDownloads = true
     }
 
-    private func refreshFiles() {
+    /// 重新扫 Documents 刷新文件列表。
+    /// - Parameter immediate: 冷启动首屏要立刻有内容；其余场景合并 0.12 秒，
+    ///   避免同一轮里下载完成 / 上传完成 / 封装完成各改一次数据源。
+    private func refreshFiles(immediate: Bool = false) {
+        pendingFileRefresh?.cancel()
+        if immediate {
+            pendingFileRefresh = nil
+            reloadFilesNow()
+            return
+        }
+        let work = DispatchWorkItem { reloadFilesNow() }
+        pendingFileRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    private func reloadFilesNow() {
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let urls = (try? FileManager.default.contentsOfDirectory(
             at: documents,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         )) ?? []
-        localFiles = urls.filter { !$0.hasDirectoryPath && $0.pathExtension.lowercased() != "log" }
+        let next = urls.filter { !$0.hasDirectoryPath && $0.pathExtension.lowercased() != "log" }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
-        let existing = Set(localFiles.map(\.absoluteString))
+        let existing = Set(next.map(\.absoluteString))
         library.reconcileDownloadHistory(existingFileURLs: existing)
         let uploaded = uploadedFileURLs.intersection(existing)
         if uploaded != uploadedFileURLs {
             uploadedFileURLsJSON = uploaded.sorted().joined(separator: "\n")
         }
+        // 内容没变就不赋值：少一次无意义的 diff，就少一次 UICollectionView 对不上的机会。
+        guard next.map(\.absoluteString) != localFiles.map(\.absoluteString) else { return }
+        localFiles = next
     }
 
     private func packageExistingTS(_ url: URL) {
@@ -3786,7 +3807,8 @@ struct ContentView: View {
     private var fileGroups: [FileGroup] {
         let files = filteredFiles
         guard fileSortOrder == .time else {
-            return files.isEmpty ? [] : [FileGroup(title: "共 \(files.count) 个文件", files: files)]
+            // 标题里的数量会变，Section 身份不能跟着变，固定成 "all"。
+            return files.isEmpty ? [] : [FileGroup(id: "all", title: "共 \(files.count) 个文件", files: files)]
         }
         var order: [String] = []
         var buckets: [String: [URL]] = [:]
