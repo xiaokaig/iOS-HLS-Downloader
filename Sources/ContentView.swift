@@ -192,6 +192,8 @@ struct ContentView: View {
     /// 工具箱里本站 Cookie 的快照，打开面板时异步取一次；长按整行复制成请求头格式。
     @State private var siteCookies: [HTTPCookie] = []
     @State private var siteCookieCopyHint: String?
+    /// 工具箱里自定义 UA 的草稿：编辑时不逐字写进标签，避免每敲一个字就触发一次重载。
+    @State private var userAgentDraft = ""
     /// 本站已保存的元素隐藏规则条数：打开工具箱时取一次，子页删完回写。
     /// ContentView 刻意不订阅 AdBlockStore，这里用快照而不是直接读 @Published。
     @State private var siteHiddenRuleCount = 0
@@ -603,7 +605,9 @@ struct ContentView: View {
                         isDesktopMode: tabManager.activeTab.desktopMode,
                         stripMobilePrefix: tabManager.activeTab.stripMobilePrefix,
                         zoomLevel: tabManager.activeTab.zoomLevel,
-                        showConsole: tabManager.activeTab.showConsole
+                        showConsole: tabManager.activeTab.showConsole,
+                        userAgentMode: tabManager.activeTab.userAgentMode,
+                        customUserAgent: tabManager.activeTab.customUserAgent
                     )
                     // 冷启动时网页是空的，先藏起来，等页面真正开始呈现再淡入。
                     .opacity(browserController.isColdStarting ? 0 : 1)
@@ -1010,6 +1014,37 @@ struct ContentView: View {
                     }
                 }
                 Section {
+                    Picker("浏览器标识", selection: activeUserAgentModeBinding) {
+                        Text("跟随桌面版").tag("auto")
+                        Text("iOS Safari").tag("ios")
+                        Text("Android Chrome").tag("android")
+                        Text("Windows Chrome").tag("windows")
+                        Text("macOS Safari").tag("mac")
+                        Text("自定义").tag("custom")
+                    }
+                    if tabManager.activeTab.userAgentMode == "custom" {
+                        VStack(alignment: .leading, spacing: 6) {
+                            TextField("粘贴自定义 UA", text: $userAgentDraft, axis: .vertical)
+                                .font(.caption.monospaced())
+                                .lineLimit(2...4)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            HStack {
+                                Button("应用并重载") {
+                                    tabManager.setUserAgent(tabID: tabManager.activeTabID,
+                                                            mode: "custom",
+                                                            custom: userAgentDraft)
+                                }
+                                .font(.footnote)
+                                .disabled(userAgentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                          == tabManager.activeTab.customUserAgent)
+                                Spacer()
+                                Text("留空则用标准 iOS Safari")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                     Toggle("桌面版网站", isOn: activeDesktopModeBinding)
                     Toggle("桌面版时去除 m. 前缀", isOn: activeStripMobilePrefixBinding)
                         .disabled(!tabManager.activeTab.desktopMode)
@@ -1041,7 +1076,7 @@ struct ContentView: View {
                 } header: {
                     Text("页面显示")
                 } footer: {
-                    Text("只作用于当前标签页。切换桌面版会按电脑版身份重新加载本页；缩放只影响网页内容，设置页与播放器不受影响。")
+                    Text("只作用于当前标签页。切换桌面版或浏览器标识都会按新身份重新加载本页；选 Android / Windows 串时请直接用，选 PC 串会同时按桌面视口排版。缩放只影响网页内容，设置页与播放器不受影响。")
                 }
                 Section {
                     if let host = currentPageURL?.host, !host.isEmpty {
@@ -1096,6 +1131,7 @@ struct ContentView: View {
             .onAppear {
                 siteCookieCopyHint = nil
                 siteHiddenRuleCount = siteHiddenRulesForCurrentHost.count
+                userAgentDraft = tabManager.activeTab.customUserAgent
                 loadSiteCookies()
             }
         }
@@ -2525,6 +2561,19 @@ struct ContentView: View {
                     desktopMode: tabManager.activeTab.desktopMode,
                     stripMobilePrefix: newValue
                 )
+            }
+        )
+    }
+
+    /// 工具箱里的浏览器标识：改的只是当前标签，变化后 BrowserView 会按新 UA 重载本页。
+    private var activeUserAgentModeBinding: Binding<String> {
+        Binding(
+            get: { tabManager.activeTab.userAgentMode },
+            set: { newValue in
+                tabManager.setUserAgent(tabID: tabManager.activeTabID, mode: newValue, custom: nil)
+                if newValue == "custom" {
+                    userAgentDraft = tabManager.activeTab.customUserAgent
+                }
             }
         )
     }

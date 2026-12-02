@@ -1507,10 +1507,63 @@ struct BrowserView: UIViewRepresentable {
     let zoomLevel: Double
     /// 网页控制台（eruda）：只在工具箱里手动打开的标签上注入，默认关。
     let showConsole: Bool
+    /// 浏览器标识：auto / ios / android / windows / mac / custom。
+    let userAgentMode: String
+    /// custom 模式下用户填的 UA 串。
+    let customUserAgent: String
 
     /// 桌面版的 UA：光靠它不够（很多站点按 viewport 排版），还要配合
     /// 导航回调里给的 preferredContentMode。写成常量避免三处各写一份。
     private static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+
+    /// 内置的其它浏览器标识：有些站点只认安卓 UA 才给完整播放器，或者按 PC 串
+    /// 放全功能页面。都写成常量，工具箱里直接选。
+    static let androidUserAgent = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    static let windowsUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    /// 把标签上的浏览器标识解析成真正要设给 WebView 的 UA。
+    /// auto 跟随桌面版：桌面版给 Mac 串，否则给标准 iOS Safari 串。
+    static func resolvedUserAgent(mode: String, custom: String, desktopMode: Bool) -> String? {
+        switch mode {
+        case "ios": return mobileSafariUserAgent
+        case "android": return androidUserAgent
+        case "windows": return windowsUserAgent
+        case "mac": return desktopUserAgent
+        case "custom":
+            let value = custom.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 自定义留空时退回标准 Safari 串：WKWebView 默认串缺 Safari 标识，
+            // 站点会当成内置浏览器降级，不如给个完整的。
+            return value.isEmpty ? mobileSafariUserAgent : value
+        default:
+            return desktopMode ? desktopUserAgent : mobileSafariUserAgent
+        }
+    }
+
+    /// 选 Windows / macOS 串时也该按桌面视口排版，否则 PC 页面挤在移动宽度里。
+    /// 自定义串按内容粗判，auto 完全跟随桌面版开关。
+    static func effectiveDesktopLayout(mode: String, custom: String, desktopMode: Bool) -> Bool {
+        switch mode {
+        case "windows", "mac": return true
+        case "ios", "android": return false
+        case "custom":
+            let value = custom.lowercased()
+            return value.contains("windows") || value.contains("macintosh") || value.contains("x11")
+        default:
+            return desktopMode
+        }
+    }
+
+    /// 日志与界面用的短名。
+    static func userAgentLabel(mode: String, resolved: String?) -> String {
+        switch mode {
+        case "ios": return "iOS Safari"
+        case "android": return "Android Chrome"
+        case "windows": return "Windows Chrome"
+        case "mac": return "macOS Safari"
+        case "custom": return resolved == nil ? "自定义（空白，用默认）" : "自定义"
+        default: return resolved == nil ? "默认" : "跟随桌面版"
+        }
+    }
 
     /// 移动版的 UA：WKWebView 默认串不带 Version/x.0 和 Safari/604.1，站点据此判定为
     /// 「App 内置浏览器」并降级播放器（简陋皮肤、画面点不动、弹幕框常驻抢点击）。
@@ -2249,11 +2302,13 @@ struct BrowserView: UIViewRepresentable {
                 context.coordinator.isSniffingEnabled != isSniffingEnabled ||
                 context.coordinator.isVideoSniffingEnabled != isVideoSniffingEnabled ||
                 context.coordinator.isAdRedirectBlockingEnabled != isAdRedirectBlockingEnabled ||
+                context.coordinator.appliedUserAgent != Self.resolvedUserAgent(mode: userAgentMode, custom: customUserAgent, desktopMode: isDesktopMode) ||
                 context.coordinator.appliedRuleVersion != adRuleEngine.compiledVersion
             existing.navigationDelegate = context.coordinator
             existing.uiDelegate = context.coordinator
             controller.observeProgress(of: existing)
-            existing.customUserAgent = isDesktopMode ? Self.desktopUserAgent : Self.mobileSafariUserAgent
+            existing.customUserAgent = Self.resolvedUserAgent(mode: userAgentMode, custom: customUserAgent, desktopMode: isDesktopMode)
+            context.coordinator.appliedUserAgent = existing.customUserAgent
             context.coordinator.isDesktopMode = isDesktopMode
             context.coordinator.stripMobilePrefix = stripMobilePrefix
             context.coordinator.zoomLevel = zoomLevel
@@ -2263,10 +2318,12 @@ struct BrowserView: UIViewRepresentable {
             context.coordinator.isAdRedirectBlockingEnabled = isAdRedirectBlockingEnabled
             context.coordinator.isPopupBlockingEnabled = isPopupBlockingEnabled
             let contentController = existing.configuration.userContentController
+            let effectiveDesktop = Self.effectiveDesktopLayout(mode: userAgentMode, custom: customUserAgent, desktopMode: isDesktopMode)
+            context.coordinator.effectiveDesktopLayout = effectiveDesktop
             installUserScripts(
                 in: contentController,
                 coordinator: context.coordinator,
-                desktopMode: isDesktopMode,
+                desktopMode: effectiveDesktop,
                 showConsole: showConsole
             )
             installContentRules(in: contentController, coordinator: context.coordinator)
@@ -2275,10 +2332,12 @@ struct BrowserView: UIViewRepresentable {
             return existing
         }
         let contentController = WKUserContentController()
+        let effectiveDesktop = Self.effectiveDesktopLayout(mode: userAgentMode, custom: customUserAgent, desktopMode: isDesktopMode)
+        context.coordinator.effectiveDesktopLayout = effectiveDesktop
         installUserScripts(
             in: contentController,
             coordinator: context.coordinator,
-            desktopMode: isDesktopMode,
+            desktopMode: effectiveDesktop,
             showConsole: showConsole,
             cosmeticForce: true
         )
@@ -2292,7 +2351,8 @@ struct BrowserView: UIViewRepresentable {
         configuration.userContentController = contentController
         // 默认内容模式跟着标签的桌面版设置走：逐次导航的 preferences 只覆盖那一次导航，
         // 创建时先对齐，reload / 复用文档这类导航也不会退回移动布局。
-        configuration.defaultWebpagePreferences.preferredContentMode = isDesktopMode ? .desktop : .recommended
+        configuration.defaultWebpagePreferences.preferredContentMode =
+            Self.effectiveDesktopLayout(mode: userAgentMode, custom: customUserAgent, desktopMode: isDesktopMode) ? .desktop : .recommended
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         // Keep media inside the page: website controls and player remain in charge.
         configuration.allowsInlineMediaPlayback = true
@@ -2301,7 +2361,8 @@ struct BrowserView: UIViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
-        webView.customUserAgent = isDesktopMode ? Self.desktopUserAgent : Self.mobileSafariUserAgent
+        webView.customUserAgent = Self.resolvedUserAgent(mode: userAgentMode, custom: customUserAgent, desktopMode: isDesktopMode)
+        context.coordinator.appliedUserAgent = webView.customUserAgent
         context.coordinator.isDesktopMode = isDesktopMode
         context.coordinator.stripMobilePrefix = stripMobilePrefix
         context.coordinator.zoomLevel = zoomLevel
@@ -2340,17 +2401,24 @@ struct BrowserView: UIViewRepresentable {
         let cosmeticRulesChanged = isAdRedirectBlockingEnabled &&
             context.coordinator.appliedCosmeticVersion != adRuleEngine.ruleVersion
         let desktopModeChanged = context.coordinator.isDesktopMode != isDesktopMode
+        let resolvedUserAgent = Self.resolvedUserAgent(mode: userAgentMode, custom: customUserAgent, desktopMode: isDesktopMode)
+        let userAgentChanged = context.coordinator.appliedUserAgent != resolvedUserAgent
+        let effectiveDesktop = Self.effectiveDesktopLayout(mode: userAgentMode, custom: customUserAgent, desktopMode: isDesktopMode)
+        let effectiveDesktopChanged = context.coordinator.effectiveDesktopLayout != effectiveDesktop
         let stripPrefixChanged = context.coordinator.stripMobilePrefix != stripMobilePrefix
         let sniffingChanged = context.coordinator.isSniffingEnabled != isSniffingEnabled
         let videoSniffingChanged = context.coordinator.isVideoSniffingEnabled != isVideoSniffingEnabled
 
         // 先同步 Coordinator 状态：正式导航和导航回调都读取这个模式。
-        if desktopModeChanged {
+        if desktopModeChanged || userAgentChanged {
             context.coordinator.isDesktopMode = isDesktopMode
-            webView.customUserAgent = isDesktopMode ? Self.desktopUserAgent : Self.mobileSafariUserAgent
+            context.coordinator.appliedUserAgent = resolvedUserAgent
+            context.coordinator.effectiveDesktopLayout = effectiveDesktop
+            webView.customUserAgent = resolvedUserAgent
+            webView.configuration.defaultWebpagePreferences.preferredContentMode = effectiveDesktop ? .desktop : .recommended
             AppDiagnostics.shared.log(
                 "DESKTOP",
-                "桌面模式切换 desktopMode=\(isDesktopMode) UA=\(isDesktopMode ? "Macintosh 桌面 UA" : "Safari 移动 UA") url=\(AppDiagnostics.safeURL(webView.url))"
+                "浏览器标识切换 desktopMode=\(isDesktopMode) mode=\(userAgentMode) UA=\(Self.userAgentLabel(mode: userAgentMode, resolved: resolvedUserAgent)) url=\(AppDiagnostics.safeURL(webView.url))"
             )
         }
         if stripPrefixChanged {
@@ -2376,7 +2444,8 @@ struct BrowserView: UIViewRepresentable {
             context.coordinator.webView = webView
         }
 
-        let needsScriptRebuild = desktopModeChanged || sniffingChanged || videoSniffingChanged ||
+        let needsScriptRebuild = desktopModeChanged || userAgentChanged || effectiveDesktopChanged ||
+            sniffingChanged || videoSniffingChanged ||
             cosmeticRulesChanged || adBlockToggled || consoleChanged
         if needsScriptRebuild {
             context.coordinator.isSniffingEnabled = isSniffingEnabled
@@ -2384,12 +2453,12 @@ struct BrowserView: UIViewRepresentable {
             installUserScripts(
                 in: webView.configuration.userContentController,
                 coordinator: context.coordinator,
-                desktopMode: isDesktopMode,
+                desktopMode: effectiveDesktop,
                 showConsole: showConsole
             )
             AppDiagnostics.shared.log(
                 "SNIFF",
-                "脚本更新 HLS=\(isSniffingEnabled) 普通视频=\(isVideoSniffingEnabled) 元素规则变化=\(cosmeticRulesChanged) 桌面视口=\(isDesktopMode)"
+                "脚本更新 HLS=\(isSniffingEnabled) 普通视频=\(isVideoSniffingEnabled) 元素规则变化=\(cosmeticRulesChanged) 桌面视口=\(effectiveDesktop)"
             )
         }
 
@@ -2401,7 +2470,7 @@ struct BrowserView: UIViewRepresentable {
 
         // 每轮 updateUIView 只选一个重载动作。makeUIView 复用分支的 existing.reload()
         // 是另一个生命周期入口，保留原行为，不宣称全局只有一次重载。
-        if desktopModeChanged,
+        if desktopModeChanged || userAgentChanged,
            let url = webView.url,
            ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
             let request = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 20)
@@ -2442,6 +2511,10 @@ struct BrowserView: UIViewRepresentable {
         var appliedRuleVersion = -1
         var appliedCosmeticVersion = -1
         var isDesktopMode = false
+        /// 上一轮真正设到 WebView 上的 UA：用来判断浏览器标识是否变了，变了要重载。
+        var appliedUserAgent: String?
+        /// 导航回调里要用的内容模式：浏览器标识选了 PC 串时也算桌面布局。
+        var effectiveDesktopLayout = false
         var stripMobilePrefix = false
         var zoomLevel: Double = 1
         /// 网页控制台是否已在这个标签上生效：只在值真正变化时注入 / 销毁，避免每轮刷新都跑一遍。
@@ -2632,7 +2705,7 @@ struct BrowserView: UIViewRepresentable {
             // 桌面版只换主文档的内容模式：iframe 一律保持默认，免得第三方卡片被撑成桌面布局。
             // 每次导航都要重新给一次，刷新 / 前进后退 / 地址栏输入才会都按当前标签的设置走。
             if isMainFrame {
-                preferences.preferredContentMode = isDesktopMode ? .desktop : .recommended
+                preferences.preferredContentMode = effectiveDesktopLayout ? .desktop : .recommended
             }
             if isMainFrame {
                 // 记下发起这次主框架导航的页面，响应阶段转下载时当 Referer 用
@@ -2685,7 +2758,7 @@ struct BrowserView: UIViewRepresentable {
             // 当前窗口是把整条请求重新发一次：非幂等请求只要 body 是现成的（不是流式），也能一起带过去。
             let canRewriteInCurrentTab = isIdempotentRequest
                 || (navigationAction.request.httpBody != nil && navigationAction.request.httpBodyStream == nil)
-            if isMainFrame, isDesktopMode, stripMobilePrefix,
+            if isMainFrame, effectiveDesktopLayout, stripMobilePrefix,
                let host = url.host?.lowercased(), host.hasPrefix("m."),
                var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
                 components.host = String(host.dropFirst(2))
@@ -2899,7 +2972,7 @@ struct BrowserView: UIViewRepresentable {
         /// 导航提交/完成后补同步当前文档模式，主要覆盖 bfcache 恢复；不保证早于页面内联脚本。
         func syncViewportScriptMode(_ webView: WKWebView) {
             guard controller.webView === webView else { return }
-            let enabled = isDesktopMode ? "true" : "false"
+            let enabled = effectiveDesktopLayout ? "true" : "false"
             webView.evaluateJavaScript(
                 "window.__dsViewport && window.__dsViewport.setEnabled(\(enabled));",
                 completionHandler: nil
@@ -2945,7 +3018,7 @@ struct BrowserView: UIViewRepresentable {
             let expectedURL = url
             let expectedWebViewID = controller.webViewID
             let expectedGeneration = viewportDiagnosticGeneration
-            let desktopMode = isDesktopMode
+            let desktopMode = effectiveDesktopLayout
             let defaultConfigMode = webView.configuration.defaultWebpagePreferences.preferredContentMode
             let defaultConfigModeText = (defaultConfigMode == .desktop) ? "desktop" : "recommended"
             let js = """

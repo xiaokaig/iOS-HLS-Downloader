@@ -17,11 +17,16 @@ struct BrowserTab: Identifiable {
     var zoomLevel: Double
     /// 网页控制台（eruda）：手动打开才注入，按标签记住，站内跳转后依然生效。
     var showConsole: Bool
+    /// 浏览器标识：auto 跟随桌面版开关，其余为内置 UA，custom 用用户填的串。
+    /// 按标签保存，专门对付那些按 UA 分流播放器 / 降级页面的站点。
+    var userAgentMode: String
+    var customUserAgent: String
 
     init(id: UUID = UUID(), url: String = "", title: String = "起始页",
          controller: BrowserController, openedAsLinkTarget: Bool = false,
          desktopMode: Bool = false, stripMobilePrefix: Bool = false,
-         zoomLevel: Double = 1.0, showConsole: Bool = false) {
+         zoomLevel: Double = 1.0, showConsole: Bool = false,
+         userAgentMode: String = "auto", customUserAgent: String = "") {
         self.id = id
         self.url = url
         self.title = title
@@ -31,6 +36,8 @@ struct BrowserTab: Identifiable {
         self.stripMobilePrefix = stripMobilePrefix
         self.zoomLevel = zoomLevel
         self.showConsole = showConsole
+        self.userAgentMode = userAgentMode
+        self.customUserAgent = customUserAgent
     }
 }
 
@@ -42,9 +49,12 @@ private struct SavedBrowserTab: Codable {
     var stripMobilePrefix: Bool
     var zoomLevel: Double
     var showConsole: Bool
+    var userAgentMode: String
+    var customUserAgent: String
 
     private enum CodingKeys: String, CodingKey {
-        case id, url, title, desktopMode, stripMobilePrefix, zoomLevel, showConsole
+        case id, url, title, desktopMode, stripMobilePrefix, zoomLevel, showConsole,
+             userAgentMode, customUserAgent
     }
 
     /// 自定义解码：老版本存下来的 browserTabs.v1 没有这些键，
@@ -61,6 +71,8 @@ private struct SavedBrowserTab: Codable {
             ?? (UserDefaults.standard.object(forKey: "browserZoomLevel") as? Double)
             ?? 1.0
         showConsole = try container.decodeIfPresent(Bool.self, forKey: .showConsole) ?? false
+        userAgentMode = try container.decodeIfPresent(String.self, forKey: .userAgentMode) ?? "auto"
+        customUserAgent = try container.decodeIfPresent(String.self, forKey: .customUserAgent) ?? ""
     }
 
     /// 编码保持常规写法：字段都写进去，新数据才能原样读回。
@@ -73,9 +85,12 @@ private struct SavedBrowserTab: Codable {
         try container.encode(stripMobilePrefix, forKey: .stripMobilePrefix)
         try container.encode(zoomLevel, forKey: .zoomLevel)
         try container.encode(showConsole, forKey: .showConsole)
+        try container.encode(userAgentMode, forKey: .userAgentMode)
+        try container.encode(customUserAgent, forKey: .customUserAgent)
     }
 
-    init(id: UUID, url: String, title: String, desktopMode: Bool, stripMobilePrefix: Bool, zoomLevel: Double, showConsole: Bool) {
+    init(id: UUID, url: String, title: String, desktopMode: Bool, stripMobilePrefix: Bool, zoomLevel: Double, showConsole: Bool,
+         userAgentMode: String, customUserAgent: String) {
         self.id = id
         self.url = url
         self.title = title
@@ -83,6 +98,8 @@ private struct SavedBrowserTab: Codable {
         self.stripMobilePrefix = stripMobilePrefix
         self.zoomLevel = zoomLevel
         self.showConsole = showConsole
+        self.userAgentMode = userAgentMode
+        self.customUserAgent = customUserAgent
     }
 }
 
@@ -121,7 +138,8 @@ final class BrowserTabManager: ObservableObject {
                 }
                 return BrowserTab(id: item.id, url: item.url, title: item.title, controller: controller,
                                   desktopMode: item.desktopMode, stripMobilePrefix: item.stripMobilePrefix,
-                                  zoomLevel: item.zoomLevel, showConsole: item.showConsole)
+                                  zoomLevel: item.zoomLevel, showConsole: item.showConsole,
+                                  userAgentMode: item.userAgentMode, customUserAgent: item.customUserAgent)
             }
             tabs = restoredTabs
             let requested = (UserDefaults.standard.string(forKey: activeKey)).flatMap(UUID.init(uuidString:))
@@ -204,6 +222,16 @@ final class BrowserTabManager: ObservableObject {
         persist()
     }
 
+    /// 改某个标签的浏览器标识：auto 跟随桌面版开关，其它值覆盖 UA。
+    func setUserAgent(tabID id: UUID, mode: String, custom: String?) {
+        guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = (custom ?? tabs[index].customUserAgent).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard tabs[index].userAgentMode != mode || tabs[index].customUserAgent != trimmed else { return }
+        tabs[index].userAgentMode = mode
+        tabs[index].customUserAgent = trimmed
+        persist()
+    }
+
     /// 开关某个标签的网页控制台（eruda）。关掉时页面里的悬浮球由 BrowserView 负责销毁。
     func setConsole(tabID id: UUID, enabled: Bool) {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return }
@@ -254,7 +282,8 @@ final class BrowserTabManager: ObservableObject {
         let values = tabs.map {
             SavedBrowserTab(id: $0.id, url: $0.url, title: $0.title,
                             desktopMode: $0.desktopMode, stripMobilePrefix: $0.stripMobilePrefix,
-                            zoomLevel: $0.zoomLevel, showConsole: $0.showConsole)
+                            zoomLevel: $0.zoomLevel, showConsole: $0.showConsole,
+                            userAgentMode: $0.userAgentMode, customUserAgent: $0.customUserAgent)
         }
         if let data = try? JSONEncoder().encode(values) {
             UserDefaults.standard.set(data, forKey: storageKey)
