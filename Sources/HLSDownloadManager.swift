@@ -618,7 +618,7 @@ final class HLSDownloadManager: ObservableObject {
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 lastError = error
-                if case HLSDownloadError.httpStatus(let code) = error { lastStatus = code }
+                if let hlsError = error as? HLSDownloadError, case .httpStatus(let code) = hlsError { lastStatus = code }
                 if attempt < 3 {
                     try await Task.sleep(for: .seconds(attempt))
                 }
@@ -658,7 +658,7 @@ final class HLSDownloadManager: ObservableObject {
             let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
             return !normalizedHost.isEmpty && (normalizedHost == domain || normalizedHost.hasSuffix("." + domain))
         }.map(\.name)).sorted().joined(separator: ",")
-        let statusText = status.map(String.init) ?? "-"
+        let statusText = status.map { String($0) } ?? "-"
         let message = "分片失败 index=\(index) host=\(host) status=\(statusText) "
             + "elapsed=\(String(format: "%.2f", elapsed))s retries=\(attempts) "
             + "error=\(errorKind(error)) query=[\(queryNames)] cookies=[\(cookieNames)]"
