@@ -99,9 +99,14 @@ final class BackgroundDownloadCenter: NSObject {
                     finishedAt: Date().timeIntervalSince1970
                 ))
             }
-            AppDiagnostics.shared.log("DOWNLOAD", "后台会话完成但队列条目已不在，已暂存待认领 文件=\(name)")
+            Task { @MainActor in
+                AppDiagnostics.shared.log("DOWNLOAD", "后台会话完成但队列条目已不在，已暂存待认领 文件=\(name)")
+            }
         } catch {
-            AppDiagnostics.shared.log("DOWNLOAD", "后台会话完成文件暂存失败：\(error.localizedDescription)")
+            let message = error.localizedDescription
+            Task { @MainActor in
+                AppDiagnostics.shared.log("DOWNLOAD", "后台会话完成文件暂存失败：\(message)")
+            }
         }
     }
 
