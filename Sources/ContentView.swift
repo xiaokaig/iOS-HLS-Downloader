@@ -1973,165 +1973,7 @@ struct ContentView: View {
     private var downloadsTab: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text("M3U8 解析").font(.headline)
-                            Spacer(minLength: 8)
-                            Text("解析后挑选清晰度").font(.caption2).foregroundStyle(.tertiary)
-                        }
-                        HStack(spacing: 8) {
-                            TextField("粘贴 m3u8 地址", text: $directURL, axis: .vertical)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.URL)
-                                .lineLimit(1...3)
-                                .padding(.horizontal, 11).padding(.vertical, 9)
-                                .background(Color(uiColor: .secondarySystemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                            Button {
-                                if let value = UIPasteboard.general.string { directURL = value }
-                            } label: {
-                                Image(systemName: "doc.on.clipboard").font(.body).frame(width: 40, height: 40)
-                            }.buttonStyle(.bordered)
-                        }
-                        Button(action: parseDirectURL) {
-                            if isInspecting { ProgressView().frame(maxWidth: .infinity) }
-                            else { Label("解析", systemImage: "text.magnifyingglass").frame(maxWidth: .infinity) }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
-                        .disabled(directURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isInspecting)
-                    }
-                    .padding(14)
-                    .background(.background, in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(uiColor: .separator).opacity(0.2)))
-
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text("下载").font(.headline)
-                            Spacer(minLength: 8)
-                            Text("MP4 / MP3 / PDF / ZIP / APK").font(.caption2).foregroundStyle(.tertiary)
-                        }
-                        HStack(spacing: 8) {
-                            TextField("粘贴文件直链", text: $directFileURL, axis: .vertical)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.URL)
-                                .lineLimit(1...3)
-                                .padding(.horizontal, 11).padding(.vertical, 9)
-                                .background(Color(uiColor: .secondarySystemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
-                            Button {
-                                if let value = UIPasteboard.general.string { directFileURL = value }
-                            } label: {
-                                Image(systemName: "doc.on.clipboard").font(.body).frame(width: 40, height: 40)
-                            }.buttonStyle(.bordered)
-                        }
-                        Button(action: startDirectFileURLDownload) {
-                            Label("下载", systemImage: "arrow.down.circle")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.regular)
-                        .disabled(directFileURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                    .padding(14)
-                    .background(.background, in: RoundedRectangle(cornerRadius: 16))
-                    .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(uiColor: .separator).opacity(0.2)))
-
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("下载队列").font(.title3.bold())
-                            Text("最多同时下载 3 个任务，其余自动排队")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Text("\(downloadQueue.activeCount) 进行中 · \(downloadQueue.queuedCount) 排队")
-                            .font(.caption.weight(.medium)).foregroundStyle(.blue)
-                    }
-
-                    FileCategoryChips(counts: queueCategoryCounts, selection: $selectedQueueCategory)
-                        .padding(.horizontal, -16)
-
-                    if downloadQueue.items.isEmpty {
-                        VStack(spacing: 10) {
-                            Image(systemName: "arrow.down.circle").font(.system(size: 38)).foregroundStyle(.tertiary)
-                            Text("队列为空").font(.headline)
-                            Text("从网页嗅探视频，或粘贴 M3U8 地址开始下载。")
-                                .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        }
-                        .frame(maxWidth: .infinity).padding(.vertical, 28)
-                        .background(.background, in: RoundedRectangle(cornerRadius: 16))
-                    } else {
-                        VStack(spacing: 8) {
-                            let visibleItems = downloadQueue.items.filter { selectedQueueCategory == .all || $0.fileCategory == selectedQueueCategory }
-                            if visibleItems.isEmpty {
-                                Text("该分类暂无任务").font(.caption).foregroundStyle(.secondary).padding()
-                            }
-                            ForEach(visibleItems) { item in
-                                DownloadQueueRow(
-                                    item: item,
-                                    onPause: { downloadQueue.pause(item) },
-                                    onResume: { downloadQueue.resume(item) },
-                                    onCancel: { downloadQueue.cancel(item) },
-                                    onRetry: { downloadQueue.retry(item) },
-                                    onRemove: { downloadQueue.remove(item) }
-                                )
-                                .background(.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .stroke(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5)
-                                )
-                            }
-                        }
-                        Button("清理已完成 / 失败 / 已取消记录") {
-                            downloadQueue.clearFinished()
-                        }
-                        .font(.caption)
-                        .disabled(!downloadQueue.items.contains { [.completed, .failed, .cancelled].contains($0.state) })
-                    }
-
-                    if !library.history.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("下载历史").font(.title3.bold())
-                                Spacer()
-                                Button("清空") {
-                                    let oldEntries = library.history
-                                    for entry in oldEntries { library.removeHistory(entry.id) }
-                                }.font(.caption).foregroundStyle(.secondary)
-                            }
-                            VStack(spacing: 0) {
-                                ForEach(Array(library.history.prefix(30))) { entry in
-                                    HStack(spacing: 10) {
-                                        Image(systemName: "film").foregroundStyle(.blue)
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(entry.fileName).font(.subheadline.weight(.medium)).lineLimit(1)
-                                            Text(entry.completedAt.formatted(date: .numeric, time: .shortened))
-                                                .font(.caption2).foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        if let url = URL(string: entry.fileURL), FileManager.default.fileExists(atPath: url.path) {
-                                            Button { openPlayer(url) } label: { Image(systemName: "play.circle").font(.title3) }
-                                            ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
-                                        }
-                                        Button(role: .destructive) { library.removeHistory(entry.id) } label: {
-                                            Image(systemName: "trash")
-                                        }.buttonStyle(.plain)
-                                    }.padding(.vertical, 8)
-                                    if entry.id != library.history.prefix(30).last?.id { Divider() }
-                                }
-                            }
-                            .padding(.horizontal, 12)
-                            .background(.background, in: RoundedRectangle(cornerRadius: 16))
-                        }
-                    }
-
-                    Label("最多 3 个任务并行；HLS 暂停后保留已下载分片，继续时从缓存恢复。切到后台会申请有限执行时间，时间耗尽后自动暂停，回到应用可继续。", systemImage: "info.circle")
-                        .font(.caption).foregroundStyle(.secondary)
-                }
-                .padding()
+                downloadsPageContent
             }
             .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle("下载管理")
@@ -2148,73 +1990,241 @@ struct ContentView: View {
         }
     }
 
+    private var downloadsPageContent: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            downloadsParseCard
+            downloadsFileLinkCard
+            downloadsQueueHeader
+            FileCategoryChips(counts: queueCategoryCounts, selection: $selectedQueueCategory)
+                .padding(.horizontal, -16)
+            downloadsQueueBody
+            downloadsHistoryCard
+            Label("最多 3 个任务并行；HLS 暂停后保留已下载分片，继续时从缓存恢复。切到后台会申请有限执行时间，时间耗尽后自动暂停，回到应用可继续。", systemImage: "info.circle")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding()
+    }
+
+    private var downloadsParseCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("M3U8 解析").font(.headline)
+                Spacer(minLength: 8)
+                Text("解析后挑选清晰度").font(.caption2).foregroundStyle(.tertiary)
+            }
+            HStack(spacing: 8) {
+                TextField("粘贴 m3u8 地址", text: $directURL, axis: .vertical)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .lineLimit(1...3)
+                    .padding(.horizontal, 11).padding(.vertical, 9)
+                    .background(Color(uiColor: .secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                Button {
+                    if let value = UIPasteboard.general.string { directURL = value }
+                } label: {
+                    Image(systemName: "doc.on.clipboard").font(.body).frame(width: 40, height: 40)
+                }.buttonStyle(.bordered)
+            }
+            Button(action: parseDirectURL) {
+                if isInspecting { ProgressView().frame(maxWidth: .infinity) }
+                else { Label("解析", systemImage: "text.magnifyingglass").frame(maxWidth: .infinity) }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+            .disabled(directURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isInspecting)
+        }
+        .padding(14)
+        .background(.background, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(uiColor: .separator).opacity(0.2)))
+    }
+
+    private var downloadsFileLinkCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("下载").font(.headline)
+                Spacer(minLength: 8)
+                Text("MP4 / MP3 / PDF / ZIP / APK").font(.caption2).foregroundStyle(.tertiary)
+            }
+            HStack(spacing: 8) {
+                TextField("粘贴文件直链", text: $directFileURL, axis: .vertical)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .lineLimit(1...3)
+                    .padding(.horizontal, 11).padding(.vertical, 9)
+                    .background(Color(uiColor: .secondarySystemBackground))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                Button {
+                    if let value = UIPasteboard.general.string { directFileURL = value }
+                } label: {
+                    Image(systemName: "doc.on.clipboard").font(.body).frame(width: 40, height: 40)
+                }.buttonStyle(.bordered)
+            }
+            Button(action: startDirectFileURLDownload) {
+                Label("下载", systemImage: "arrow.down.circle")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
+            .disabled(directFileURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .padding(14)
+        .background(.background, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color(uiColor: .separator).opacity(0.2)))
+    }
+
+    private var downloadsQueueHeader: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("下载队列").font(.title3.bold())
+                Text("最多同时下载 3 个任务，其余自动排队")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text("\(downloadQueue.activeCount) 进行中 · \(downloadQueue.queuedCount) 排队")
+                .font(.caption.weight(.medium)).foregroundStyle(.blue)
+        }
+    }
+
+    @ViewBuilder
+    private var downloadsQueueBody: some View {
+        if downloadQueue.items.isEmpty {
+            VStack(spacing: 10) {
+                Image(systemName: "arrow.down.circle").font(.system(size: 38)).foregroundStyle(.tertiary)
+                Text("队列为空").font(.headline)
+                Text("从网页嗅探视频，或粘贴 M3U8 地址开始下载。")
+                    .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            .frame(maxWidth: .infinity).padding(.vertical, 28)
+            .background(.background, in: RoundedRectangle(cornerRadius: 16))
+        } else {
+            VStack(spacing: 8) {
+                let visibleItems = downloadQueue.items.filter { selectedQueueCategory == .all || $0.fileCategory == selectedQueueCategory }
+                if visibleItems.isEmpty {
+                    Text("该分类暂无任务").font(.caption).foregroundStyle(.secondary).padding()
+                }
+                ForEach(visibleItems) { item in
+                    DownloadQueueRow(
+                        item: item,
+                        onPause: { downloadQueue.pause(item) },
+                        onResume: { downloadQueue.resume(item) },
+                        onCancel: { downloadQueue.cancel(item) },
+                        onRetry: { downloadQueue.retry(item) },
+                        onRemove: { downloadQueue.remove(item) }
+                    )
+                    .background(.background, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color(uiColor: .separator).opacity(0.22), lineWidth: 0.5)
+                    )
+                }
+            }
+            Button("清理已完成 / 失败 / 已取消记录") {
+                downloadQueue.clearFinished()
+            }
+            .font(.caption)
+            .disabled(!downloadQueue.items.contains { [.completed, .failed, .cancelled].contains($0.state) })
+        }
+    }
+
+    @ViewBuilder
+    private var downloadsHistoryCard: some View {
+        if !library.history.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("下载历史").font(.title3.bold())
+                    Spacer()
+                    Button("清空") {
+                        let oldEntries = library.history
+                        for entry in oldEntries { library.removeHistory(entry.id) }
+                    }.font(.caption).foregroundStyle(.secondary)
+                }
+                VStack(spacing: 0) {
+                    ForEach(Array(library.history.prefix(30))) { entry in
+                        HStack(spacing: 10) {
+                            Image(systemName: "film").foregroundStyle(.blue)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(entry.fileName).font(.subheadline.weight(.medium)).lineLimit(1)
+                                Text(entry.completedAt.formatted(date: .numeric, time: .shortened))
+                                    .font(.caption2).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if let url = URL(string: entry.fileURL), FileManager.default.fileExists(atPath: url.path) {
+                                Button { openPlayer(url) } label: { Image(systemName: "play.circle").font(.title3) }
+                                ShareLink(item: url) { Image(systemName: "square.and.arrow.up") }
+                            }
+                            Button(role: .destructive) { library.removeHistory(entry.id) } label: {
+                                Image(systemName: "trash")
+                            }.buttonStyle(.plain)
+                        }.padding(.vertical, 8)
+                        if entry.id != library.history.prefix(30).last?.id { Divider() }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .background(.background, in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
+    }
+
     private var filesTab: some View {
         NavigationStack {
-            Group {
-                if localFiles.isEmpty {
-                    VStack(spacing: 12) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 44))
-                            .foregroundStyle(.tertiary)
-                        Text("还没有下载文件").font(.headline)
-                        Text("完成下载的视频会显示在这里。")
-                            .font(.subheadline).foregroundStyle(.secondary)
+            filesTabWithPlayer
+                .navigationTitle("已下载")
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        filesSortMenu
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(uiColor: .systemGroupedBackground))
-                } else {
-                    VStack(spacing: 0) {
-                        FileCategoryChips(counts: fileCategoryCounts, selection: $selectedFileCategory)
-                        List {
-                            if fileGroups.isEmpty {
-                                Text("「\(selectedFileCategory.rawValue)」里还没有文件")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .padding(.vertical, 30)
-                                    .listRowBackground(Color.clear)
-                                    .listRowSeparator(.hidden)
-                            }
-                            ForEach(fileGroups) { group in
-                                Section {
-                                    ForEach(group.files, id: \.absoluteString) { url in
-                                        fileRow(url)
-                                    }
-                                } header: {
-                                    Text(group.title)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .listStyle(.plain)
-                        .scrollContentBackground(.hidden)
-                        .refreshable { refreshFiles() }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button(action: refreshFiles) { Image(systemName: "arrow.clockwise") }
                     }
-                    .background(Color(uiColor: .systemGroupedBackground))
+                }
+        }
+    }
+
+    private var filesSortMenu: some View {
+        Menu {
+            Picker("排序", selection: $fileSortOrder) {
+                ForEach(FileSortOrder.allCases) { order in
+                    Text(order.rawValue).tag(order)
                 }
             }
-            .navigationTitle("已下载")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Picker("排序", selection: $fileSortOrder) {
-                            ForEach(FileSortOrder.allCases) { order in
-                                Text(order.rawValue).tag(order)
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "arrow.up.arrow.down")
-                    }
-                    .accessibilityLabel("排序方式")
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: refreshFiles) { Image(systemName: "arrow.clockwise") }
+        } label: {
+            Image(systemName: "arrow.up.arrow.down")
+        }
+        .accessibilityLabel("排序方式")
+    }
+
+    private var filesTabWithPlayer: some View {
+        filesTabWithRename
+            .fullScreenCover(isPresented: Binding(
+                get: { localPlayingURL != nil },
+                set: { if !$0 { localPlayingURL = nil } }
+            )) {
+                if let url = localPlayingURL {
+                    HLSPlayerScreen(url: url, onClose: { localPlayingURL = nil })
+                        .background(.black)
                 }
             }
+    }
+
+    private var filesTabWithRename: some View {
+        filesTabWithDeletePrompt
             .sheet(item: $sharingFile) { request in
                 FileShareSheet(url: request.url)
             }
+            .alert("重命名文件", isPresented: $showingRename) {
+                TextField("文件名", text: $renameText)
+                Button("保存") { renameSelectedFile() }
+                Button("取消", role: .cancel) { renameTarget = nil }
+            } message: {
+                Text("文件扩展名会自动保留。")
+            }
+    }
+
+    private var filesTabWithDeletePrompt: some View {
+        filesTabList
             .confirmationDialog(
                 "已生成 MP4",
                 isPresented: $showingDeleteSourcePrompt,
@@ -2231,21 +2241,51 @@ struct ContentView: View {
             } message: {
                 Text("是否删除源文件 \(pendingDeleteSourceURL?.lastPathComponent ?? "TS")？")
             }
-            .alert("重命名文件", isPresented: $showingRename) {
-                TextField("文件名", text: $renameText)
-                Button("保存") { renameSelectedFile() }
-                Button("取消", role: .cancel) { renameTarget = nil }
-            } message: {
-                Text("文件扩展名会自动保留。")
-            }
-            .fullScreenCover(isPresented: Binding(
-                get: { localPlayingURL != nil },
-                set: { if !$0 { localPlayingURL = nil } }
-            )) {
-                if let url = localPlayingURL {
-                    HLSPlayerScreen(url: url, onClose: { localPlayingURL = nil })
-                        .background(.black)
+    }
+
+    private var filesTabList: some View {
+        Group {
+            if localFiles.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 44))
+                        .foregroundStyle(.tertiary)
+                    Text("还没有下载文件").font(.headline)
+                    Text("完成下载的视频会显示在这里。")
+                        .font(.subheadline).foregroundStyle(.secondary)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(uiColor: .systemGroupedBackground))
+            } else {
+                VStack(spacing: 0) {
+                    FileCategoryChips(counts: fileCategoryCounts, selection: $selectedFileCategory)
+                    List {
+                        if fileGroups.isEmpty {
+                            Text("「\(selectedFileCategory.rawValue)」里还没有文件")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 30)
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                        }
+                        ForEach(fileGroups) { group in
+                            Section {
+                                ForEach(group.files, id: \.absoluteString) { url in
+                                    fileRow(url)
+                                }
+                            } header: {
+                                Text(group.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .refreshable { refreshFiles() }
+                }
+                .background(Color(uiColor: .systemGroupedBackground))
             }
         }
     }
