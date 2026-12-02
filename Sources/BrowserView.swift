@@ -154,6 +154,9 @@ final class BrowserController: ObservableObject {
     /// 不节流会把刚打开的首屏连着刷两次。
     var lastRuleReloadKey: String?
     var lastRuleReloadAt = Date.distantPast
+    /// 控制器出生时刻。冷启动那几秒里元素规则才装好，而首条导航往往已经响应完，
+    /// 这时补一次整页重载就是白屏翻倍 + 闪烁，所以这段时间里不补刷，规则留给下次导航。
+    let launchedAt = Date()
     struct BlockedNavigation: Identifiable {
         let id = UUID()
         let url: URL
@@ -2122,6 +2125,16 @@ struct BrowserView: UIViewRepresentable {
             } else if reason == "typing" {
                 AppDiagnostics.shared.log("ADBLOCK", "规则已更新，用户正在输入，跳过强制刷新，规则下次导航生效")
             } else {
+                // 冷启动首屏：元素规则装好的时间点落在首条导航之后，
+                // 页面这时通常刚响应完，补重载等于把白屏翻倍再闪一下。留给下次导航生效。
+                let sinceLaunch = Date().timeIntervalSince(controller.launchedAt)
+                if sinceLaunch < 10 {
+                    AppDiagnostics.shared.log(
+                        "ADBLOCK",
+                        "冷启动首屏（启动后 \(String(format: "%.1f", sinceLaunch)) 秒），跳过补重载，规则下次导航生效 url=\(AppDiagnostics.safeURL(target))"
+                    )
+                    return
+                }
                 let key = target.absoluteString
                 if controller.lastRuleReloadKey == key,
                    Date().timeIntervalSince(controller.lastRuleReloadAt) < 6 {

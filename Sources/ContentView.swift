@@ -3842,6 +3842,11 @@ struct ContentView: View {
 struct AppDiagnosticsLogView: View {
     @ObservedObject private var diagnostics = AppDiagnostics.shared
     @State private var showFullLog = false
+    /// 点完立刻回一行字，2.5 秒后自动消失；这页以前点完屏幕毫无变化，看不出复制到底成功没有。
+    @State private var copyHint: String?
+    @State private var copyHintToken = 0
+    @State private var refreshHint: String?
+    @State private var refreshHintToken = 0
 
     private var previewText: String {
         let text = diagnostics.recentText
@@ -3855,17 +3860,35 @@ struct AppDiagnosticsLogView: View {
         List {
             Section {
                 Button {
-                    UIPasteboard.general.string = diagnostics.copyRecent(maxLines: 200)
+                    copyRecentLog()
                 } label: {
-                    Label("复制最近 200 行", systemImage: "doc.on.doc")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("复制最近 200 行", systemImage: "doc.on.doc")
+                        if let copyHint {
+                            Text(copyHint)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 ShareLink(item: diagnostics.exportURL()) {
                     Label("导出日志文件", systemImage: "square.and.arrow.up")
                 }
                 Button {
-                    diagnostics.refresh()
+                    refreshLog()
                 } label: {
-                    Label("刷新日志", systemImage: "arrow.clockwise")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Label("刷新日志", systemImage: "arrow.clockwise")
+                        if let refreshHint {
+                            Text(refreshHint)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
             }
 
@@ -3888,6 +3911,55 @@ struct AppDiagnosticsLogView: View {
         .navigationTitle("诊断日志")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { diagnostics.refresh() }
+    }
+
+    /// 复制：先确认真有内容再写剪贴板，成功和失败都给触感和一行字。
+    /// 之前只写剪贴板就返回，日志为空时也一样安静，用户没法判断复制上没有。
+    private func copyRecentLog() {
+        let text = diagnostics.copyRecent(maxLines: 200)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true).count
+        AppDiagnostics.shared.log("UI", "点击复制日志 行数=\(lines) 字符=\(text.count)")
+        guard lines > 0, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            flashCopyHint("没有可复制的日志")
+            return
+        }
+        UIPasteboard.general.string = text
+        // 回读一次：极少见的情况下剪贴板没吃下这次写入，直接说"已复制"就成了假汇报。
+        guard (UIPasteboard.general.string ?? "").isEmpty == false else {
+            AppDiagnostics.shared.log("UI", "复制日志失败：写入后回读为空")
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            flashCopyHint("剪贴板没写入，再点一次")
+            return
+        }
+        AppDiagnostics.shared.log("UI", "复制日志成功 行数=\(lines)")
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        flashCopyHint("已复制 \(lines) 行")
+    }
+
+    private func refreshLog() {
+        diagnostics.refresh()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let count = diagnostics.recentText.split(separator: "\n", omittingEmptySubsequences: true).count
+        flashRefreshHint(count > 0 ? "已刷新 · \(count) 行" : "日志还是空的")
+    }
+
+    private func flashCopyHint(_ text: String) {
+        copyHint = text
+        copyHintToken += 1
+        let token = copyHintToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if copyHintToken == token { copyHint = nil }
+        }
+    }
+
+    private func flashRefreshHint(_ text: String) {
+        refreshHint = text
+        refreshHintToken += 1
+        let token = refreshHintToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            if refreshHintToken == token { refreshHint = nil }
+        }
     }
 }
 
