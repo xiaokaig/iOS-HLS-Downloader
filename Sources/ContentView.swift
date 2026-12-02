@@ -2226,75 +2226,87 @@ struct ContentView: View {
         }
     }
 
+    private var settingsBrowseSection: some View {
+        Section {
+            NavigationLink {
+                browsingSettingsPage
+            } label: {
+                settingsRow("主页与搜索", browsingSummary, "safari")
+            }
+            NavigationLink {
+                sniffingSettingsPage
+            } label: {
+                settingsRow("嗅探与拦截", sniffingSummary, "dot.radiowaves.left.and.right")
+            }
+            NavigationLink {
+                adFilterSettingsPage
+            } label: {
+                settingsRow("广告拦截", adFilterSummary, "shield.lefthalf.filled")
+            }
+            NavigationLink {
+                BrowserDataView(library: library)
+            } label: {
+                settingsRow("隐私与数据", "Cookie、网站存储、缓存与历史", "trash")
+            }
+        } header: {
+            Text("浏览")
+        }
+    }
+
+    private var settingsDownloadSection: some View {
+        Section {
+            NavigationLink {
+                downloadSettingsPage
+            } label: {
+                settingsRow("下载与转封装", "分片 6 路并发 · 输出到 App 文稿目录", "arrow.down.circle")
+            }
+            NavigationLink {
+                TVBoxSourceView(
+                    downloadQueue: downloadQueue,
+                    onOpenDownloads: { openDownloadsFromSettings() },
+                    onOpenFiles: { openFilesFromSettings() }
+                )
+            } label: {
+                settingsRow("视频源", tvboxSourceSummary, "play.tv")
+            }
+            NavigationLink {
+                alistSettingsPage
+            } label: {
+                settingsRow("AList 连接", alistSummary, "icloud.and.arrow.up")
+            }
+            Button {
+                downloadQueue.requestNotificationPermission()
+            } label: {
+                HStack(spacing: 12) {
+                    settingsIcon("bell.badge")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("下载完成通知").foregroundStyle(.primary)
+                        Text("点按申请通知权限").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        } header: {
+            Text("下载")
+        }
+    }
+
+    private var settingsAboutSection: some View {
+        Section("关于") {
+            NavigationLink {
+                AppUpdateView()
+            } label: {
+                settingsRow("检查更新", "当前 \(BuildIdentity.appVersion) (\(BuildIdentity.buildNumber))", "arrow.down.circle")
+            }
+        }
+    }
+
     private var settingsTab: some View {
         NavigationStack {
             List {
-                Section {
-                    NavigationLink {
-                        browsingSettingsPage
-                    } label: {
-                        settingsRow("主页与搜索", browsingSummary, "safari")
-                    }
-                    NavigationLink {
-                        sniffingSettingsPage
-                    } label: {
-                        settingsRow("嗅探与拦截", sniffingSummary, "dot.radiowaves.left.and.right")
-                    }
-                    NavigationLink {
-                        adFilterSettingsPage
-                    } label: {
-                        settingsRow("广告拦截", adFilterSummary, "shield.lefthalf.filled")
-                    }
-                    NavigationLink {
-                        BrowserDataView(library: library)
-                    } label: {
-                        settingsRow("隐私与数据", "Cookie、网站存储、缓存与历史", "trash")
-                    }
-                } header: {
-                    Text("浏览")
-                }
-                Section {
-                    NavigationLink {
-                        downloadSettingsPage
-                    } label: {
-                        settingsRow("下载与转封装", "分片 6 路并发 · 输出到 App 文稿目录", "arrow.down.circle")
-                    }
-                    NavigationLink {
-                        TVBoxSourceView(
-                            downloadQueue: downloadQueue,
-                            onOpenDownloads: { openDownloadsFromSettings() },
-                            onOpenFiles: { openFilesFromSettings() }
-                        )
-                    } label: {
-                        settingsRow("视频源", tvboxSourceSummary, "play.tv")
-                    }
-                    NavigationLink {
-                        alistSettingsPage
-                    } label: {
-                        settingsRow("AList 连接", alistSummary, "icloud.and.arrow.up")
-                    }
-                    Button {
-                        downloadQueue.requestNotificationPermission()
-                    } label: {
-                        HStack(spacing: 12) {
-                            settingsIcon("bell.badge")
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("下载完成通知").foregroundStyle(.primary)
-                                Text("点按申请通知权限").font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                    }
-                } header: {
-                    Text("下载")
-                }
-                Section("关于") {
-                    NavigationLink {
-                        AppUpdateView()
-                    } label: {
-                        settingsRow("检查更新", "当前 \(BuildIdentity.appVersion) (\(BuildIdentity.buildNumber))", "arrow.down.circle")
-                    }
-                }
+                settingsBrowseSection
+                settingsDownloadSection
+                settingsAboutSection
             }
             .navigationTitle("设置")
         }
@@ -2485,6 +2497,10 @@ struct ContentView: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
+    private var sniffBlacklistCountText: String {
+        videoSniffBlacklistHosts.isEmpty ? "无" : "\(videoSniffBlacklistHosts.count) 个站点"
+    }
+
     private var sniffingSettingsPage: some View {
         List {
             Section {
@@ -2496,9 +2512,7 @@ struct ContentView: View {
                     HStack {
                         Text("嗅探黑名单")
                         Spacer(minLength: 12)
-                        Text(videoSniffBlacklistHosts.isEmpty
-                             ? "无"
-                             : "\(videoSniffBlacklistHosts.count) 个站点")
+                        Text(sniffBlacklistCountText)
                             .foregroundStyle(.secondary)
                     }
                 }
