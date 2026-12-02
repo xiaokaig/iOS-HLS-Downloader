@@ -3,6 +3,7 @@ import AVKit
 import AVFoundation
 import WebKit
 import UIKit
+import Combine
 
 struct LocalVideoThumbnail: View {
     let url: URL
@@ -303,6 +304,9 @@ struct ContentView: View {
     // Local files
     @State private var localFiles: [URL] = []
     @State private var packagingFiles: Set<String> = []
+    /// 手动封装 TS 的实时状态：以前只有一个转圈图标，长片封装几分钟看不到任何进展。
+    @State private var packageStatus: [String: String] = [:]
+    @State private var packageCancellables: [String: AnyCancellable] = [:]
     @State private var playingURL: URL?
     @State private var localPlayingURL: URL?
     @State private var playingHeaders: [String: String] = [:]
@@ -3634,8 +3638,12 @@ struct ContentView: View {
         // 连点两次会各起一轮封装，产出一堆 -UUID.mp4；同一文件只允许跑一轮。
         guard !packagingFiles.contains(url.path) else { return }
         packagingFiles.insert(url.path)
+        packageStatus[url.path] = "正在封装 MP4…"
+        let packager = HLSDownloadManager()
+        packageCancellables[url.path] = packager.$status
+            .receive(on: DispatchQueue.main)
+            .sink { value in packageStatus[url.path] = value }
         Task {
-            let packager = HLSDownloadManager()
             do {
                 _ = try await packager.packageExistingTransportStream(url)
                 refreshFiles()
@@ -3645,6 +3653,8 @@ struct ContentView: View {
             } catch {
                 errorMessage = "TS 封装失败：\(error.localizedDescription)"
             }
+            packageCancellables[url.path] = nil
+            packageStatus[url.path] = nil
             packagingFiles.remove(url.path)
         }
     }
@@ -3703,6 +3713,7 @@ struct ContentView: View {
             isUploading: alistUploader.currentFilePath == url.path,
             uploadProgress: alistUploader.progress,
             isPackaging: packagingFiles.contains(url.path),
+            packagingStatus: packageStatus[url.path],
             onOpen: {
                 if DownloadFileCategory.classify(url) == .video { openPlayer(url) }
             },
@@ -3834,6 +3845,9 @@ struct ContentView: View {
             }
             uploaded.remove(url.absoluteString)
             packagingFiles.remove(url.path)
+            packageStatus[url.path] = nil
+            packageCancellables[url.path]?.cancel()
+            packageCancellables[url.path] = nil
         }
         if uploaded != uploadedFileURLs {
             uploadedFileURLsJSON = uploaded.sorted().joined(separator: "\n")

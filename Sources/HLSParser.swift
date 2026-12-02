@@ -32,6 +32,9 @@ enum HLSParser {
         var pendingDiscontinuity = false
         var isAdBreak = false
         var adBreakRemaining: Double?
+        /// 广告插播的时长兜底：源站经常写 CUE-OUT 却不给秒数，或 DATERANGE 没有 DURATION，
+        /// 以前这种标记会一直挂着把整片都标成广告。这里给一个分片数上限，到点自动解除。
+        var adBreakRemainingSegments = 0
 
         for line in lines where !line.isEmpty {
             if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
@@ -76,15 +79,19 @@ enum HLSParser {
                 let raw = line.split(separator: ":", maxSplits: 1).last.map(String.init) ?? ""
                 let durationToken = raw.split(separator: ",").first.map(String.init) ?? ""
                 adBreakRemaining = Double(durationToken)
+                // 有明确时长给宽一点的硬上限（防时长写错，比如 9999 秒）；没时长就按 30 片兜底。
+                adBreakRemainingSegments = adBreakRemaining == nil ? 30 : 60
             } else if line.hasPrefix("#EXT-X-CUE-IN") || line.hasPrefix("#EXT-X-SCTE35-IN:") {
                 isAdBreak = false
                 adBreakRemaining = nil
+                adBreakRemainingSegments = 0
             } else if line.hasPrefix("#EXT-X-DATERANGE:") {
                 let attrs = attributes(String(line.dropFirst("#EXT-X-DATERANGE:".count)))
                 let marker = ((attrs["CLASS"] ?? "") + " " + (attrs["SCTE35-OUT"] ?? "")).lowercased()
                 if marker.contains("ad") || marker.contains("interstitial") || marker.contains("splice") || attrs["SCTE35-OUT"] != nil {
                     isAdBreak = true
-                    adBreakRemaining = Double(attrs["DURATION"] ?? "")
+                    adBreakRemaining = Double(attrs["DURATION"] ?? attrs["PLANNED-DURATION"] ?? "")
+                    adBreakRemainingSegments = adBreakRemaining == nil ? 30 : 60
                 }
             } else if line == "#EXT-X-DISCONTINUITY" {
                 pendingDiscontinuity = true
@@ -121,7 +128,15 @@ enum HLSParser {
                 if let remaining = adBreakRemaining {
                     let nextRemaining = max(0, remaining - pendingDuration)
                     adBreakRemaining = nextRemaining
-                    if nextRemaining <= 0 { isAdBreak = false; adBreakRemaining = nil }
+                    if nextRemaining <= 0 { isAdBreak = false; adBreakRemaining = nil; adBreakRemainingSegments = 0 }
+                }
+                // 没有时长（或时长写得太离谱）时按分片数兜底，避免整片被判成广告。
+                if isAdBreak {
+                    adBreakRemainingSegments -= 1
+                    if adBreakRemainingSegments <= 0 {
+                        isAdBreak = false
+                        adBreakRemaining = nil
+                    }
                 }
                 nextSequence += 1
                 pendingDuration = 0

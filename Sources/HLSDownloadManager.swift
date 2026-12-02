@@ -71,6 +71,10 @@ final class HLSDownloadManager: ObservableObject {
     private var expectedContentSeconds: Double?
     /// 后台时间快到期时的"软暂停"：不再派发新分片，等在飞的几片下完再退出。
     private var softPauseRequested = false
+    /// 手动封装 TS 时，按 sourceURL.path 记住各自的输出文件和进度轮询，
+    /// 允许同时封多个文件也不互相串。
+    private var packageDestinations: [String: URL] = [:]
+    private var packageMonitors: [String: Task<Void, Never>] = [:]
 
     /// 只让当前在飞的分片下完，不再派新的。比直接 cancel 好在不会把半截分片留在盘上。
     func requestSoftPause() {
@@ -401,9 +405,43 @@ final class HLSDownloadManager: ObservableObject {
             throw HLSDownloadError.invalidResponse
         }
         expectedContentSeconds = nil
-        let result = try await remuxTransportStream(sourceURL, discontinuityOffsets: [], expectedSeconds: nil)
+        progress = 0
+        status = "正在封装 MP4…"
+        startPackageMonitor(for: sourceURL, sourceSize: Self.fileSize(sourceURL))
+        defer {
+            packageMonitors[sourceURL.path]?.cancel()
+            packageMonitors[sourceURL.path] = nil
+            packageDestinations[sourceURL.path] = nil
+        }
+        let result = try await remuxTransportStream(
+            sourceURL, discontinuityOffsets: [], expectedSeconds: nil, progressKey: sourceURL.path
+        )
+        progress = 1
+        status = "封装完成"
         outputURL = result
         return result
+    }
+
+    /// 手动封装时输出大小和源 TS 大致同量级，拿它做分母轮询输出文件，
+    /// 百分比虽然不是逐帧精确，但至少不是一直转圈没有数。
+    private func startPackageMonitor(for sourceURL: URL, sourceSize: Int64) {
+        packageMonitors[sourceURL.path]?.cancel()
+        guard sourceSize > 0 else { return }
+        let key = sourceURL.path
+        packageMonitors[key] = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                guard let self = self, !Task.isCancelled else { return }
+                guard let destination = self.packageDestinations[key] else { continue }
+                let written = Self.fileSize(destination)
+                guard written > 0 else { continue }
+                let ratio = min(0.97, Double(written) / Double(sourceSize))
+                if ratio > self.progress {
+                    self.progress = ratio
+                    self.status = "封装中 \(Int(ratio * 100))%"
+                }
+            }
+        }
     }
 
     func discardResumeCache() {
@@ -696,13 +734,15 @@ final class HLSDownloadManager: ObservableObject {
         return "\(ns.domain)#\(ns.code)"
     }
 
-    private func remuxTransportStream(_ sourceURL: URL, discontinuityOffsets: [UInt64], expectedSeconds: Double?) async throws -> URL {
+    private func remuxTransportStream(_ sourceURL: URL, discontinuityOffsets: [UInt64], expectedSeconds: Double?, progressKey: String? = nil) async throws -> URL {
         var destination = sourceURL.deletingPathExtension().appendingPathExtension("mp4")
         if FileManager.default.fileExists(atPath: destination.path) {
             let stem = sourceURL.deletingPathExtension().lastPathComponent
             destination = sourceURL.deletingLastPathComponent().appendingPathComponent("\(stem)-\(UUID().uuidString.prefix(8)).mp4")
         }
         try? FileManager.default.removeItem(at: destination)
+        if let progressKey { packageDestinations[progressKey] = destination }
+        defer { if let progressKey { packageDestinations[progressKey] = nil } }
         do {
             let boundaries = Array(Set(discontinuityOffsets)).sorted()
             if boundaries.isEmpty {
@@ -723,6 +763,7 @@ final class HLSDownloadManager: ObservableObject {
             for (index, chunk) in chunks.enumerated() {
                 try Task.checkCancellation()
                 status = "分段转封装：\(index + 1)/\(chunks.count)"
+                progress = min(0.9, Double(index) / Double(max(1, chunks.count)) * 0.9)
                 let partMP4 = temporaryDirectory.appendingPathComponent("part-\(index + 1).mp4")
                 let asset = AVURLAsset(url: chunk)
                 try await exportAssetToMP4(asset, destination: partMP4, expectedSeconds: nil)

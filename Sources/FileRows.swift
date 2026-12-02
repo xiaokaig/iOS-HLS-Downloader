@@ -47,6 +47,8 @@ struct DownloadedFileRow: View {
     let isUploading: Bool
     let uploadProgress: Double
     let isPackaging: Bool
+    /// 封装中的实时状态（"封装中 42%" / "分段转封装：3/9"），没有就是 nil。
+    let packagingStatus: String?
     let onOpen: () -> Void
     let onUpload: () -> Void
 
@@ -165,6 +167,13 @@ struct DownloadedFileRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
+
+            if isPackaging, let packagingStatus = packagingStatus {
+                Text(packagingStatus)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .lineLimit(1)
+            }
         }
     }
 }
