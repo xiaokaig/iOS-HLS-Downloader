@@ -2249,20 +2249,6 @@ struct BrowserView: UIViewRepresentable {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
     }
 
-    /// 只重跑 cosmetic 脚本，不重新导航。
-    private func applyCosmeticRulesNow(in webView: WKWebView) {
-        guard isAdRedirectBlockingEnabled, let source = adRuleEngine.cosmeticScript() else { return }
-        // 记成已应用，避免同一版本再走一遍 updateUIView 的补注入。
-        appliedCosmeticVersion = adRuleEngine.ruleVersion
-        webView.evaluateJavaScript(source) { _, error in
-            if let error {
-                AppDiagnostics.shared.log("ADBLOCK", "元素规则热更新失败，将在下次导航生效：\(error.localizedDescription)")
-            } else {
-                AppDiagnostics.shared.log("ADBLOCK", "元素规则已热更新，未重载页面")
-            }
-        }
-    }
-
     func makeCoordinator() -> Coordinator {
         if let existing = controller.retainedCoordinator as? Coordinator {
             existing.onCapture = onCapture
@@ -2524,6 +2510,20 @@ struct BrowserView: UIViewRepresentable {
         var tabAddress = ""
         /// 元素规则变化后待执行的那次重载，连续的版本变化只保留最后一个。
         var pendingCosmeticReload: DispatchWorkItem?
+        /// 只重跑 cosmetic 脚本，不重新导航。放在 Coordinator 里是因为它要读
+        /// 本协调器上的 appliedCosmeticVersion 和规则引擎。
+        func applyCosmeticRulesNow(in webView: WKWebView) {
+            guard isAdRedirectBlockingEnabled, let source = adRuleEngine.cosmeticScript() else { return }
+            // 记成已应用，避免同一版本再走一遍 updateUIView 的补注入。
+            appliedCosmeticVersion = adRuleEngine.ruleVersion
+            webView.evaluateJavaScript(source) { _, error in
+                if let error {
+                    AppDiagnostics.shared.log("ADBLOCK", "元素规则热更新失败，将在下次导航生效：\(error.localizedDescription)")
+                } else {
+                    AppDiagnostics.shared.log("ADBLOCK", "元素规则已热更新，未重载页面")
+                }
+            }
+        }
         /// 上一次因为元素规则变化真正重载页面时间，用来压住连刷。
         var lastCosmeticReloadAt: Date?
         /// 最近一次主框架导航的 Referer：响应阶段拿不到导航动作，转下载时用它当来源页。

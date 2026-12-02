@@ -1013,38 +1013,8 @@ struct ContentView: View {
                         Text("长按 Cookie 行可复制为请求头格式。")
                     }
                 }
+                userAgentSection
                 Section {
-                    Picker("浏览器标识", selection: activeUserAgentModeBinding) {
-                        Text("跟随桌面版").tag("auto")
-                        Text("iOS Safari").tag("ios")
-                        Text("Android Chrome").tag("android")
-                        Text("Windows Chrome").tag("windows")
-                        Text("macOS Safari").tag("mac")
-                        Text("自定义").tag("custom")
-                    }
-                    if tabManager.activeTab.userAgentMode == "custom" {
-                        VStack(alignment: .leading, spacing: 6) {
-                            TextField("粘贴自定义 UA", text: $userAgentDraft, axis: .vertical)
-                                .font(.caption.monospaced())
-                                .lineLimit(2...4)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            HStack {
-                                Button("应用并重载") {
-                                    tabManager.setUserAgent(tabID: tabManager.activeTabID,
-                                                            mode: "custom",
-                                                            custom: userAgentDraft)
-                                }
-                                .font(.footnote)
-                                .disabled(userAgentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                          == tabManager.activeTab.customUserAgent)
-                                Spacer()
-                                Text("留空则用标准 iOS Safari")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
                     Toggle("桌面版网站", isOn: activeDesktopModeBinding)
                     Toggle("桌面版时去除 m. 前缀", isOn: activeStripMobilePrefixBinding)
                         .disabled(!tabManager.activeTab.desktopMode)
@@ -2563,6 +2533,57 @@ struct ContentView: View {
                 )
             }
         )
+    }
+
+    /// 自定义 UA 是否可以提交：只在真的改动了草稿时才允许点「应用并重载」。
+    private var canApplyCustomUserAgent: Bool {
+        let draft = userAgentDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return draft != tabManager.activeTab.customUserAgent
+    }
+
+    /// 自定义 UA 编辑区。单独抽出来是为了让工具箱的 body 保持扁平，
+    /// 一长串修饰符 + 内联条件塞在 Section 里会把类型检查拖到超时。
+    private var customUserAgentEditor: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField("粘贴自定义 UA", text: $userAgentDraft, axis: .vertical)
+                .font(.caption.monospaced())
+                .lineLimit(2...4)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            HStack {
+                Button("应用并重载") {
+                    tabManager.setUserAgent(tabID: tabManager.activeTabID,
+                                            mode: "custom",
+                                            custom: userAgentDraft)
+                }
+                .font(.footnote)
+                .disabled(!canApplyCustomUserAgent)
+                Spacer()
+                Text("留空则用标准 iOS Safari")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var userAgentSection: some View {
+        Section {
+            Picker("浏览器标识", selection: activeUserAgentModeBinding) {
+                Text("跟随桌面版").tag("auto")
+                Text("iOS Safari").tag("ios")
+                Text("Android Chrome").tag("android")
+                Text("Windows Chrome").tag("windows")
+                Text("macOS Safari").tag("mac")
+                Text("自定义").tag("custom")
+            }
+            if tabManager.activeTab.userAgentMode == "custom" {
+                customUserAgentEditor
+            }
+        } header: {
+            Text("浏览器标识")
+        } footer: {
+            Text("按标签保存。切换到 Android / Windows 串会按对应平台重新加载本页；选 PC 串时同时按桌面视口排版。")
+        }
     }
 
     /// 工具箱里的浏览器标识：改的只是当前标签，变化后 BrowserView 会按新 UA 重载本页。
