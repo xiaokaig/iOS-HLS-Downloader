@@ -421,10 +421,21 @@ final class AdRuleEngine: ObservableObject {
           const matches = list => (list || []).filter(rule => rule.hosts.some(domain => host === domain || host.endsWith('.' + domain)));
           const blocked = new Set(matches(payload.exceptions).map(rule => rule.selector));
           const selectors = matches(payload.rules).map(rule => rule.selector).filter(selector => !blocked.has(selector));
-          if (!selectors.length || document.getElementById('__app_ad_cosmetic_rules')) return;
+          // 幂等更新：同一条脚本既用于文档开始注入，也用于保存规则后的页面内热更新。
+          // 以前这里见到已有 style 就直接 return，热更新永远改不动已生效的旧规则。
+          const existing = document.getElementById('__app_ad_cosmetic_rules');
+          if (!selectors.length) {
+            if (existing) existing.textContent = '';
+            return;
+          }
+          const css = selectors.map(selector => selector + '{display:none!important;visibility:hidden!important}').join('\\n');
+          if (existing) {
+            existing.textContent = css;
+            return;
+          }
           const style = document.createElement('style');
           style.id = '__app_ad_cosmetic_rules';
-          style.textContent = selectors.map(selector => selector + '{display:none!important;visibility:hidden!important}').join('\\n');
+          style.textContent = css;
           (document.head || document.documentElement).appendChild(style);
         })();
         """

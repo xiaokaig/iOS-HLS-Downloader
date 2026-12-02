@@ -2162,32 +2162,42 @@ struct BrowserView: UIViewRepresentable {
 
     /// 元素规则变化后的重载：先合并同一轮规则更新里的连续多次变化，再交给 idle 判断。
     /// 订阅更新会连续调用好几次 rebuildMerged()，每次都重载一次会把正在看的页面刷成白板。
+    /// 元素规则变化：直接在当前页面热更新样式，不再重载整页。
+    /// 隐藏规则本质是一段 CSS，重载只会白屏一次、把滚动位置和正在看的内容丢掉；
+    /// 脚本改成幂等更新以后，重跑一遍就能换掉旧规则，删规则也会让元素重新显示。
     private func scheduleCosmeticReload(_ webView: WKWebView, coordinator: Coordinator) {
         coordinator.pendingCosmeticReload?.cancel()
-        // 发起时就把目标地址定死：延迟期间用户换了页面，这次刷新直接作废。
+        // 发起时就把目标地址定死：延迟期间用户换了页面，这次更新直接作废。
         guard let target = webView.url else { return }
         let item = DispatchWorkItem { [weak webView, weak coordinator] in
-            guard let webView, let coordinator else { return }
+            guard let webView = webView, let coordinator = coordinator else { return }
             guard webView.url == target else {
-                AppDiagnostics.shared.log("ADBLOCK", "元素规则已更新，页面已变化，跳过本次强制刷新")
+                AppDiagnostics.shared.log("ADBLOCK", "元素规则已更新，页面已变化，跳过本次热更新")
                 return
             }
-            // 页面还在加载就别插一脚：新脚本已经注入，这次加载完自然生效。
-            guard !webView.isLoading else {
-                AppDiagnostics.shared.log("ADBLOCK", "元素规则已更新，页面正在加载，跳过本次强制刷新")
+            guard coordinator.controller.webView === webView else {
+                AppDiagnostics.shared.log("ADBLOCK", "元素规则已更新，但页面已换绑，跳过本次热更新")
                 return
             }
-            // 6 秒内已经为元素规则刷过一次就不再刷：连续更新时用户只该被打断一次。
-            if let last = coordinator.lastCosmeticReloadAt, Date().timeIntervalSince(last) < 6 {
-                AppDiagnostics.shared.log("ADBLOCK", "元素规则已更新，刚刷新过，跳过本次强制刷新，规则下次导航生效")
-                return
-            }
-            coordinator.lastCosmeticReloadAt = Date()
-            reloadAfterRulesChangedIfIdle(webView, expectedURL: target)
+            coordinator.applyCosmeticRulesNow(in: webView)
         }
         coordinator.pendingCosmeticReload = item
-        // 0.8 秒窗口：同一轮更新里挨着来的几次版本变化合并成一次。
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
+        // 0.5 秒窗口：同一轮更新里挨着来的几次版本变化合并成一次。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: item)
+    }
+
+    /// 只重跑 cosmetic 脚本，不重新导航。
+    private func applyCosmeticRulesNow(in webView: WKWebView) {
+        guard isAdRedirectBlockingEnabled, let source = adRuleEngine.cosmeticScript() else { return }
+        // 记成已应用，避免同一版本再走一遍 updateUIView 的补注入。
+        appliedCosmeticVersion = adRuleEngine.ruleVersion
+        webView.evaluateJavaScript(source) { _, error in
+            if let error {
+                AppDiagnostics.shared.log("ADBLOCK", "元素规则热更新失败，将在下次导航生效：\(error.localizedDescription)")
+            } else {
+                AppDiagnostics.shared.log("ADBLOCK", "元素规则已热更新，未重载页面")
+            }
+        }
     }
 
     func makeCoordinator() -> Coordinator {
