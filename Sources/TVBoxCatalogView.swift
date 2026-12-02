@@ -47,13 +47,25 @@ struct TVBoxCatalogView: View {
     @State private var probeTotal = 0
     /// 正在跑的搜索；点“取消”要真的把它停掉，否则后台还在逐个站点请求，转圈停不下来。
     @State private var searchTask: Task<Void, Never>?
+    /// 正在跑的片单请求：连点分类时把上一个掐掉，别让排队的老请求挡住新的。
+    @State private var catalogTask: Task<Void, Never>?
+    /// 每次片单请求的代号：连点分类时只认最后一次的结果。
+    @State private var loadGeneration = 0
 
     private var visibleVideos: [TVBoxVideo] { hasSearched ? searchResults : catalogVideos }
 
     /// 普通搜索和片单只有一个站点，聚合搜索才需要在行里标出来源。
     private var visibleHits: [TVBoxSearchHit] {
-        if hasSearched, aggregateSearch { return aggregateHits }
-        return visibleVideos.map { TVBoxSearchHit(site: site, video: $0) }
+        let hits: [TVBoxSearchHit]
+        if hasSearched, aggregateSearch {
+            hits = aggregateHits
+        } else {
+            hits = visibleVideos.map { TVBoxSearchHit(site: site, video: $0) }
+        }
+        // 采集站经常同一部片给两条相同 vod_id，ForEach 的 id 撞车会让 UICollectionView
+        // 在 diff 时直接 abort（Invalid Number Of Items In Section）。这里按行 id 去掉重复。
+        var seen = Set<String>()
+        return hits.filter { seen.insert($0.id).inserted }
     }
 
     private var searchableSiteCount: Int {
@@ -167,7 +179,10 @@ struct TVBoxCatalogView: View {
                 Section("提示") {
                     Text(errorMessage).font(.caption).foregroundStyle(.red)
                     if !hasSearched {
-                        Button("重新加载片单") { Task { await loadCatalog(categoryID: selectedCategoryID, page: 1) } }
+                        Button("重新加载片单") {
+                            catalogTask?.cancel()
+                            catalogTask = Task { await loadCatalog(categoryID: selectedCategoryID, page: 1) }
+                        }
                     }
                 }
             }
@@ -224,6 +239,8 @@ struct TVBoxCatalogView: View {
             if let cached = TVBoxCategoryProbeCache.load(api: site.api) {
                 emptyCategoryIDs = cached
             } else {
+                // 空分类探测会连发几十个请求，晚一点再跑，别和用户第一次切分类抢连接。
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
                 await probeEmptyCategories()
             }
         }
@@ -278,7 +295,11 @@ struct TVBoxCatalogView: View {
             hasSearched = false
             searchResults = []
             selectedCategoryID = id
-            Task { await loadCatalog(categoryID: id, page: 1) }
+            // 立刻清空并显示加载态，别让旧列表停在那儿像没点动。
+            catalogTask?.cancel()
+            catalogVideos = []
+            isLoadingCatalog = true
+            catalogTask = Task { await loadCatalog(categoryID: id, page: 1) }
         } label: {
             Text(title)
                 .font(.caption.weight(.medium))
@@ -403,17 +424,34 @@ struct TVBoxCatalogView: View {
 
     @MainActor
     private func loadCatalog(categoryID: String?, page targetPage: Int) async {
-        guard !isLoadingCatalog else { return }
+        loadGeneration += 1
+        let generation = loadGeneration
         isLoadingCatalog = true
         errorMessage = nil
-        defer { isLoadingCatalog = false }
+        defer {
+            if generation == loadGeneration { isLoadingCatalog = false }
+        }
+        let startedAt = Date()
         do {
-            let result = try await TVBoxAPIClient.catalog(site: site, categoryID: categoryID, page: targetPage)
+            // 分类表只在还没有的时候取；切分类时再拉一遍分类，等于每次多跑一次全量列表。
+            let result = try await TVBoxAPIClient.catalog(
+                site: site,
+                categoryID: categoryID,
+                page: targetPage,
+                includeCategories: categories.isEmpty
+            )
+            guard generation == loadGeneration else { return }
+            let cost = String(format: "%.2f", Date().timeIntervalSince(startedAt))
+            AppDiagnostics.shared.log(
+                "TVBOX",
+                "片单 分类=\(categoryID ?? "全部") 页=\(targetPage) 用时=\(cost)s 共\(result.videos.count)条 分类数=\(result.categories.count)"
+            )
             if targetPage == 1 && categories.isEmpty { categories = result.categories }
             catalogVideos = result.videos
             page = targetPage
             selectedCategoryID = categoryID
         } catch {
+            guard generation == loadGeneration else { return }
             errorMessage = "片单加载失败：\(error.localizedDescription)"
         }
     }

@@ -41,7 +41,8 @@ enum HLSParser {
                 pendingVariant = attributes(String(line.dropFirst("#EXT-X-STREAM-INF:".count)))
             } else if line.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") {
                 let attrs = attributes(String(line.dropFirst("#EXT-X-I-FRAME-STREAM-INF:".count)))
-                if let rawURL = attrs["URI"], let variantURL = URL(string: rawURL, relativeTo: baseURL)?.absoluteURL {
+                if let rawURL = attrs["URI"], let resolvedURL = URL(string: rawURL, relativeTo: baseURL)?.absoluteURL {
+                    let variantURL = inheritingQuery(resolvedURL, from: baseURL)
                     let bandwidth = Int(attrs["AVERAGE-BANDWIDTH"] ?? attrs["BANDWIDTH"] ?? "0") ?? 0
                     variants.append(HLSVariant(url: variantURL, bandwidth: bandwidth, resolution: attrs["RESOLUTION"]))
                 }
@@ -56,15 +57,18 @@ enum HLSParser {
                 if method == "NONE" {
                     currentKey = nil
                 } else {
-                    let keyURL = attrs["URI"].flatMap { URL(string: $0, relativeTo: baseURL)?.absoluteURL }
+                    let keyURL = attrs["URI"]
+                        .flatMap { URL(string: $0, relativeTo: baseURL)?.absoluteURL }
+                        .map { inheritingQuery($0, from: baseURL) }
                     let keyFormat = attrs["KEYFORMAT"] ?? "identity"
                     currentKey = HLSKey(method: method, url: keyURL, iv: attrs["IV"].flatMap(parseIV), keyFormat: keyFormat)
                 }
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 let attrs = attributes(String(line.dropFirst("#EXT-X-MAP:".count)))
-                guard let rawURL = attrs["URI"], let mapURL = URL(string: rawURL, relativeTo: baseURL)?.absoluteURL else {
+                guard let rawURI = attrs["URI"], let resolvedMap = URL(string: rawURI, relativeTo: baseURL)?.absoluteURL else {
                     throw HLSParserError.invalidURL
                 }
+                let mapURL = inheritingQuery(resolvedMap, from: baseURL)
                 let range = attrs["BYTERANGE"].flatMap { parseRange($0, uri: mapURL.absoluteString, ends: &rangeEnds) }
                 currentMap = HLSMap(url: mapURL, byteRange: range)
             } else if line.hasPrefix("#EXT-X-CUE-OUT") || line.hasPrefix("#EXT-X-SCTE35-OUT:") {
@@ -87,9 +91,10 @@ enum HLSParser {
             } else if line == "#EXT-X-ENDLIST" {
                 isEndList = true
             } else if !line.hasPrefix("#") {
-                guard let mediaURL = URL(string: line, relativeTo: baseURL)?.absoluteURL else {
+                guard let resolvedURL = URL(string: line, relativeTo: baseURL)?.absoluteURL else {
                     throw HLSParserError.invalidURL
                 }
+                let mediaURL = inheritingQuery(resolvedURL, from: baseURL)
                 if let attrs = pendingVariant {
                     let bandwidth = Int(attrs["AVERAGE-BANDWIDTH"] ?? attrs["BANDWIDTH"] ?? "0") ?? 0
                     variants.append(HLSVariant(
@@ -224,6 +229,20 @@ enum HLSParser {
             result[key] = value
         }
         return result
+    }
+
+    /// 相对地址没带 query 且与播放列表同主机时，沿用播放列表的 query。
+    /// 按 RFC 3986 解析相对引用会丢掉 base 的 query，而一些 CDN 把签名参数挂在播放列表 URL 上。
+    /// 分片自身带 query 时不覆盖；跨主机一律不继承，避免把授权参数带到第三方主机。
+    private static func inheritingQuery(_ url: URL, from base: URL) -> URL {
+        guard url.query == nil,
+              let query = base.query, !query.isEmpty,
+              let baseHost = base.host?.lowercased(),
+              let urlHost = url.host?.lowercased(),
+              baseHost == urlHost else { return url }
+        var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        components?.percentEncodedQuery = query
+        return components?.url ?? url
     }
 
     private static func parseRange(_ raw: String, uri: String, ends: inout [String: Int64]) -> HLSByteRange? {

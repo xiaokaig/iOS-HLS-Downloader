@@ -387,27 +387,40 @@ final class AdRuleEngine: ObservableObject {
     // MARK: - 元素隐藏
 
     static func makeCosmeticScript(from text: String, limit: Int) -> String? {
-        let entries: [[String: Any]] = text.split(separator: "\n", omittingEmptySubsequences: false).compactMap { raw in
+        var entries: [[String: Any]] = []
+        var exceptions: [[String: Any]] = []
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(raw).trimmingCharacters(in: .whitespaces)
-            guard let marker = line.range(of: "##"), !line.contains("#@#") else { return nil }
+            // 例外：#@#。订阅里常用它把某个站的某块“豁免”掉，不解析就等于把订阅作者
+            // 已经标好的豁免丢了，同站既有 ## 又有 #@# 时就会误伤。
+            if let marker = line.range(of: "#@#") {
+                let hosts = String(line[..<marker.lowerBound])
+                    .split(separator: ",")
+                    .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                let selector = String(line[marker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !hosts.isEmpty, !selector.isEmpty, selector.count <= 500 else { continue }
+                exceptions.append(["hosts": hosts, "selector": selector])
+                continue
+            }
+            guard let marker = line.range(of: "##") else { continue }
             let hosts = String(line[..<marker.lowerBound])
                 .split(separator: ",")
                 .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             let selector = String(line[marker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !hosts.isEmpty, !selector.isEmpty, selector.count <= 500 else { return nil }
-            return ["hosts": hosts, "selector": selector]
+            guard !hosts.isEmpty, !selector.isEmpty, selector.count <= 500 else { continue }
+            entries.append(["hosts": hosts, "selector": selector])
+            if entries.count >= limit { break }
         }
-        .prefix(limit)
-        .map { $0 }
         guard !entries.isEmpty,
-              let data = try? JSONSerialization.data(withJSONObject: entries),
+              let data = try? JSONSerialization.data(withJSONObject: ["rules": entries, "exceptions": exceptions]),
               let json = String(data: data, encoding: .utf8) else { return nil }
         return """
         (() => {
-          const rules = \(json);
+          const payload = \(json);
           const host = location.hostname.toLowerCase();
-          const selectors = rules.filter(rule => rule.hosts.some(domain => host === domain || host.endsWith('.' + domain)))
-            .map(rule => rule.selector);
+          const matches = list => (list || []).filter(rule => rule.hosts.some(domain => host === domain || host.endsWith('.' + domain)));
+          const blocked = new Set(matches(payload.exceptions).map(rule => rule.selector));
+          const selectors = matches(payload.rules).map(rule => rule.selector).filter(selector => !blocked.has(selector));
           if (!selectors.length || document.getElementById('__app_ad_cosmetic_rules')) return;
           const style = document.createElement('style');
           style.id = '__app_ad_cosmetic_rules';

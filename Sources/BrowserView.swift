@@ -150,6 +150,10 @@ final class BrowserController: ObservableObject {
     private var automaticRetryUsedToken: UUID?
     /// 内容进程终止后是否已经自动重载过（同一个 URL 只重载一次）。
     private var processRecoveryKey: String?
+    /// 规则更新触发的自动重载：冷启动时内容规则和资源规则先后就绪，
+    /// 不节流会把刚打开的首屏连着刷两次。
+    private var lastRuleReloadKey: String?
+    private var lastRuleReloadAt = Date.distantPast
     struct BlockedNavigation: Identifiable {
         let id = UUID()
         let url: URL
@@ -455,6 +459,104 @@ final class BrowserController: ObservableObject {
             AppDiagnostics.shared.log("NAV", "前进目标地址不可用，本次不武装看门狗、不登记程序导航标记")
         }
     }
+
+    // MARK: - 元素点选（手动隐藏广告元素）
+
+    /// 在当前页面进入点选模式：网页里高亮跟手方块，点一下选中，父/子可逐级调整。
+    func startAdElementPicker() {
+        webView?.evaluateJavaScript(Self.adPickerStartScript, completionHandler: nil)
+    }
+
+    /// 往点选脚本发指令：parent / child / save / stop。
+    func sendAdPickerCommand(_ command: String) {
+        guard ["parent", "child", "save", "stop"].contains(command) else { return }
+        let js = "window.__adPicker && window.__adPicker.\(command)()"
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    /// 点选脚本：不依赖内容规则，直接挂在当前文档上。
+    private static let adPickerStartScript = """
+    (() => {
+      if (window.__adPicker) return;
+      const box = document.createElement('div');
+      box.id = '__ad_picker_box';
+      box.style.cssText = 'position:fixed;z-index:2147483646;pointer-events:none;border:2px solid #0a84ff;background:rgba(10,132,255,0.18);border-radius:3px;display:none';
+      document.documentElement.appendChild(box);
+      let current = null;
+      const send = (action, selector) => {
+        try { window.webkit.messageHandlers.adPicker.postMessage({ action: action, selector: selector || '' }); } catch (e) {}
+      };
+      const unique = (el) => {
+        if (!el || !el.tagName) return '';
+        if (el === document.documentElement) return 'html';
+        if (el.id) {
+          try {
+            const byId = '#' + CSS.escape(el.id);
+            if (document.querySelectorAll(byId).length === 1) return byId;
+          } catch (e) {}
+        }
+        const parts = [];
+        let node = el;
+        while (node && node.nodeType === 1 && parts.length < 6) {
+          let part = node.tagName.toLowerCase();
+          const cls = Array.from(node.classList || []).slice(0, 2).filter(c => c.length > 0 && c.length < 30);
+          if (cls.length) part += '.' + cls.map(c => CSS.escape(c)).join('.');
+          const parent = node.parentElement;
+          if (parent) {
+            const sameTag = Array.from(parent.children).filter(c => c.tagName === node.tagName);
+            if (sameTag.length > 1) part += ':nth-of-type(' + (sameTag.indexOf(node) + 1) + ')';
+          }
+          parts.unshift(part);
+          const candidate = parts.join(' > ');
+          try { if (document.querySelectorAll(candidate).length === 1) return candidate; } catch (e) {}
+          node = parent;
+        }
+        return parts.join(' > ');
+      };
+      const draw = (el) => {
+        if (!el || el === document.documentElement) return;
+        current = el;
+        const rect = el.getBoundingClientRect();
+        box.style.display = 'block';
+        box.style.top = rect.top + 'px';
+        box.style.left = rect.left + 'px';
+        box.style.width = rect.width + 'px';
+        box.style.height = rect.height + 'px';
+        send('preview', unique(el));
+      };
+      const hit = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        const el = document.elementFromPoint(event.clientX, event.clientY);
+        if (el && el.id !== '__ad_picker_box') draw(el);
+      };
+      const follow = () => {
+        if (!current) return;
+        const rect = current.getBoundingClientRect();
+        box.style.top = rect.top + 'px';
+        box.style.left = rect.left + 'px';
+        box.style.width = rect.width + 'px';
+        box.style.height = rect.height + 'px';
+      };
+      document.addEventListener('click', hit, true);
+      document.addEventListener('scroll', follow, true);
+      window.__adPicker = {
+        parent() { if (current) draw(current.parentElement); },
+        child() { if (current) draw(current.firstElementChild); },
+        save() { send('save', current ? unique(current) : ''); },
+        stop() {
+          document.removeEventListener('click', hit, true);
+          document.removeEventListener('scroll', follow, true);
+          if (box.parentNode) box.parentNode.removeChild(box);
+          delete window.__adPicker;
+          document.documentElement.style.cursor = '';
+        }
+      };
+      document.documentElement.style.cursor = 'crosshair';
+      draw(document.body);
+      send('ready', '');
+    })();
+    """
 
     func reload() {
         guard let webView else { return }
@@ -1273,6 +1375,8 @@ struct BrowserView: UIViewRepresentable {
     let onCapture: (URL, [HTTPCookie], Bool) -> Void
     let onAddressChange: (String) -> Void
     let onNewTab: (URL?) -> Void
+    /// 元素点选：网页里回传的 action（ready / preview / save / cancel）与当前选择器。
+    let onAdPicker: (String, String?) -> Void
     /// 主文档是文件（zip/ipa 之类）而不是网页时，交给上层弹确认框，别在标签页里渲染成乱码。
     let onFileDownload: (BrowserFileDownload) -> Void
     let isSniffingEnabled: Bool
@@ -1907,6 +2011,14 @@ struct BrowserView: UIViewRepresentable {
             } else if reason == "typing" {
                 AppDiagnostics.shared.log("ADBLOCK", "规则已更新，用户正在输入，跳过强制刷新，规则下次导航生效")
             } else {
+                let key = target.absoluteString
+                if lastRuleReloadKey == key,
+                   Date().timeIntervalSince(lastRuleReloadAt) < 6 {
+                    AppDiagnostics.shared.log("ADBLOCK", "规则已更新，6 秒内已刷新过同一地址，跳过本次（规则下次导航生效）")
+                    return
+                }
+                lastRuleReloadKey = key
+                lastRuleReloadAt = Date()
                 // 走控制器正式入口：这样这条重载会登记导航身份，看门狗 / 自动重试 / 失败卡片才跟得上。
                 // webView 已经不是当前在用的那个（切标签过程中）就不动，避免把别的页面刷掉。
                 guard self.controller.webView === webView else {
@@ -1954,6 +2066,7 @@ struct BrowserView: UIViewRepresentable {
             existing.onCapture = onCapture
             existing.onAddressChange = onAddressChange
             existing.onNewTab = onNewTab
+            existing.onAdPicker = onAdPicker
             existing.onFileDownload = onFileDownload
             existing.tabAddress = address
             return existing
@@ -1964,6 +2077,7 @@ struct BrowserView: UIViewRepresentable {
             onCapture: onCapture,
             onAddressChange: onAddressChange,
             onNewTab: onNewTab,
+            onAdPicker: onAdPicker,
             onFileDownload: onFileDownload,
             isSniffingEnabled: isSniffingEnabled,
             isVideoSniffingEnabled: isVideoSniffingEnabled,
@@ -2022,6 +2136,7 @@ struct BrowserView: UIViewRepresentable {
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "hls")
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "video")
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "newTab")
+        contentController.add(WeakScriptMessageHandler(context.coordinator), name: "adPicker")
         installContentRules(in: contentController, coordinator: context.coordinator, force: true)
 
         let configuration = WKWebViewConfiguration()
@@ -2066,6 +2181,7 @@ struct BrowserView: UIViewRepresentable {
         context.coordinator.onCapture = onCapture
         context.coordinator.onAddressChange = onAddressChange
         context.coordinator.onNewTab = onNewTab
+        context.coordinator.onAdPicker = onAdPicker
         context.coordinator.tabAddress = address
 
         let adBlockToggled = context.coordinator.isAdRedirectBlockingEnabled != isAdRedirectBlockingEnabled
@@ -2168,6 +2284,7 @@ struct BrowserView: UIViewRepresentable {
         var onCapture: (URL, [HTTPCookie], Bool) -> Void
         var onAddressChange: (String) -> Void
         var onNewTab: (URL?) -> Void
+        var onAdPicker: (String, String?) -> Void
         var onFileDownload: (BrowserFileDownload) -> Void
         var isSniffingEnabled: Bool
         var isVideoSniffingEnabled: Bool
@@ -2196,6 +2313,7 @@ struct BrowserView: UIViewRepresentable {
             onCapture: @escaping (URL, [HTTPCookie], Bool) -> Void,
             onAddressChange: @escaping (String) -> Void,
             onNewTab: @escaping (URL?) -> Void,
+            onAdPicker: @escaping (String, String?) -> Void,
             onFileDownload: @escaping (BrowserFileDownload) -> Void,
             isSniffingEnabled: Bool,
             isVideoSniffingEnabled: Bool,
@@ -2207,6 +2325,7 @@ struct BrowserView: UIViewRepresentable {
             self.onCapture = onCapture
             self.onAddressChange = onAddressChange
             self.onNewTab = onNewTab
+            self.onAdPicker = onAdPicker
             self.onFileDownload = onFileDownload
             self.isSniffingEnabled = isSniffingEnabled
             self.isVideoSniffingEnabled = isVideoSniffingEnabled
@@ -2307,6 +2426,12 @@ struct BrowserView: UIViewRepresentable {
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+            if message.name == "adPicker",
+               let body = message.body as? [String: Any],
+               let action = body["action"] as? String {
+                onAdPicker(action, body["selector"] as? String)
+                return
+            }
             if message.name == "newTab" {
                 guard let value = message.body as? String, let url = URL(string: value),
                       ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return }

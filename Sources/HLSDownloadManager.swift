@@ -601,7 +601,11 @@ final class HLSDownloadManager: ObservableObject {
         try? FileManager.default.removeItem(at: statusFile)
 
         var lastError: Error = HLSDownloadError.invalidResponse
+        var lastStatus: Int?
+        var attempts = 0
+        let startedAt = Date()
         for attempt in 1...3 {
+            attempts = attempt
             try Task.checkCancellation()
             do {
                 let temp = try await fetchTemporaryFile(segment.url, range: segment.byteRange, cookies: cookies)
@@ -614,12 +618,70 @@ final class HLSDownloadManager: ObservableObject {
             } catch {
                 if error is CancellationError || Task.isCancelled { throw CancellationError() }
                 lastError = error
+                if case HLSDownloadError.httpStatus(let code) = error { lastStatus = code }
                 if attempt < 3 {
                     try await Task.sleep(for: .seconds(attempt))
                 }
             }
         }
+        Self.logSegmentFailure(
+            segment,
+            index: index,
+            attempts: attempts,
+            status: lastStatus,
+            elapsed: Date().timeIntervalSince(startedAt),
+            error: lastError,
+            cookies: cookies
+        )
         throw lastError
+    }
+
+    /// 分片重试全部失败后记一条诊断。只记结构化字段和「参数名 / Cookie 名」，不记任何值。
+    private static func logSegmentFailure(
+        _ segment: HLSSegment,
+        index: Int,
+        attempts: Int,
+        status: Int?,
+        elapsed: TimeInterval,
+        error: Error,
+        cookies: [HTTPCookie]
+    ) {
+        let host = segment.url.host ?? "-"
+        let queryNames = URLComponents(url: segment.url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .map(\.name)
+            .filter { !$0.isEmpty }
+            .joined(separator: ",") ?? ""
+        // 只统计真正会发到这个主机的 Cookie 名（与 applyCookies 的域匹配一致），值一律不记。
+        let normalizedHost = host.lowercased()
+        let cookieNames = Set(cookies.filter { cookie in
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return !normalizedHost.isEmpty && (normalizedHost == domain || normalizedHost.hasSuffix("." + domain))
+        }.map(\.name)).sorted().joined(separator: ",")
+        let statusText = status.map(String.init) ?? "-"
+        let message = "分片失败 index=\(index) host=\(host) status=\(statusText) "
+            + "elapsed=\(String(format: "%.2f", elapsed))s retries=\(attempts) "
+            + "error=\(errorKind(error)) query=[\(queryNames)] cookies=[\(cookieNames)]"
+        AppDiagnostics.shared.log("HLS", message, deduplicateFor: 0)
+    }
+
+    private static func errorKind(_ error: Error) -> String {
+        if let hls = error as? HLSDownloadError {
+            switch hls {
+            case .httpStatus: return "httpStatus"
+            case .invalidResponse: return "invalidResponse"
+            case .invalidRange: return "invalidRange"
+            case .emptyDownload: return "emptyDownload"
+            case .unsupportedEncryption: return "unsupportedEncryption"
+            case .invalidKey: return "invalidKey"
+            case .unsupportedPlaylist: return "unsupportedPlaylist"
+            case .livePlaylist: return "livePlaylist"
+            case .insufficientDiskSpace: return "diskSpace"
+            }
+        }
+        if error is CancellationError { return "cancelled" }
+        let ns = error as NSError
+        return "\(ns.domain)#\(ns.code)"
     }
 
     private func remuxTransportStream(_ sourceURL: URL, discontinuityOffsets: [UInt64], expectedSeconds: Double?) async throws -> URL {

@@ -175,6 +175,10 @@ struct ContentView: View {
     @StateObject private var appUpdateService = AppUpdateService()
     private var browserController: BrowserController { tabManager.activeController }
     @State private var showingBrowserMenu = false
+    /// 元素点选模式：网页里高亮方块，底部工具条做扩大/缩小/保存/取消。
+    @State private var adPicking = false
+    @State private var adPickSelector = ""
+    @State private var adPickHost = ""
     /// 地址栏左侧的站点工具箱：桌面版、去 m. 前缀、网页缩放都收在这里，只作用于当前标签。
     @State private var showingSiteToolbox = false
     /// 工具箱里本站 Cookie 的快照，打开面板时异步取一次；长按整行复制成请求头格式。
@@ -562,6 +566,9 @@ struct ContentView: View {
                         onNewTab: { url in
                             openNewTabFromLink(url)
                         },
+                        onAdPicker: { action, selector in
+                            handleAdPickerEvent(action, selector)
+                        },
                         onFileDownload: { request in
                             // 主文档是 zip/ipa 时浏览器层已经取消导航，这里先弹确认框让用户改名，确认后才入队。
                             presentFileDownload(request)
@@ -579,6 +586,12 @@ struct ContentView: View {
                     // 冷启动时网页是空的，先藏起来，等页面真正开始呈现再淡入。
                     .opacity(browserController.isColdStarting ? 0 : 1)
                     .animation(.easeOut(duration: 0.22), value: browserController.isColdStarting)
+                    .overlay(alignment: .bottom) {
+                        if adPicking {
+                            adPickerBar
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
 
                     if browserController.isColdStarting {
                         coldStartPlaceholder
@@ -627,7 +640,8 @@ struct ContentView: View {
                                                 showingBookmarks = true
                                             } else if let url = URL(string: shortcut.url) {
                                                 browserAddress = url.absoluteString
-                                                browserController.load(url)
+                                                // 和地址栏提交走同一条路：空标签页先亮占位，别一点就白屏。
+                                                openAddress(url)
                                             }
                                         } label: {
                                             VStack(spacing: 8) {
@@ -1029,6 +1043,92 @@ struct ContentView: View {
         }
     }
 
+    // MARK: - 元素点选
+
+    private func startAdPicking() {
+        guard let host = currentPageURL?.host else { return }
+        adPickHost = host
+        adPickSelector = ""
+        adPicking = true
+        showingBrowserMenu = false
+        browserController.startAdElementPicker()
+    }
+
+    private func handleAdPickerEvent(_ action: String, _ selector: String?) {
+        switch action {
+        case "ready":
+            AppDiagnostics.shared.log("ADBLOCK", "元素点选已进入 host=\(adPickHost)")
+        case "preview":
+            adPickSelector = selector ?? ""
+        case "save":
+            savePickedElement(selector ?? "")
+        case "cancel":
+            adPicking = false
+        default:
+            break
+        }
+    }
+
+    private func savePickedElement(_ selector: String) {
+        let trimmed = selector.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !adPickHost.isEmpty else { return }
+        adStore.addCustomRule("\(adPickHost)##\(trimmed)")
+        AppDiagnostics.shared.log("ADBLOCK", "已保存元素隐藏规则 host=\(adPickHost) selector=\(trimmed)")
+        // 先退出网页里的高亮，再靠规则版本变化让 BrowserView 重装元素脚本并重载页面。
+        browserController.sendAdPickerCommand("stop")
+        adPicking = false
+    }
+
+    private func cancelAdPicking() {
+        browserController.sendAdPickerCommand("stop")
+        adPicking = false
+    }
+
+    private var adPickerBar: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(adPickSelector.isEmpty ? "点一下要隐藏的区域" : adPickSelector)
+                .font(.caption2.monospaced())
+                .lineLimit(2)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 0) {
+                adPickerButton("扩大", "plus.magnifyingglass") {
+                    browserController.sendAdPickerCommand("parent")
+                }
+                adPickerButton("缩小", "minus.magnifyingglass") {
+                    browserController.sendAdPickerCommand("child")
+                }
+                adPickerButton("保存", "checkmark") {
+                    browserController.sendAdPickerCommand("save")
+                }
+                adPickerButton("取消", "xmark") {
+                    cancelAdPicking()
+                }
+            }
+        }
+        .padding(10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color(uiColor: .separator).opacity(0.5), lineWidth: 0.5)
+        )
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
+    }
+
+    private func adPickerButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: icon).font(.system(size: 16, weight: .semibold))
+                Text(title).font(.caption2)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var browserMenuSheet: some View {
         NavigationStack {
             List {
@@ -1061,6 +1161,14 @@ struct ContentView: View {
                     }
                 } header: {
                     Text("下载")
+                }
+                Section {
+                    Button {
+                        startAdPicking()
+                    } label: {
+                        Label("隐藏页面上这个元素", systemImage: "eye.slash")
+                    }
+                    .disabled(currentPageURL?.host == nil)
                 }
                 Section {
                     ForEach(orderedMenuItems(browserMenuPageOrder, defaults: menuPageDefaults), id: \.self) { item in
@@ -3456,14 +3564,24 @@ struct ContentView: View {
     }
 
     private func deleteFiles(at offsets: IndexSet) {
-        for index in offsets where localFiles.indices.contains(index) {
-            let url = localFiles[index]
+        let targets = offsets.compactMap { localFiles.indices.contains($0) ? localFiles[$0] : nil }
+        guard !targets.isEmpty else { return }
+        // 先就地更新数据源，让 List 的删除动画和行数在同一次更新里对齐。
+        // 原来删完立刻重扫目录，等于同一帧改两次数据，UICollectionView 会报
+        // “Invalid Number Of Items In Section” 直接 abort。
+        localFiles.remove(atOffsets: offsets)
+        var uploaded = uploadedFileURLs
+        for url in targets {
             try? FileManager.default.removeItem(at: url)
             if let entry = library.history.first(where: { $0.fileURL == url.absoluteString }) {
                 library.removeHistory(entry.id)
             }
+            uploaded.remove(url.absoluteString)
+            packagingFiles.remove(url.path)
         }
-        refreshFiles()
+        if uploaded != uploadedFileURLs {
+            uploadedFileURLsJSON = uploaded.sorted().joined(separator: "\n")
+        }
     }
 }
 

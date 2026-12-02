@@ -220,7 +220,15 @@ enum TVBoxAPIClient {
     }
 
     /// - Parameter preferRichFields: 探测分类是否为空时关掉，省掉一次「先 videolist 再 detail」的往返。
-    static func catalog(site: TVBoxSite, categoryID: String?, page: Int = 1, preferRichFields: Bool = true) async throws -> CatalogResult {
+    /// - Parameter includeCategories: 切分类时不必再要一遍分类表，跳过那次 `ac=list` 补偿，
+    ///   否则有的站每次切分类都要多跑一次全量列表，感觉像点了没反应。
+    static func catalog(
+        site: TVBoxSite,
+        categoryID: String?,
+        page: Int = 1,
+        preferRichFields: Bool = true,
+        includeCategories: Bool = true
+    ) async throws -> CatalogResult {
         guard site.type == 0 || site.type == 1 else { throw TVBoxSourceError.unsupportedSite }
         var pageQuery: [(String, String)] = [("pg", String(max(1, page)))]
         if let categoryID, !categoryID.isEmpty { pageQuery.append(("t", categoryID)) }
@@ -232,8 +240,8 @@ enum TVBoxAPIClient {
            let richVideos = try? decodeVideos(rich), !richVideos.isEmpty {
             // 不少采集站的 videolist 只给 data.list，不给 class；分类缺失时补一次 list 专拿分类，
             // 否则片单页会显示“该站点未提供分类”，切不了分类。
-            var categories = decodeCategories(rich)
-            if categories.isEmpty,
+            var categories = includeCategories ? decodeCategories(rich) : []
+            if includeCategories, categories.isEmpty,
                let listData = try? await request(site: site, parameters: [("ac", "list")] + pageQuery) {
                 categories = decodeCategories(listData)
             }
@@ -246,22 +254,39 @@ enum TVBoxAPIClient {
         let data = try await request(site: site, parameters: [("ac", "list")] + pageQuery)
         let videos = (try? decodeVideos(data)) ?? []
         let resolved = preferRichFields ? await fillMissingPosters(site: site, videos: videos) : videos
-        return CatalogResult(categories: decodeCategories(data), videos: resolved)
+        return CatalogResult(categories: includeCategories ? decodeCategories(data) : [], videos: resolved)
     }
 
     /// ac=list 不带海报，按 id 批量补一次详情。补不到就保持占位，列表照常显示。
-    private static func fillMissingPosters(site: TVBoxSite, videos: [TVBoxVideo]) async -> [TVBoxVideo] {
+    /// 带时间预算：补图只是锦上添花，不能让它把整个列表页卡住几秒。
+    private static func fillMissingPosters(
+        site: TVBoxSite,
+        videos: [TVBoxVideo],
+        budget: UInt64 = 1_200_000_000
+    ) async -> [TVBoxVideo] {
         let missingIDs = videos.filter { $0.imageURL.isEmpty && !$0.id.isEmpty }.prefix(20).map(\.id)
         guard !missingIDs.isEmpty else { return videos }
-        guard let data = try? await request(site: site, parameters: [("ac", "detail"), ("ids", missingIDs.joined(separator: ","))]),
-              let records = try? decodeRecords(data) else { return videos }
-        var posters: [String: String] = [:]
-        for record in records {
-            let id = string(record, keys: ["vod_id", "id", "video_id"])
-            let pic = string(record, keys: ["vod_pic", "pic", "cover", "image"])
-            if !id.isEmpty, !pic.isEmpty { posters[id] = pic }
+        let fetched: [String: String]? = await withTaskGroup(of: [String: String]?.self) { group in
+            group.addTask {
+                guard let data = try? await Self.request(site: site, parameters: [("ac", "detail"), ("ids", missingIDs.joined(separator: ","))]),
+                      let records = try? Self.decodeRecords(data) else { return nil }
+                var posters: [String: String] = [:]
+                for record in records {
+                    let id = Self.string(record, keys: ["vod_id", "id", "video_id"])
+                    let pic = Self.string(record, keys: ["vod_pic", "pic", "cover", "image"])
+                    if !id.isEmpty, !pic.isEmpty { posters[id] = pic }
+                }
+                return posters
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: budget)
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
         }
-        guard !posters.isEmpty else { return videos }
+        guard let posters = fetched, !posters.isEmpty else { return videos }
         return videos.map { video in
             guard video.imageURL.isEmpty, let pic = posters[video.id] else { return video }
             return TVBoxVideo(id: video.id, name: video.name, imageURL: pic, remarks: video.remarks, content: video.content)

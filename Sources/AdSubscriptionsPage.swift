@@ -68,11 +68,14 @@ struct AdSubscriptionsPage: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button("删除", role: .destructive) {
+                            adStore.removeSubscription(id: subscription.id)
+                        }
+                    }
                     .contextMenu {
-                        if !subscription.isBuiltin {
-                            Button("删除这个订阅", role: .destructive) {
-                                adStore.removeSubscription(id: subscription.id)
-                            }
+                        Button("删除这个订阅", role: .destructive) {
+                            adStore.removeSubscription(id: subscription.id)
                         }
                     }
                 }

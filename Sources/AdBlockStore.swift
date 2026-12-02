@@ -80,15 +80,6 @@ final class AdBlockStore: ObservableObject {
     private let lastUpdatedKey = "adRulesLastUpdatedAt"
     private let legacyCustomKey = "customAdDomains"
 
-    static let builtinFeeds: [(id: String, name: String, url: String)] = [
-        ("easylist", "EasyList", "https://easylist.to/easylist/easylist.txt"),
-        ("easylist-china", "EasyList China", "https://easylist-downloads.adblockplus.org/easylistchina.txt"),
-        ("cjx", "CJX's Annoyance", "https://raw.githubusercontent.com/cjx82630/cjxlist/master/cjx-annoyance.txt"),
-        ("easyprivacy", "EasyList Privacy", "https://easylist-downloads.adblockplus.org/easyprivacy.txt"),
-        ("warning-removal", "EasyList Warning Removal", "https://easylist-msie.adblockplus.org/antiadblockfilters.txt"),
-        ("ruadlist", "老毛子", "https://easylist-downloads.adblockplus.org/ruadlist+easylist.txt"),
-    ]
-
     private init() {
         load()
     }
@@ -109,15 +100,10 @@ final class AdBlockStore: ObservableObject {
 
         if let data = UserDefaults.standard.data(forKey: metadataKey),
            let saved = try? JSONDecoder().decode([AdSubscription].self, from: data) {
-            subscriptions = saved
+            // 不再预置订阅源：旧版本留下的内置源直接丢掉，只保留用户自己加的。
+            subscriptions = saved.filter { !$0.isBuiltin }
         } else {
-            subscriptions = Self.builtinFeeds.map {
-                AdSubscription(id: $0.id, name: $0.name, url: $0.url, isBuiltin: true)
-            }
-        }
-        // 补齐新增的内建源
-        for feed in Self.builtinFeeds where !subscriptions.contains(where: { $0.id == feed.id }) {
-            subscriptions.append(AdSubscription(id: feed.id, name: feed.name, url: feed.url, isBuiltin: true))
+            subscriptions = []
         }
 
         if let data = UserDefaults.standard.data(forKey: customKey),
@@ -225,7 +211,7 @@ final class AdBlockStore: ObservableObject {
     }
 
     func removeSubscription(id: String) {
-        guard let index = subscriptions.firstIndex(where: { $0.id == id }), !subscriptions[index].isBuiltin else { return }
+        guard let index = subscriptions.firstIndex(where: { $0.id == id }) else { return }
         let removed = subscriptions.remove(at: index)
         try? FileManager.default.removeItem(at: fileURL(for: removed.id))
         persist()
