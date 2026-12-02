@@ -128,8 +128,12 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
     private var session: URLSession?
     private var task: URLSessionDownloadTask?
     private var preferredFileName: String?
+    /// 后台会话任务的稳定标记，和队列条目 id 一致，App 重启后靠它把任务认回来。
+    private var backgroundTaskID: UUID?
+    /// 这个任务是不是跑在系统后台会话里：是的话本地后台时间到期也不该暂停它。
+    var usesBackgroundSession: Bool { backgroundTaskID != nil }
 
-    func start(url: URL, cookies: [HTTPCookie], referrer: URL?, fileName: String? = nil) {
+    func start(url: URL, cookies: [HTTPCookie], referrer: URL?, fileName: String? = nil, taskID: UUID = UUID()) {
         guard !isDownloading else { return }
         var request = URLRequest(url: url)
         request.timeoutInterval = 180
@@ -150,14 +154,26 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
         preferredFileName = fileName
         progress = 0
         outputURL = nil
-        status = "正在下载文件…"
         isDownloading = true
         isPaused = false
-        let newSession = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-        session = newSession
-        let newTask = newSession.downloadTask(with: request)
-        task = newTask
-        newTask.resume()
+
+        // https 走系统后台会话：App 挂起甚至被系统回收，下载仍在系统进程里继续。
+        // http 的后台会话不可靠（ATS 默认也拦），继续用前台会话 + 30 秒兜底。
+        if url.scheme?.lowercased() == "https" {
+            status = "正在下载文件（后台会话）…"
+            let newTask = BackgroundDownloadCenter.shared.makeTask(for: request, taskID: taskID)
+            backgroundTaskID = taskID
+            BackgroundDownloadCenter.shared.attach(self, to: newTask)
+            task = newTask
+            newTask.resume()
+        } else {
+            status = "正在下载文件…"
+            let newSession = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+            session = newSession
+            let newTask = newSession.downloadTask(with: request)
+            task = newTask
+            newTask.resume()
+        }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
@@ -247,6 +263,7 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
                 self.isPaused = false
                 self.onCompletion?(.success(destination))
                 self.task = nil
+                BackgroundDownloadCenter.shared.detach(self)
                 self.session?.finishTasksAndInvalidate()
                 self.session = nil
             }
@@ -257,6 +274,47 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error { finishWithError(error.localizedDescription) }
+    }
+
+    // MARK: - 后台会话回调
+
+    /// 后台会话的进度回调，直接复用前台那套 UI 更新。
+    func receiveBackgroundProgress(totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard let currentTask = task else { return }
+        urlSession(BackgroundDownloadCenter.shared.underlyingSession,
+                   downloadTask: currentTask,
+                   didWriteData: 0,
+                   totalBytesWritten: totalBytesWritten,
+                   totalBytesExpectedToWrite: totalBytesExpectedToWrite)
+    }
+
+    /// 后台会话下完的文件，交给原来的保存逻辑处理（搬文件在委托返回前同步完成）。
+    func receiveBackgroundFile(at location: URL, task downloadTask: URLSessionDownloadTask) {
+        urlSession(BackgroundDownloadCenter.shared.underlyingSession,
+                   downloadTask: downloadTask,
+                   didFinishDownloadingTo: location)
+    }
+
+    func receiveBackgroundError(_ message: String) {
+        DispatchQueue.main.async {
+            guard self.isDownloading else { return }
+            self.finishWithError(message)
+        }
+    }
+
+    /// App 重启后系统会话里还在跑的任务，接回这个管理器继续显示进度。
+    func adoptBackgroundTask(_ task: URLSessionDownloadTask, preferredFileName: String? = nil) {
+        if let preferredFileName, !preferredFileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.preferredFileName = preferredFileName
+        }
+        if let description = task.taskDescription, let id = UUID(uuidString: description) {
+            backgroundTaskID = id
+        }
+        self.task = task
+        progress = 0
+        status = "后台继续下载中…"
+        isDownloading = true
+        isPaused = false
     }
 
     func pause() {
@@ -277,6 +335,7 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
         guard isDownloading else { return }
         onCompletion = nil
         task?.cancel()
+        BackgroundDownloadCenter.shared.detach(self)
         task = nil
         session?.invalidateAndCancel()
         session = nil
@@ -292,6 +351,7 @@ final class DirectVideoDownloadManager: NSObject, ObservableObject, URLSessionDo
             self.isPaused = false
             self.onCompletion?(.failure(NSError(domain: "DirectVideoDownload", code: -1, userInfo: [NSLocalizedDescriptionKey: message])))
             self.task = nil
+            BackgroundDownloadCenter.shared.detach(self)
             self.session?.invalidateAndCancel()
             self.session = nil
         }

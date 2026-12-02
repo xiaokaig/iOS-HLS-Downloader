@@ -68,11 +68,19 @@ enum DownloadQueueKind {
         let name = sourceURL.lastPathComponent
         return name.isEmpty ? (sourceURL.host ?? "文件下载") : name
     }
+
+    var fileNameHint: String? {
+        switch self {
+        case .hls(_, _, let name, _): return name
+        case .direct(_, _, _, let name): return name
+        }
+    }
 }
 
 @MainActor
 final class DownloadQueueItem: ObservableObject, Identifiable {
-    let id = UUID()
+    /// 恢复队列时要沿用快照里的 id，否则每次启动身份都变，列表会整段重绘、删除也找不到对象。
+    let id: UUID
     var kind: DownloadQueueKind
     let hlsManager: HLSDownloadManager?
     let directManager: DirectVideoDownloadManager?
@@ -86,11 +94,16 @@ final class DownloadQueueItem: ObservableObject, Identifiable {
     /// 仅 HLS 任务有效：来自它自己的下载器，不会和别的任务混在一起。
     @Published var transferSpeed: Double = 0
     @Published var remainingSeconds: Double?
+    /// 系统后台时间到期导致的暂停，回前台后自动重新排队；手动暂停不动它。
+    var pausedByBackgroundExpiry = false
+    /// 入队时间，写快照时带上，方便以后排查"这条怎么进来的"。
+    let createdAt = Date()
 
     var runner: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
 
-    init(kind: DownloadQueueKind) {
+    init(id: UUID = UUID(), kind: DownloadQueueKind) {
+        self.id = id
         self.kind = kind
         switch kind {
         case .hls(_, _, _, _):
@@ -145,7 +158,18 @@ final class DownloadQueueManager: ObservableObject {
     private let maximumConcurrent = 3
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var backgroundExpired = false
+    private var persistWorkItem: DispatchWorkItem?
+    private var persistEnabled = false
+    private var claimedOrphans = false
+    private var adoptedBackgroundTasks = false
     var onCompleted: ((URL, URL?) -> Void)?
+
+    static let resumeHint = "上次退出时中断，点继续"
+
+    init() {
+        restoreFromDisk()
+        persistEnabled = true
+    }
 
     var activeCount: Int { activeIDs.count }
     var queuedCount: Int { items.filter { $0.state == .queued }.count }
@@ -240,8 +264,18 @@ final class DownloadQueueManager: ObservableObject {
 
     func applicationDidBecomeActive() {
         backgroundExpired = false
-        for item in items where item.state == .paused && item.status == "系统后台时间到期，已暂停" {
+        for item in items where item.state == .paused && item.pausedByBackgroundExpiry {
+            item.pausedByBackgroundExpiry = false
             item.state = .queued
+            item.status = "等待继续"
+        }
+        if !claimedOrphans {
+            claimedOrphans = true
+            claimOrphanFiles()
+        }
+        if !adoptedBackgroundTasks {
+            adoptedBackgroundTasks = true
+            adoptRunningBackgroundTasks()
         }
         pump()
     }
@@ -301,6 +335,197 @@ final class DownloadQueueManager: ObservableObject {
 
     func clearFinished() {
         items.removeAll { $0.state == .completed || $0.state == .failed || $0.state == .cancelled }
+        schedulePersist()
+    }
+
+    // MARK: - 队列快照与恢复
+
+    private func schedulePersist() {
+        guard persistEnabled else { return }
+        persistWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in self?.persistNow() }
+        }
+        persistWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    private func persistNow() {
+        var snapshots: [PersistedQueueTask] = []
+        var finished = 0
+        for item in items {
+            guard item.state != .cancelled else { continue }
+            let isFinished = item.state == .completed || item.state == .failed
+            if isFinished {
+                finished += 1
+                // items 最新的在前，这里就是"最近 N 条完成/失败"。
+                if finished > DownloadQueueStore.maxFinishedRecords { continue }
+            }
+            let kindName: String
+            var fileName: String?
+            var stripMarkedAds = true
+            var referrer: String?
+            switch item.kind {
+            case .hls(_, _, let name, let strip):
+                kindName = "hls"
+                fileName = name
+                stripMarkedAds = strip
+            case .direct(_, _, let ref, let name):
+                kindName = "direct"
+                fileName = name
+                referrer = ref?.absoluteString
+            }
+            snapshots.append(PersistedQueueTask(
+                id: item.id.uuidString,
+                kind: kindName,
+                url: item.sourceURL.absoluteString,
+                fileName: fileName,
+                stripMarkedAds: stripMarkedAds,
+                referrer: referrer,
+                state: Self.persistedState(item.state),
+                outputPath: item.outputURL?.path,
+                errorMessage: item.errorMessage,
+                createdAt: item.createdAt.timeIntervalSince1970
+            ))
+        }
+        DownloadQueueStore.saveTasks(snapshots)
+    }
+
+    private static func persistedState(_ state: DownloadQueueState) -> String {
+        switch state {
+        case .queued: return "queued"
+        case .downloading: return "downloading"
+        case .paused: return "paused"
+        case .completed: return "completed"
+        case .failed: return "failed"
+        case .cancelled: return "cancelled"
+        }
+    }
+
+    /// 只恢复"任务是什么、停在哪"，cookies 不恢复：
+    /// HLS 已下好的分片还在盘上，start() 会自动复用，续跑不需要 cookies 也能接上；
+    /// 新分片 403 时用户重新打开页面嗅探一次即可。
+    private func restoreFromDisk() {
+        var restored: [DownloadQueueItem] = []
+        for snapshot in DownloadQueueStore.loadTasks() {
+            guard let url = URL(string: snapshot.url) else { continue }
+            if snapshot.state == "cancelled" { continue }
+            if snapshot.state == "completed" {
+                // 文件已被删掉的完成记录不再恢复，免得列表里挂着一条点不开的。
+                guard let path = snapshot.outputPath, FileManager.default.fileExists(atPath: path) else { continue }
+            }
+            let kind: DownloadQueueKind = snapshot.kind == "hls"
+                ? .hls(url, [], snapshot.fileName, snapshot.stripMarkedAds)
+                : .direct(url, [], snapshot.referrer.flatMap { URL(string: $0) }, snapshot.fileName)
+            let item = DownloadQueueItem(id: UUID(uuidString: snapshot.id) ?? UUID(), kind: kind)
+            item.errorMessage = snapshot.errorMessage
+            if let path = snapshot.outputPath, FileManager.default.fileExists(atPath: path) {
+                item.outputURL = URL(fileURLWithPath: path)
+            }
+            switch snapshot.state {
+            case "completed":
+                item.state = .completed
+                item.progress = 1
+                item.status = "下载完成"
+            case "failed":
+                item.state = .failed
+                item.status = "下载失败：\(snapshot.errorMessage ?? "未知错误")"
+            default:
+                // 上次退出时还在下/被暂停：统一下降成"待继续"，不自动开跑，
+                // 否则一开 App 就开始吃流量，用户不知道发生了什么。
+                item.state = .paused
+                item.status = Self.resumeHint
+            }
+            restored.append(item)
+        }
+        items = restored
+        if !restored.isEmpty {
+            AppDiagnostics.shared.log("DOWNLOAD", "队列恢复 \(restored.count) 条（进行中 \(restored.filter { $0.state == .paused }.count) 条待继续）")
+        }
+    }
+
+    /// 后台会话替我们下完、但当时队列已经不在了的文件：搬回 Documents 并认领到对应任务。
+    private func claimOrphanFiles() {
+        let orphans = DownloadQueueStore.drainOrphans()
+        guard !orphans.isEmpty else { return }
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        for orphan in orphans {
+            let source = URL(fileURLWithPath: orphan.filePath)
+            guard FileManager.default.fileExists(atPath: source.path) else { continue }
+            var destination = documents.appendingPathComponent(orphan.fileName)
+            if FileManager.default.fileExists(atPath: destination.path) {
+                let stem = destination.deletingPathExtension().lastPathComponent
+                let ext = destination.pathExtension
+                var index = 1
+                while index < 1000 {
+                    let candidate = ext.isEmpty ? "\(stem) (\(index))" : "\(stem) (\(index)).\(ext)"
+                    let candidateURL = documents.appendingPathComponent(candidate)
+                    if !FileManager.default.fileExists(atPath: candidateURL.path) {
+                        destination = candidateURL
+                        break
+                    }
+                    index += 1
+                }
+            }
+            guard (try? FileManager.default.moveItem(at: source, to: destination)) != nil else { continue }
+
+            if let item = items.first(where: { $0.sourceURL.absoluteString == orphan.sourceURL && $0.state != .completed }) {
+                item.outputURL = destination
+                item.progress = 1
+                item.errorMessage = nil
+                item.state = .completed
+                item.status = "后台下载完成"
+                onCompleted?(destination, item.sourceURL)
+                notifyCompletion(item.title)
+            } else {
+                let sourceURL = URL(string: orphan.sourceURL)
+                let item = DownloadQueueItem(kind: .direct(sourceURL ?? destination, [], nil, orphan.fileName))
+                item.outputURL = destination
+                item.progress = 1
+                item.state = .completed
+                item.status = "后台下载完成"
+                items.insert(item, at: 0)
+                onCompleted?(destination, sourceURL)
+            }
+            AppDiagnostics.shared.log("DOWNLOAD", "认领后台完成文件 \(orphan.fileName)")
+        }
+        schedulePersist()
+    }
+
+    /// App 重启后系统后台会话里还在跑的任务，接回来继续算作"下载中"，
+    /// 否则用户点继续会再起一个新任务，同一个文件下两遍。
+    private func adoptRunningBackgroundTasks() {
+        BackgroundDownloadCenter.shared.runningTasks { [weak self] tasks in
+            Task { @MainActor in
+                guard let self = self else { return }
+                for task in tasks {
+                    guard let description = task.taskDescription,
+                          let item = self.items.first(where: { $0.id.uuidString == description }),
+                          let direct = item.directManager,
+                          item.state != .completed else { continue }
+                    BackgroundDownloadCenter.shared.attach(direct, to: task)
+                    direct.adoptBackgroundTask(task, preferredFileName: item.kind.fileNameHint)
+                    direct.onCompletion = { [weak self, weak item] result in
+                        Task { @MainActor in
+                            guard let self = self, let item = item else { return }
+                            switch result {
+                            case .success(let output): self.finish(item, output: output)
+                            case .failure(let error): self.finishWithError(item, error: error)
+                            }
+                        }
+                    }
+                    if self.activeIDs.insert(item.id).inserted {
+                        self.activeURLs.insert(item.sourceURL.absoluteString)
+                    }
+                    item.state = .downloading
+                    item.errorMessage = nil
+                    item.status = "后台继续下载中…"
+                    AppDiagnostics.shared.log("DOWNLOAD", "接管后台会话任务 \(item.title)")
+                }
+                self.objectWillChange.send()
+                self.schedulePersist()
+            }
+        }
     }
 
     private func pump() {
@@ -310,6 +535,7 @@ final class DownloadQueueManager: ObservableObject {
             start(next)
         }
         objectWillChange.send()
+        schedulePersist()
     }
 
     private func start(_ item: DownloadQueueItem) {
@@ -321,7 +547,7 @@ final class DownloadQueueManager: ObservableObject {
 
         if let hls = item.hlsManager, case .hls(let url, let cookies, let fileName, let stripMarkedAds) = item.kind {
             item.runner = Task { [weak self, weak item] in
-                guard let item else { return }
+                guard let item = item else { return }
                 do {
                     let output = try await hls.start(url: url, cookies: cookies, fileName: fileName, stripMarkedAds: stripMarkedAds)
                     self?.finish(item, output: output)
@@ -329,7 +555,13 @@ final class DownloadQueueManager: ObservableObject {
                     if error is CancellationError || Task.isCancelled {
                         self?.activeIDs.remove(item.id)
                         self?.activeURLs.remove(item.sourceURL.absoluteString)
-                        if item.state == .paused && self?.backgroundExpired != true { item.status = "已暂停" }
+                        if item.state == .downloading {
+                            // 软暂停（后台时间到期）和硬取消都会走到这里；手动暂停自己已经改过状态了。
+                            item.state = .paused
+                            item.status = item.pausedByBackgroundExpiry
+                                ? "系统后台时间到期，已暂停"
+                                : "已暂停"
+                        }
                         self?.finishBackgroundTaskIfIdle()
                         self?.pump()
                     } else {
@@ -340,7 +572,7 @@ final class DownloadQueueManager: ObservableObject {
         } else if let direct = item.directManager, case .direct(let url, let cookies, let referrer, let fileName) = item.kind {
             direct.onCompletion = { [weak self, weak item] result in
                 Task { @MainActor in
-                    guard let self, let item else { return }
+                    guard let self = self, let item = item else { return }
                     switch result {
                     case .success(let output): self.finish(item, output: output)
                     case .failure(let error): self.finishWithError(item, error: error)
@@ -350,7 +582,7 @@ final class DownloadQueueManager: ObservableObject {
             if direct.isPaused {
                 direct.resume()
             } else {
-                direct.start(url: url, cookies: cookies, referrer: referrer, fileName: fileName)
+                direct.start(url: url, cookies: cookies, referrer: referrer, fileName: fileName, taskID: item.id)
             }
         }
     }
@@ -396,23 +628,52 @@ final class DownloadQueueManager: ObservableObject {
     private func expireBackgroundExecution() {
         backgroundExpired = true
         for item in items where item.state == .downloading {
-            item.state = .paused
-            item.status = "系统后台时间到期，已暂停"
-            item.runner?.cancel()
-            if let direct = item.directManager {
-                direct.pause()
+            // 后台会话里的直链任务跑在系统进程里，不受这 30 秒余量限制，别去 suspend 它。
+            if let direct = item.directManager, direct.usesBackgroundSession {
+                AppDiagnostics.shared.log("DOWNLOAD", "后台会话任务继续下载（本地后台时间到期不影响）")
+                continue
             }
-            // 不管挂的是哪种下载器，都要把占位放开；以前只有直链分支释放，
-            // HLS 的 id 会一直挂在 activeIDs 里，回前台后 pump() 认为它还在跑，
-            // 队列就永久卡在“排队中”。
-            activeIDs.remove(item.id)
-            activeURLs.remove(item.sourceURL.absoluteString)
+            if let direct = item.directManager {
+                item.state = .paused
+                item.pausedByBackgroundExpiry = true
+                item.status = "系统后台时间到期，已暂停"
+                direct.pause()
+                activeIDs.remove(item.id)
+                activeURLs.remove(item.sourceURL.absoluteString)
+            } else if let hls = item.hlsManager {
+                // HLS 要解密、按 discontinuity 拼接、最后 remux，没法在系统进程里跑。
+                // 这里只让它「下完在飞的几片再停」，硬 cancel 会把半截分片留在盘上。
+                item.pausedByBackgroundExpiry = true
+                item.status = "后台时间到期，收尾后暂停…"
+                hls.requestSoftPause()
+                let id = item.id
+                let url = item.sourceURL.absoluteString
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self, weak item] in
+                    Task { @MainActor in
+                        guard let self = self, let item = item, item.state == .downloading else { return }
+                        item.state = .paused
+                        item.status = "系统后台时间到期，已暂停"
+                        item.runner?.cancel()
+                        self.activeIDs.remove(id)
+                        self.activeURLs.remove(url)
+                        self.finishBackgroundTaskIfIdle()
+                        self.pump()
+                    }
+                }
+            } else {
+                item.state = .paused
+                item.pausedByBackgroundExpiry = true
+                item.status = "系统后台时间到期，已暂停"
+                activeIDs.remove(item.id)
+                activeURLs.remove(item.sourceURL.absoluteString)
+            }
         }
         if backgroundTaskID != .invalid {
             UIApplication.shared.endBackgroundTask(backgroundTaskID)
             backgroundTaskID = .invalid
         }
         objectWillChange.send()
+        schedulePersist()
     }
 
     private func notifyCompletion(_ title: String) {

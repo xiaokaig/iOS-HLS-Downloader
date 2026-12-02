@@ -322,6 +322,9 @@ struct ContentView: View {
                 library.recordDownload(fileURL: url, sourceURL: sourceURL)
                 refreshFiles()
             }
+            // 冷启动时 scenePhase 初始就是 active，onChange 不会触发，
+            // 这里补一次：认领后台下完的文件、接管系统会话里还在跑的任务。
+            downloadQueue.applicationDidBecomeActive()
             browserAddress = tabManager.activeTab.url
             // 先把上次的缩略图铺上，标签页里不会是一排空白；点进去照旧重新加载。
             tabPreviews = TabPreviewStore.loadAll(for: tabManager.tabs.map(\.id))

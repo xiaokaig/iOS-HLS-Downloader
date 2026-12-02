@@ -69,6 +69,14 @@ final class HLSDownloadManager: ObservableObject {
     private var speedMonitor: Task<Void, Never>?
     /// 本次下载保留分片的时长总和；广告被摘掉后 MP4 容器时长会虚长，用它来判定封装是否完整。
     private var expectedContentSeconds: Double?
+    /// 后台时间快到期时的"软暂停"：不再派发新分片，等在飞的几片下完再退出。
+    private var softPauseRequested = false
+
+    /// 只让当前在飞的分片下完，不再派新的。比直接 cancel 好在不会把半截分片留在盘上。
+    func requestSoftPause() {
+        softPauseRequested = true
+        status = "后台时间到期，收尾后暂停…"
+    }
 
     func inspectPlaylist(_ url: URL, cookies: [HTTPCookie] = []) async throws -> HLSInspection {
         status = "解析播放列表…"
@@ -89,6 +97,7 @@ final class HLSDownloadManager: ObservableObject {
     func start(url: URL, cookies: [HTTPCookie] = [], fileName: String? = nil, stripMarkedAds: Bool = true) async throws -> URL {
         guard !isDownloading else { throw HLSDownloadError.unsupportedPlaylist }
         isDownloading = true
+        softPauseRequested = false
         progress = 0
         outputURL = nil
         conversionWarning = nil
@@ -237,7 +246,7 @@ final class HLSDownloadManager: ObservableObject {
                 let done = min(total, reusableCount + completed)
                 self.progress = max(self.progress, Double(done) / Double(total) * 0.75)
                 if completed % 20 == 0 { try self.ensureOngoingDiskSpace() }
-                if nextIndex < total {
+                if nextIndex < total, !self.softPauseRequested {
                     let index = nextIndex
                     let segment = downloadSegments[index]
                     group.addTask {
@@ -249,6 +258,9 @@ final class HLSDownloadManager: ObservableObject {
                 }
             }
         }
+
+        // 软暂停：在飞的分片已经落盘，这里干净退出，下次 start() 会复用它们。
+        if softPauseRequested { throw CancellationError() }
 
         status = "后台按顺序组装视频…"
         var lastMap: HLSMap?
