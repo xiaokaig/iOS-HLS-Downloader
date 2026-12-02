@@ -981,115 +981,136 @@ struct ContentView: View {
         }
     }
 
+    /// 工具箱各段单独成属性：整段塞进 List 的 body 里时，编译器会放弃类型检查。
+    private var siteInfoSection: some View {
+        Section {
+            LabeledContent("站点", value: currentPageURL?.host ?? "未加载页面")
+            LabeledContent("连接", value: isSecurePage ? "HTTPS 加密" : "未加密")
+            HStack {
+                Text("Cookie")
+                Spacer(minLength: 12)
+                Text(siteCookieSummary)
+                    .foregroundStyle(.secondary)
+            }
+            // 长按整行把本站 Cookie 复制成请求头格式：name=value; name2=value2
+            .contentShape(Rectangle())
+            .onLongPressGesture(minimumDuration: 0.5) {
+                copySiteCookies()
+            }
+            if let siteCookieCopyHint {
+                Text(siteCookieCopyHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("本站")
+        } footer: {
+            if !siteCookies.isEmpty {
+                Text("长按 Cookie 行可复制为请求头格式。")
+            }
+        }
+}
+
+    private var pageDisplaySection: some View {
+        Section {
+            Toggle("桌面版网站", isOn: activeDesktopModeBinding)
+            Toggle("桌面版时去除 m. 前缀", isOn: activeStripMobilePrefixBinding)
+                .disabled(!tabManager.activeTab.desktopMode)
+            HStack {
+                Text("网页缩放")
+                Spacer(minLength: 12)
+                Button {
+                    stepBrowserZoom(by: -0.1)
+                } label: {
+                    Image(systemName: "minus.circle")
+                }
+                .disabled(tabManager.activeTab.zoomLevel <= 0.5)
+                Text("\(Int((tabManager.activeTab.zoomLevel * 100).rounded()))%")
+                    .monospacedDigit()
+                    .frame(minWidth: 46)
+                Button {
+                    stepBrowserZoom(by: 0.1)
+                } label: {
+                    Image(systemName: "plus.circle")
+                }
+                .disabled(tabManager.activeTab.zoomLevel >= 2.0)
+            }
+            Button("恢复 100%") {
+                tabManager.setZoom(tabID: tabManager.activeTabID, zoomLevel: 1)
+                applyBrowserZoom()
+            }
+            .font(.subheadline)
+            .disabled(tabManager.activeTab.zoomLevel == 1)
+        } header: {
+            Text("页面显示")
+        } footer: {
+            Text("只作用于当前标签页。切换桌面版或浏览器标识都会按新身份重新加载本页；选 Android / Windows 串时请直接用，选 PC 串会同时按桌面视口排版。缩放只影响网页内容，设置页与播放器不受影响。")
+        }
+    }
+
+    private var hiddenRulesSection: some View {
+        Section {
+            if let host = currentPageURL?.host, !host.isEmpty {
+                NavigationLink {
+                    SiteHiddenRulesView(host: host,
+                                        store: AdBlockStore.shared,
+                                        count: $siteHiddenRuleCount)
+                } label: {
+                    HStack {
+                        Text("本站隐藏规则")
+                        Spacer(minLength: 12)
+                        Text(siteHiddenRuleCount > 0 ? "\(siteHiddenRuleCount) 条" : "无")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                HStack {
+                    Text("本站隐藏规则")
+                    Spacer(minLength: 12)
+                    Text("未加载页面").foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("元素隐藏")
+        } footer: {
+            Text("点选保存的规则按站点保存，对该站所有页面生效，重开 App 也还在；删除后页面重载，对应元素立即恢复。新增用浏览器菜单 →「这一页」→「隐藏页面上这个元素」。")
+        }
+    }
+
+    private var mediaSniffSection: some View {
+        Section {
+            if let host = currentPageURL?.host, !host.isEmpty {
+                Toggle("本站不嗅探", isOn: videoSniffBlacklistBinding(for: host))
+            }
+        } header: {
+            Text("媒体嗅探")
+        } footer: {
+            Text("加入后本站不再采集视频候选（HLS 和普通视频都算），右下角小圆点不会亮；本站已嗅到的候选会一并清掉。名单在 设置 →「嗅探与拦截」→「嗅探黑名单」里管理。")
+        }
+    }
+
+    private var debugSection: some View {
+        Section {
+            Toggle("网页控制台", isOn: activeConsoleBinding)
+        } header: {
+            Text("调试")
+        } footer: {
+            Text("用的时候再开：打开后本页右下出现可拖动的悬浮球，可看日志、DOM、网络；关掉立即移除。只在当前标签生效。")
+        }
+    }
+
     /// 站点工具箱：点地址栏左侧的小锁打开。
     /// 桌面版 / 去 m. 前缀 / 网页缩放都在这里，改的都是当前标签（BrowserTab），
     /// 不再从「菜单 → 设置 → 页面显示」三层入口绕。
     private var siteToolboxSheet: some View {
         NavigationStack {
             List {
-                Section {
-                    LabeledContent("站点", value: currentPageURL?.host ?? "未加载页面")
-                    LabeledContent("连接", value: isSecurePage ? "HTTPS 加密" : "未加密")
-                    HStack {
-                        Text("Cookie")
-                        Spacer(minLength: 12)
-                        Text(siteCookieSummary)
-                            .foregroundStyle(.secondary)
-                    }
-                    // 长按整行把本站 Cookie 复制成请求头格式：name=value; name2=value2
-                    .contentShape(Rectangle())
-                    .onLongPressGesture(minimumDuration: 0.5) {
-                        copySiteCookies()
-                    }
-                    if let siteCookieCopyHint {
-                        Text(siteCookieCopyHint)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                } header: {
-                    Text("本站")
-                } footer: {
-                    if !siteCookies.isEmpty {
-                        Text("长按 Cookie 行可复制为请求头格式。")
-                    }
-                }
+                siteInfoSection
                 userAgentSection
-                Section {
-                    Toggle("桌面版网站", isOn: activeDesktopModeBinding)
-                    Toggle("桌面版时去除 m. 前缀", isOn: activeStripMobilePrefixBinding)
-                        .disabled(!tabManager.activeTab.desktopMode)
-                    HStack {
-                        Text("网页缩放")
-                        Spacer(minLength: 12)
-                        Button {
-                            stepBrowserZoom(by: -0.1)
-                        } label: {
-                            Image(systemName: "minus.circle")
-                        }
-                        .disabled(tabManager.activeTab.zoomLevel <= 0.5)
-                        Text("\(Int((tabManager.activeTab.zoomLevel * 100).rounded()))%")
-                            .monospacedDigit()
-                            .frame(minWidth: 46)
-                        Button {
-                            stepBrowserZoom(by: 0.1)
-                        } label: {
-                            Image(systemName: "plus.circle")
-                        }
-                        .disabled(tabManager.activeTab.zoomLevel >= 2.0)
-                    }
-                    Button("恢复 100%") {
-                        tabManager.setZoom(tabID: tabManager.activeTabID, zoomLevel: 1)
-                        applyBrowserZoom()
-                    }
-                    .font(.subheadline)
-                    .disabled(tabManager.activeTab.zoomLevel == 1)
-                } header: {
-                    Text("页面显示")
-                } footer: {
-                    Text("只作用于当前标签页。切换桌面版或浏览器标识都会按新身份重新加载本页；选 Android / Windows 串时请直接用，选 PC 串会同时按桌面视口排版。缩放只影响网页内容，设置页与播放器不受影响。")
-                }
-                Section {
-                    if let host = currentPageURL?.host, !host.isEmpty {
-                        NavigationLink {
-                            SiteHiddenRulesView(host: host,
-                                                store: AdBlockStore.shared,
-                                                count: $siteHiddenRuleCount)
-                        } label: {
-                            HStack {
-                                Text("本站隐藏规则")
-                                Spacer(minLength: 12)
-                                Text(siteHiddenRuleCount > 0 ? "\(siteHiddenRuleCount) 条" : "无")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    } else {
-                        HStack {
-                            Text("本站隐藏规则")
-                            Spacer(minLength: 12)
-                            Text("未加载页面").foregroundStyle(.secondary)
-                        }
-                    }
-                } header: {
-                    Text("元素隐藏")
-                } footer: {
-                    Text("点选保存的规则按站点保存，对该站所有页面生效，重开 App 也还在；删除后页面重载，对应元素立即恢复。新增用浏览器菜单 →「这一页」→「隐藏页面上这个元素」。")
-                }
-                Section {
-                    if let host = currentPageURL?.host, !host.isEmpty {
-                        Toggle("本站不嗅探", isOn: videoSniffBlacklistBinding(for: host))
-                    }
-                } header: {
-                    Text("媒体嗅探")
-                } footer: {
-                    Text("加入后本站不再采集视频候选（HLS 和普通视频都算），右下角小圆点不会亮；本站已嗅到的候选会一并清掉。名单在 设置 →「嗅探与拦截」→「嗅探黑名单」里管理。")
-                }
-                Section {
-                    Toggle("网页控制台", isOn: activeConsoleBinding)
-                } header: {
-                    Text("调试")
-                } footer: {
-                    Text("用的时候再开：打开后本页右下出现可拖动的悬浮球，可看日志、DOM、网络；关掉立即移除。只在当前标签生效。")
-                }
+                pageDisplaySection
+                hiddenRulesSection
+                mediaSniffSection
+                debugSection
             }
             .navigationTitle("站点工具箱")
             .navigationBarTitleDisplayMode(.inline)
@@ -2510,28 +2531,32 @@ struct ContentView: View {
     /// 站点工具箱里这两个开关只改当前活动标签页：写入统一走 BrowserTabManager，
     /// 关掉桌面版时由 setSiteDisplay 把「去 m. 前缀」一起归零。
     private var activeDesktopModeBinding: Binding<Bool> {
-        Binding(
+        Binding<Bool>(
             get: { tabManager.activeTab.desktopMode },
-            set: { newValue in
-                tabManager.setSiteDisplay(
-                    tabID: tabManager.activeTabID,
-                    desktopMode: newValue,
-                    stripMobilePrefix: tabManager.activeTab.stripMobilePrefix
-                )
-            }
+            set: { newValue in applyDesktopMode(newValue) }
+        )
+    }
+
+    private func applyDesktopMode(_ enabled: Bool) {
+        tabManager.setSiteDisplay(
+            tabID: tabManager.activeTabID,
+            desktopMode: enabled,
+            stripMobilePrefix: tabManager.activeTab.stripMobilePrefix
         )
     }
 
     private var activeStripMobilePrefixBinding: Binding<Bool> {
-        Binding(
+        Binding<Bool>(
             get: { tabManager.activeTab.stripMobilePrefix },
-            set: { newValue in
-                tabManager.setSiteDisplay(
-                    tabID: tabManager.activeTabID,
-                    desktopMode: tabManager.activeTab.desktopMode,
-                    stripMobilePrefix: newValue
-                )
-            }
+            set: { newValue in applyStripMobilePrefix(newValue) }
+        )
+    }
+
+    private func applyStripMobilePrefix(_ enabled: Bool) {
+        tabManager.setSiteDisplay(
+            tabID: tabManager.activeTabID,
+            desktopMode: tabManager.activeTab.desktopMode,
+            stripMobilePrefix: enabled
         )
     }
 
@@ -2588,22 +2613,24 @@ struct ContentView: View {
 
     /// 工具箱里的浏览器标识：改的只是当前标签，变化后 BrowserView 会按新 UA 重载本页。
     private var activeUserAgentModeBinding: Binding<String> {
-        Binding(
+        Binding<String>(
             get: { tabManager.activeTab.userAgentMode },
-            set: { newValue in
-                tabManager.setUserAgent(tabID: tabManager.activeTabID, mode: newValue, custom: nil)
-                if newValue == "custom" {
-                    userAgentDraft = tabManager.activeTab.customUserAgent
-                }
-            }
+            set: { newValue in applyUserAgentMode(newValue) }
         )
+    }
+
+    private func applyUserAgentMode(_ mode: String) {
+        tabManager.setUserAgent(tabID: tabManager.activeTabID, mode: mode, custom: nil)
+        if mode == "custom" {
+            userAgentDraft = tabManager.activeTab.customUserAgent
+        }
     }
 
     /// 工具箱里的网页控制台开关：按标签保存，只影响当前标签。
     private var activeConsoleBinding: Binding<Bool> {
-        Binding(
+        Binding<Bool>(
             get: { tabManager.activeTab.showConsole },
-            set: { tabManager.setConsole(tabID: tabManager.activeTabID, enabled: $0) }
+            set: { enabled in tabManager.setConsole(tabID: tabManager.activeTabID, enabled: enabled) }
         )
     }
 
