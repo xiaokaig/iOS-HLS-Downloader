@@ -152,8 +152,8 @@ final class BrowserController: ObservableObject {
     private var processRecoveryKey: String?
     /// 规则更新触发的自动重载：冷启动时内容规则和资源规则先后就绪，
     /// 不节流会把刚打开的首屏连着刷两次。
-    private var lastRuleReloadKey: String?
-    private var lastRuleReloadAt = Date.distantPast
+    var lastRuleReloadKey: String?
+    var lastRuleReloadAt = Date.distantPast
     struct BlockedNavigation: Identifiable {
         let id = UUID()
         let url: URL
@@ -2012,13 +2012,13 @@ struct BrowserView: UIViewRepresentable {
                 AppDiagnostics.shared.log("ADBLOCK", "规则已更新，用户正在输入，跳过强制刷新，规则下次导航生效")
             } else {
                 let key = target.absoluteString
-                if lastRuleReloadKey == key,
-                   Date().timeIntervalSince(lastRuleReloadAt) < 6 {
+                if controller.lastRuleReloadKey == key,
+                   Date().timeIntervalSince(controller.lastRuleReloadAt) < 6 {
                     AppDiagnostics.shared.log("ADBLOCK", "规则已更新，6 秒内已刷新过同一地址，跳过本次（规则下次导航生效）")
                     return
                 }
-                lastRuleReloadKey = key
-                lastRuleReloadAt = Date()
+                controller.lastRuleReloadKey = key
+                controller.lastRuleReloadAt = Date()
                 // 走控制器正式入口：这样这条重载会登记导航身份，看门狗 / 自动重试 / 失败卡片才跟得上。
                 // webView 已经不是当前在用的那个（切标签过程中）就不动，避免把别的页面刷掉。
                 guard self.controller.webView === webView else {
