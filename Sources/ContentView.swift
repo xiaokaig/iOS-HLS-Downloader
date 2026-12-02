@@ -179,11 +179,21 @@ struct ContentView: View {
     @State private var adPicking = false
     @State private var adPickSelector = ""
     @State private var adPickHost = ""
+    /// 预览态：临时按当前选择器隐藏命中元素，确认会不会误伤。
+    @State private var adPickPreviewing = false
+    @State private var adPickMatchCount = 0
+    /// 保存前发现命中多个元素时，先让用户确认，避免一条规则把同结构组件一起隐藏。
+    @State private var pendingAdSaveSelector = ""
+    @State private var pendingAdSaveCount = 0
+    @State private var showingAdSaveConfirm = false
     /// 地址栏左侧的站点工具箱：桌面版、去 m. 前缀、网页缩放都收在这里，只作用于当前标签。
     @State private var showingSiteToolbox = false
     /// 工具箱里本站 Cookie 的快照，打开面板时异步取一次；长按整行复制成请求头格式。
     @State private var siteCookies: [HTTPCookie] = []
     @State private var siteCookieCopyHint: String?
+    /// 本站已保存的元素隐藏规则条数：打开工具箱时取一次，子页删完回写。
+    /// ContentView 刻意不订阅 AdBlockStore，这里用快照而不是直接读 @Published。
+    @State private var siteHiddenRuleCount = 0
     @State private var showingDownloads = false
     /// 转下载待确认：主文档是文件时先弹改名框，点「下载」才入队。
     @State private var pendingFileDownload: BrowserFileDownload?
@@ -203,6 +213,8 @@ struct ContentView: View {
     @State private var pendingDeleteSourceURL: URL?
     @State private var showingDeleteSourcePrompt = false
     @AppStorage("videoSniffingEnabled") private var videoSniffingEnabled = true
+    /// 不嗅探的站点（逗号分隔的小写 host）。用字符串存是为了能被 @AppStorage 直接观察。
+    @AppStorage("videoSniffBlacklistedHosts") private var videoSniffBlacklistedHosts = ""
     @AppStorage("adRedirectBlockingEnabled") private var adRedirectBlockingEnabled = false
     @AppStorage("popupBlockingEnabled") private var popupBlockingEnabled = false
     @AppStorage("adBlockBuiltinEnabled") private var adBlockBuiltinEnabled = true
@@ -566,8 +578,8 @@ struct ContentView: View {
                         onNewTab: { url in
                             openNewTabFromLink(url)
                         },
-                        onAdPicker: { action, selector in
-                            handleAdPickerEvent(action, selector)
+                        onAdPicker: { action, selector, count in
+                            handleAdPickerEvent(action, selector, count)
                         },
                         onFileDownload: { request in
                             // 主文档是 zip/ipa 时浏览器层已经取消导航，这里先弹确认框让用户改名，确认后才入队。
@@ -1022,6 +1034,41 @@ struct ContentView: View {
                     Text("只作用于当前标签页。切换桌面版会按电脑版身份重新加载本页；缩放只影响网页内容，设置页与播放器不受影响。")
                 }
                 Section {
+                    if let host = currentPageURL?.host, !host.isEmpty {
+                        NavigationLink {
+                            SiteHiddenRulesView(host: host,
+                                                store: AdBlockStore.shared,
+                                                count: $siteHiddenRuleCount)
+                        } label: {
+                            HStack {
+                                Text("本站隐藏规则")
+                                Spacer(minLength: 12)
+                                Text(siteHiddenRuleCount > 0 ? "\(siteHiddenRuleCount) 条" : "无")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    } else {
+                        HStack {
+                            Text("本站隐藏规则")
+                            Spacer(minLength: 12)
+                            Text("未加载页面").foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("元素隐藏")
+                } footer: {
+                    Text("点选保存的规则按站点保存，对该站所有页面生效，重开 App 也还在；删除后页面重载，对应元素立即恢复。新增用浏览器菜单 →「这一页」→「隐藏页面上这个元素」。")
+                }
+                Section {
+                    if let host = currentPageURL?.host, !host.isEmpty {
+                        Toggle("本站不嗅探", isOn: videoSniffBlacklistBinding(for: host))
+                    }
+                } header: {
+                    Text("媒体嗅探")
+                } footer: {
+                    Text("加入后本站不再采集视频候选（HLS 和普通视频都算），右下角小圆点不会亮；本站已嗅到的候选会一并清掉。名单在 设置 →「嗅探与拦截」→「嗅探黑名单」里管理。")
+                }
+                Section {
                     Toggle("网页控制台", isOn: activeConsoleBinding)
                 } header: {
                     Text("调试")
@@ -1038,8 +1085,98 @@ struct ContentView: View {
             }
             .onAppear {
                 siteCookieCopyHint = nil
+                siteHiddenRuleCount = siteHiddenRulesForCurrentHost.count
                 loadSiteCookies()
             }
+        }
+    }
+
+    /// 当前站点已保存的隐藏规则（`host##selector`）。工具箱只列本站，不牵连其它站。
+    private var siteHiddenRulesForCurrentHost: [String] {
+        guard let host = currentPageURL?.host?.lowercased(), !host.isEmpty else { return [] }
+        let prefix = host + "##"
+        return adStore.customRules.filter { $0.lowercased().hasPrefix(prefix) }
+    }
+
+    /// 站点工具箱里的「本站隐藏规则」子页：只列本站规则并可左滑删除，新增仍走点选。
+    /// 单独订阅 AdBlockStore——主视图刻意不订阅规则变化，订阅收在这一页，删规则不牵动整个浏览页重绘。
+    private struct SiteHiddenRulesView: View {
+        let host: String
+        @ObservedObject var store: AdBlockStore
+        @Binding var count: Int
+
+        private var rules: [String] {
+            let prefix = host.lowercased() + "##"
+            return store.customRules.filter { $0.lowercased().hasPrefix(prefix) }
+        }
+
+        private func selectorText(for rule: String) -> String {
+            guard let range = rule.range(of: "##") else { return rule }
+            return String(rule[range.upperBound...])
+        }
+
+        var body: some View {
+            List {
+                if rules.isEmpty {
+                    Text("本站还没有隐藏规则。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Section {
+                        ForEach(rules, id: \.self) { rule in
+                            Text(selectorText(for: rule))
+                                .font(.caption.monospaced())
+                                .lineLimit(3)
+                        }
+                        .onDelete { offsets in
+                            let targets = offsets.map { rules[$0] }
+                            targets.forEach { store.removeCustomRule($0) }
+                            count = rules.count
+                            AppDiagnostics.shared.log("ADBLOCK", "删除本站隐藏规则 host=\(host) 共\(targets.count)条")
+                        }
+                    } footer: {
+                        Text("左滑删除。删除后页面按新规则重载，被隐藏的元素会重新显示。")
+                    }
+                }
+            }
+            .navigationTitle("本站隐藏规则")
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear { count = rules.count }
+        }
+    }
+
+    /// 嗅探黑名单管理：只做查看和左滑删除，加入靠工具箱里那个「本站不嗅探」开关。
+    private struct VideoSniffBlacklistView: View {
+        @AppStorage("videoSniffBlacklistedHosts") private var raw = ""
+
+        private var hosts: [String] {
+            raw.split(separator: ",")
+                .map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }
+                .filter { !$0.isEmpty }
+        }
+
+        var body: some View {
+            List {
+                if hosts.isEmpty {
+                    Text("黑名单是空的。")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Section {
+                        ForEach(hosts, id: \.self) { host in
+                            Text(host)
+                                .font(.footnote.monospaced())
+                        }
+                        .onDelete { offsets in
+                            var current = hosts
+                            current.remove(atOffsets: offsets)
+                            raw = current.joined(separator: ",")
+                        }
+                    } footer: {
+                        Text("左滑删除。移出后该站下次打开时恢复嗅探。")
+                    }
+                }
+            }
+            .navigationTitle("嗅探黑名单")
+            .navigationBarTitleDisplayMode(.inline)
         }
     }
 
@@ -1049,20 +1186,37 @@ struct ContentView: View {
         guard let host = currentPageURL?.host else { return }
         adPickHost = host
         adPickSelector = ""
+        adPickPreviewing = false
+        adPickMatchCount = 0
         adPicking = true
         showingBrowserMenu = false
         browserController.startAdElementPicker()
     }
 
-    private func handleAdPickerEvent(_ action: String, _ selector: String?) {
+    private func handleAdPickerEvent(_ action: String, _ selector: String?, _ count: Int) {
         switch action {
         case "ready":
             AppDiagnostics.shared.log("ADBLOCK", "元素点选已进入 host=\(adPickHost)")
         case "preview":
             adPickSelector = selector ?? ""
+            adPickPreviewing = false
+            adPickMatchCount = count
+        case "previewing":
+            if let selector, !selector.isEmpty { adPickSelector = selector }
+            adPickMatchCount = count
+            adPickPreviewing = count > 0
         case "save":
-            savePickedElement(selector ?? "")
+            let picked = selector ?? ""
+            if count > 1 {
+                pendingAdSaveSelector = picked
+                pendingAdSaveCount = count
+                showingAdSaveConfirm = true
+            } else {
+                savePickedElement(picked)
+            }
         case "cancel":
+            adPickPreviewing = false
+            adPickMatchCount = 0
             adPicking = false
         default:
             break
@@ -1076,11 +1230,15 @@ struct ContentView: View {
         AppDiagnostics.shared.log("ADBLOCK", "已保存元素隐藏规则 host=\(adPickHost) selector=\(trimmed)")
         // 先退出网页里的高亮，再靠规则版本变化让 BrowserView 重装元素脚本并重载页面。
         browserController.sendAdPickerCommand("stop")
+        adPickPreviewing = false
+        adPickMatchCount = 0
         adPicking = false
     }
 
     private func cancelAdPicking() {
         browserController.sendAdPickerCommand("stop")
+        adPickPreviewing = false
+        adPickMatchCount = 0
         adPicking = false
     }
 
@@ -1091,12 +1249,23 @@ struct ContentView: View {
                 .lineLimit(2)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if adPickMatchCount > 0 {
+                Text(adPickMatchCount == 1
+                     ? "这一条只会隐藏 1 个元素"
+                     : "这一条会隐藏 \(adPickMatchCount) 个元素")
+                    .font(.caption2)
+                    .foregroundStyle(adPickMatchCount == 1 ? Color.secondary : Color.orange)
+            }
             HStack(spacing: 0) {
                 adPickerButton("扩大", "plus.magnifyingglass") {
                     browserController.sendAdPickerCommand("parent")
                 }
                 adPickerButton("缩小", "minus.magnifyingglass") {
                     browserController.sendAdPickerCommand("child")
+                }
+                adPickerButton(adPickPreviewing ? "收起" : "预览",
+                               adPickPreviewing ? "eye.slash" : "eye") {
+                    browserController.sendAdPickerCommand("preview")
                 }
                 adPickerButton("保存", "checkmark") {
                     browserController.sendAdPickerCommand("save")
@@ -1114,6 +1283,12 @@ struct ContentView: View {
         )
         .padding(.horizontal, 10)
         .padding(.bottom, 8)
+        .alert("这条规则会隐藏 \(pendingAdSaveCount) 个元素", isPresented: $showingAdSaveConfirm) {
+            Button("仍然保存", role: .destructive) { savePickedElement(pendingAdSaveSelector) }
+            Button("返回调整", role: .cancel) {}
+        } message: {
+            Text("按当前选择器，页面上有 \(pendingAdSaveCount) 个元素会被隐藏，可能是同结构的其它卡片。可以先用「预览」确认，或用「扩大 / 缩小」调整范围。")
+        }
     }
 
     private func adPickerButton(_ title: String, _ icon: String, action: @escaping () -> Void) -> some View {
@@ -1163,14 +1338,17 @@ struct ContentView: View {
                     Text("下载")
                 }
                 Section {
+                    // 点选隐藏是对当前页的一次性动作，和查找/翻译同属「这一页」，不再单独占一段。
                     Button {
+                        AppDiagnostics.shared.log("UI", "点击菜单：隐藏页面上这个元素")
                         startAdPicking()
                     } label: {
-                        Label("隐藏页面上这个元素", systemImage: "eye.slash")
+                        settingsRow("隐藏页面上这个元素", "点选并隐藏，按本站保存", "eye.slash")
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                     .disabled(currentPageURL?.host == nil)
-                }
-                Section {
+                    .opacity(currentPageURL?.host == nil ? 0.4 : 1)
                     ForEach(orderedMenuItems(browserMenuPageOrder, defaults: menuPageDefaults), id: \.self) { item in
                         browserMenuRow(item)
                     }
@@ -2275,8 +2453,22 @@ struct ContentView: View {
             Section {
                 Toggle("HLS 视频嗅探", isOn: $hlsSniffingEnabled)
                 Toggle("普通视频嗅探（MP4 等）", isOn: $videoSniffingEnabled)
+                NavigationLink {
+                    VideoSniffBlacklistView()
+                } label: {
+                    HStack {
+                        Text("嗅探黑名单")
+                        Spacer(minLength: 12)
+                        Text(videoSniffBlacklistHosts.isEmpty
+                             ? "无"
+                             : "\(videoSniffBlacklistHosts.count) 个站点")
+                            .foregroundStyle(.secondary)
+                    }
+                }
             } header: {
                 Text("嗅探")
+            } footer: {
+                Text("黑名单里的站点不采集候选，右下角也不会亮小圆点。加入用站点工具箱里的「本站不嗅探」。")
             }
             Section {
                 // 开关本身只在「去广告」页里留一份，这里给个入口带状态，避免同一个开关摆两处。
@@ -2749,7 +2941,68 @@ struct ContentView: View {
         return components.string ?? url.absoluteString
     }
 
+    // MARK: - 嗅探黑名单
+
+    /// 黑名单里的站点，小写、去重前不做额外处理，读写都过一遍规范化。
+    private var videoSniffBlacklistHosts: [String] {
+        videoSniffBlacklistedHosts
+            .split(separator: ",")
+            .map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }
+            .filter { !$0.isEmpty }
+    }
+
+    private func isVideoSniffBlacklisted(_ host: String?) -> Bool {
+        guard let host = host?.lowercased().trimmingCharacters(in: .whitespaces), !host.isEmpty else { return false }
+        return videoSniffBlacklistHosts.contains(host)
+    }
+
+    private func setVideoSniffBlacklisted(_ host: String, blocked: Bool) {
+        let target = host.lowercased().trimmingCharacters(in: .whitespaces)
+        guard !target.isEmpty else { return }
+        var hosts = videoSniffBlacklistHosts
+        if blocked {
+            guard !hosts.contains(target) else { return }
+            hosts.append(target)
+            dropCandidates(fromHost: target)
+        } else {
+            hosts.removeAll { $0 == target }
+        }
+        videoSniffBlacklistedHosts = hosts.joined(separator: ",")
+        AppDiagnostics.shared.log("SNIFF", "嗅探黑名单 \(blocked ? "加入" : "移出") host=\(target) 共\(hosts.count)个站点")
+    }
+
+    private func videoSniffBlacklistBinding(for host: String) -> Binding<Bool> {
+        Binding(
+            get: { isVideoSniffBlacklisted(host) },
+            set: { setVideoSniffBlacklisted(host, blocked: $0) }
+        )
+    }
+
+    /// 只清掉来自该站页面的候选，别的站已嗅到的结果保留。
+    private func dropCandidates(fromHost host: String) {
+        let target = host.lowercased()
+        let kept = candidates.filter { candidate in
+            guard let page = candidatePages[candidateKey(candidate)] else { return true }
+            return page.host?.lowercased() != target
+        }
+        guard kept.count != candidates.count else { return }
+        let keptKeys = Set(kept.map { candidateKey($0) })
+        for candidate in candidates where !keptKeys.contains(candidateKey(candidate)) {
+            let key = candidateKey(candidate)
+            candidateCookies.removeValue(forKey: key)
+            candidateMetadata.removeValue(forKey: key)
+            candidateSizes.removeValue(forKey: key)
+            candidateTitles.removeValue(forKey: key)
+            candidatePages.removeValue(forKey: key)
+        }
+        candidates = kept
+    }
+
     private func addCandidate(_ url: URL, cookies: [HTTPCookie], isDirectVideoResponse: Bool = false) {
+        // 黑名单站点不采集：候选进不来，列表和右下角提示自然都不出现。
+        if isVideoSniffBlacklisted(currentPageURL?.host ?? url.host) {
+            return
+        }
         AppDiagnostics.shared.log("SNIFF", "候选进入列表回调 url=\(AppDiagnostics.safeURL(url)) direct=\(isDirectVideoResponse)")
         let key = candidateKey(url)
         candidateCookies[key] = cookies

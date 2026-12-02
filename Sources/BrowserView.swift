@@ -469,7 +469,7 @@ final class BrowserController: ObservableObject {
 
     /// 往点选脚本发指令：parent / child / save / stop。
     func sendAdPickerCommand(_ command: String) {
-        guard ["parent", "child", "save", "stop"].contains(command) else { return }
+        guard ["parent", "child", "preview", "save", "stop"].contains(command) else { return }
         let js = "window.__adPicker && window.__adPicker.\(command)()"
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
@@ -478,76 +478,187 @@ final class BrowserController: ObservableObject {
     private static let adPickerStartScript = """
     (() => {
       if (window.__adPicker) return;
-      const box = document.createElement('div');
-      box.id = '__ad_picker_box';
-      box.style.cssText = 'position:fixed;z-index:2147483646;pointer-events:none;border:2px solid #0a84ff;background:rgba(10,132,255,0.18);border-radius:3px;display:none';
-      document.documentElement.appendChild(box);
+      const layer = document.createElement('div');
+      layer.id = '__ad_picker_layer';
+      layer.style.cssText = 'position:fixed;inset:0;z-index:2147483646;pointer-events:none;';
+      document.documentElement.appendChild(layer);
       let current = null;
-      const send = (action, selector) => {
-        try { window.webkit.messageHandlers.adPicker.postMessage({ action: action, selector: selector || '' }); } catch (e) {}
+      let matches = [];
+      const send = (action, selector, count) => {
+        try {
+          window.webkit.messageHandlers.adPicker.postMessage({
+            action: action,
+            selector: selector || '',
+            count: count || 0
+          });
+        } catch (e) {}
       };
+      // 框架自动生成的 id / class 前缀，按不稳定处理。
+      const looksGenerated = (value) => {
+        const text = String(value || '');
+        if (!text || text.length > 60) return true;
+        if (/\\d{5,}/.test(text)) return true;
+        if (/^[0-9a-f]{8,}$/i.test(text)) return true;
+        if (/^(?:react|ember|radix|mui|css|sc|jsx|headlessui)-/i.test(text)) return true;
+        if (/^:r[0-9a-z]+:/.test(text)) return true;
+        if (/^(?:el|ant|van|ivu|n)-(?:id-)?\\d+/i.test(text)) return true;
+        if (/^[A-Za-z0-9_-]{20,}$/.test(text) && /\\d/.test(text) && /[A-Za-z]/.test(text)) return true;
+        return false;
+      };
+      const matchCount = (selector) => {
+        try { return document.querySelectorAll(selector).length; } catch (e) { return 0; }
+      };
+      const STABLE_ATTRIBUTES = ['data-testid', 'data-test', 'data-id', 'data-key', 'aria-label', 'name', 'role'];
+      const attributeSelectors = (el) => {
+        const tag = el.tagName.toLowerCase();
+        const found = [];
+        const list = [];
+        STABLE_ATTRIBUTES.forEach(attribute => {
+          const value = el.getAttribute(attribute);
+          if (!value || looksGenerated(value)) return;
+          found.push([attribute, value]);
+          list.push(tag + '[' + attribute + '=' + JSON.stringify(String(value)) + ']');
+        });
+        if (found.length >= 2) {
+          const first = found[0];
+          const second = found[1];
+          list.push(tag + '[' + first[0] + '=' + JSON.stringify(String(first[1])) + ']'
+            + '[' + second[0] + '=' + JSON.stringify(String(second[1])) + ']');
+        }
+        return { list: list, hasStable: found.length > 0 };
+      };
+      // 优先级：id → 语义属性（单/组合）→ 属性 + 一层父级限定 → class + 层级结构。
+      // 每一档都必须实际 querySelectorAll 命中 1 个才算通过，不通过就继续往下试。
       const unique = (el) => {
         if (!el || !el.tagName) return '';
         if (el === document.documentElement) return 'html';
-        if (el.id) {
-          try {
-            const byId = '#' + CSS.escape(el.id);
-            if (document.querySelectorAll(byId).length === 1) return byId;
-          } catch (e) {}
+        if (el.id && !looksGenerated(el.id)) {
+          const byId = '#' + CSS.escape(el.id);
+          if (matchCount(byId) === 1) return byId;
+        }
+        const attributes = attributeSelectors(el);
+        for (const candidate of attributes.list) {
+          if (matchCount(candidate) === 1) return candidate;
+        }
+        const parent = el.parentElement;
+        if (attributes.hasStable && parent && parent !== document.body && parent !== document.documentElement) {
+          const scopes = parent.id && !looksGenerated(parent.id)
+            ? ['#' + CSS.escape(parent.id)]
+            : attributeSelectors(parent).list;
+          for (const candidate of attributes.list) {
+            for (const scope of scopes) {
+              const scoped = scope + ' > ' + candidate;
+              if (matchCount(scoped) === 1) return scoped;
+            }
+          }
         }
         const parts = [];
         let node = el;
-        while (node && node.nodeType === 1 && parts.length < 6) {
+        let depth = 0;
+        while (node && node.nodeType === 1 && depth < 6) {
           let part = node.tagName.toLowerCase();
-          const cls = Array.from(node.classList || []).slice(0, 2).filter(c => c.length > 0 && c.length < 30);
+          const cls = Array.from(node.classList || [])
+            .slice(0, 2)
+            .filter(c => c.length > 0 && c.length < 30 && !looksGenerated(c));
           if (cls.length) part += '.' + cls.map(c => CSS.escape(c)).join('.');
-          const parent = node.parentElement;
-          if (parent) {
-            const sameTag = Array.from(parent.children).filter(c => c.tagName === node.tagName);
+          const parentNode = node.parentElement;
+          if (parentNode) {
+            const sameTag = Array.from(parentNode.children).filter(c => c.tagName === node.tagName);
             if (sameTag.length > 1) part += ':nth-of-type(' + (sameTag.indexOf(node) + 1) + ')';
           }
           parts.unshift(part);
           const candidate = parts.join(' > ');
-          try { if (document.querySelectorAll(candidate).length === 1) return candidate; } catch (e) {}
-          node = parent;
+          if (matchCount(candidate) === 1) return candidate;
+          node = parentNode;
+          depth += 1;
         }
+        // 实在没有唯一解：回退到结构路径，命中数由调用方如实上报，不假装唯一。
         return parts.join(' > ');
+      };
+      let previewNode = null;
+      const clearPreview = () => {
+        if (previewNode && previewNode.parentNode) previewNode.parentNode.removeChild(previewNode);
+        if (previewNode) send('previewing', '', 0);
+        previewNode = null;
+      };
+      const clearFrames = () => {
+        while (layer.firstChild) layer.removeChild(layer.firstChild);
+        matches = [];
+      };
+      // 把选择器命中的元素全部画出来：第一个（当前点中的）蓝色实线，其余红色虚线。
+      // 这样没保存就能看见「会命中几个」，不用等预览。
+      const paint = () => {
+        matches.forEach((node, position) => {
+          const frame = layer.children[position];
+          if (!frame) return;
+          const rect = node.getBoundingClientRect();
+          const visible = rect.width > 0 || rect.height > 0;
+          frame.style.display = visible ? 'block' : 'none';
+          if (!visible) return;
+          frame.style.top = rect.top + 'px';
+          frame.style.left = rect.left + 'px';
+          frame.style.width = rect.width + 'px';
+          frame.style.height = rect.height + 'px';
+        });
       };
       const draw = (el) => {
         if (!el || el === document.documentElement) return;
+        clearPreview();
         current = el;
-        const rect = el.getBoundingClientRect();
-        box.style.display = 'block';
-        box.style.top = rect.top + 'px';
-        box.style.left = rect.left + 'px';
-        box.style.width = rect.width + 'px';
-        box.style.height = rect.height + 'px';
-        send('preview', unique(el));
+        const selector = unique(el);
+        let nodes = [];
+        try { nodes = Array.from(document.querySelectorAll(selector)); } catch (e) {}
+        if (!nodes.length) nodes = [el];
+        clearFrames();
+        // 命中太多时只画前 20 个框，数量仍然按真实命中数报。
+        matches = nodes.slice(0, 20);
+        matches.forEach((node, position) => {
+          const frame = document.createElement('div');
+          frame.style.cssText = 'position:fixed;pointer-events:none;border-radius:3px;' +
+            (position === 0
+              ? 'border:2px solid #0a84ff;background:rgba(10,132,255,0.16);'
+              : 'border:1.5px dashed #ff3b30;background:rgba(255,59,48,0.10);');
+          layer.appendChild(frame);
+        });
+        paint();
+        send('preview', selector, nodes.length);
       };
       const hit = (event) => {
         event.preventDefault();
         event.stopPropagation();
         const el = document.elementFromPoint(event.clientX, event.clientY);
-        if (el && el.id !== '__ad_picker_box') draw(el);
+        if (el && el.id !== '__ad_picker_layer') draw(el);
       };
-      const follow = () => {
-        if (!current) return;
-        const rect = current.getBoundingClientRect();
-        box.style.top = rect.top + 'px';
-        box.style.left = rect.left + 'px';
-        box.style.width = rect.width + 'px';
-        box.style.height = rect.height + 'px';
-      };
+      const follow = () => { if (matches.length) paint(); };
       document.addEventListener('click', hit, true);
       document.addEventListener('scroll', follow, true);
       window.__adPicker = {
         parent() { if (current) draw(current.parentElement); },
         child() { if (current) draw(current.firstElementChild); },
-        save() { send('save', current ? unique(current) : ''); },
+        preview() {
+          if (previewNode) { clearPreview(); return; }
+          if (!current) return;
+          const selector = unique(current);
+          const style = document.createElement('style');
+          style.id = '__ad_picker_preview';
+          style.textContent = selector + '{display:none!important;visibility:hidden!important}';
+          (document.head || document.documentElement).appendChild(style);
+          previewNode = style;
+          let count = 0;
+          try { count = document.querySelectorAll(selector).length; } catch (e) {}
+          send('previewing', selector, count);
+        },
+        save() {
+          const selector = current ? unique(current) : '';
+          let count = 0;
+          try { count = selector ? document.querySelectorAll(selector).length : 0; } catch (e) {}
+          send('save', selector, count);
+        },
         stop() {
+          clearPreview();
           document.removeEventListener('click', hit, true);
           document.removeEventListener('scroll', follow, true);
-          if (box.parentNode) box.parentNode.removeChild(box);
+          if (layer.parentNode) layer.parentNode.removeChild(layer);
           delete window.__adPicker;
           document.documentElement.style.cursor = '';
         }
@@ -1376,7 +1487,7 @@ struct BrowserView: UIViewRepresentable {
     let onAddressChange: (String) -> Void
     let onNewTab: (URL?) -> Void
     /// 元素点选：网页里回传的 action（ready / preview / save / cancel）与当前选择器。
-    let onAdPicker: (String, String?) -> Void
+    let onAdPicker: (String, String?, Int) -> Void
     /// 主文档是文件（zip/ipa 之类）而不是网页时，交给上层弹确认框，别在标签页里渲染成乱码。
     let onFileDownload: (BrowserFileDownload) -> Void
     let isSniffingEnabled: Bool
@@ -2284,7 +2395,7 @@ struct BrowserView: UIViewRepresentable {
         var onCapture: (URL, [HTTPCookie], Bool) -> Void
         var onAddressChange: (String) -> Void
         var onNewTab: (URL?) -> Void
-        var onAdPicker: (String, String?) -> Void
+        var onAdPicker: (String, String?, Int) -> Void
         var onFileDownload: (BrowserFileDownload) -> Void
         var isSniffingEnabled: Bool
         var isVideoSniffingEnabled: Bool
@@ -2313,7 +2424,7 @@ struct BrowserView: UIViewRepresentable {
             onCapture: @escaping (URL, [HTTPCookie], Bool) -> Void,
             onAddressChange: @escaping (String) -> Void,
             onNewTab: @escaping (URL?) -> Void,
-            onAdPicker: @escaping (String, String?) -> Void,
+            onAdPicker: @escaping (String, String?, Int) -> Void,
             onFileDownload: @escaping (BrowserFileDownload) -> Void,
             isSniffingEnabled: Bool,
             isVideoSniffingEnabled: Bool,
@@ -2429,7 +2540,7 @@ struct BrowserView: UIViewRepresentable {
             if message.name == "adPicker",
                let body = message.body as? [String: Any],
                let action = body["action"] as? String {
-                onAdPicker(action, body["selector"] as? String)
+                onAdPicker(action, body["selector"] as? String, body["count"] as? Int ?? 0)
                 return
             }
             if message.name == "newTab" {
