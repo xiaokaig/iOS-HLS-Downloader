@@ -2177,7 +2177,7 @@ struct ContentView: View {
                         filesSortMenu
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button(action: refreshFiles) { Image(systemName: "arrow.clockwise") }
+                        Button { refreshFiles() } label: { Image(systemName: "arrow.clockwise") }
                     }
                 }
         }
