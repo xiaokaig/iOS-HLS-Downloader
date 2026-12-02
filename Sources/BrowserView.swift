@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WebKit
 
 @MainActor
@@ -1511,6 +1512,15 @@ struct BrowserView: UIViewRepresentable {
     /// 导航回调里给的 preferredContentMode。写成常量避免三处各写一份。
     private static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
 
+    /// 移动版的 UA：WKWebView 默认串不带 Version/x.0 和 Safari/604.1，站点据此判定为
+    /// 「App 内置浏览器」并降级播放器（简陋皮肤、画面点不动、弹幕框常驻抢点击）。
+    /// 补成标准 iOS Safari 串，系统版本跟着设备走。
+    static var mobileSafariUserAgent: String {
+        let system = UIDevice.current.systemVersion.replacingOccurrences(of: ".", with: "_")
+        let major = system.split(separator: "_").first.map(String.init) ?? "18"
+        return "Mozilla/5.0 (iPhone; CPU iPhone OS \(system) like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/\(major).0 Mobile/15E148 Safari/604.1"
+    }
+
     /// eruda 直接打进 App，不走 CDN：多数站点的 CSP 会拦掉外部脚本，而且控制台会在静默中不出现。
     private static let erudaSource: String = {
         guard let url = Bundle.main.url(forResource: "eruda", withExtension: "js"),
@@ -2243,7 +2253,7 @@ struct BrowserView: UIViewRepresentable {
             existing.navigationDelegate = context.coordinator
             existing.uiDelegate = context.coordinator
             controller.observeProgress(of: existing)
-            existing.customUserAgent = isDesktopMode ? Self.desktopUserAgent : nil
+            existing.customUserAgent = isDesktopMode ? Self.desktopUserAgent : Self.mobileSafariUserAgent
             context.coordinator.isDesktopMode = isDesktopMode
             context.coordinator.stripMobilePrefix = stripMobilePrefix
             context.coordinator.zoomLevel = zoomLevel
@@ -2291,7 +2301,7 @@ struct BrowserView: UIViewRepresentable {
 
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
-        if isDesktopMode { webView.customUserAgent = Self.desktopUserAgent }
+        webView.customUserAgent = isDesktopMode ? Self.desktopUserAgent : Self.mobileSafariUserAgent
         context.coordinator.isDesktopMode = isDesktopMode
         context.coordinator.stripMobilePrefix = stripMobilePrefix
         context.coordinator.zoomLevel = zoomLevel
@@ -2337,10 +2347,10 @@ struct BrowserView: UIViewRepresentable {
         // 先同步 Coordinator 状态：正式导航和导航回调都读取这个模式。
         if desktopModeChanged {
             context.coordinator.isDesktopMode = isDesktopMode
-            webView.customUserAgent = isDesktopMode ? Self.desktopUserAgent : nil
+            webView.customUserAgent = isDesktopMode ? Self.desktopUserAgent : Self.mobileSafariUserAgent
             AppDiagnostics.shared.log(
                 "DESKTOP",
-                "桌面模式切换 desktopMode=\(isDesktopMode) UA=\(isDesktopMode ? "Macintosh 桌面 UA" : "默认 UA") url=\(AppDiagnostics.safeURL(webView.url))"
+                "桌面模式切换 desktopMode=\(isDesktopMode) UA=\(isDesktopMode ? "Macintosh 桌面 UA" : "Safari 移动 UA") url=\(AppDiagnostics.safeURL(webView.url))"
             )
         }
         if stripPrefixChanged {
