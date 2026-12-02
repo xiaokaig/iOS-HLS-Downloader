@@ -448,364 +448,10 @@ struct ContentView: View {
     private var browserTab: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                HStack(spacing: 10) {
-                    // 小锁既是连接状态，也是站点工具箱的入口：桌面版、去 m. 前缀、缩放都在里面，
-                    // 不用再走「菜单 → 设置 → 页面显示」三层。编辑地址或无页面时不响应。
-                    Button {
-                        tapFeedback()
-                        showingSiteToolbox = true
-                    } label: {
-                        Image(systemName: addressBarLeadingSymbol)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(addressBarLeadingTint)
-                            .frame(width: 28, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(addressBarFocused || currentPageURL == nil)
-                    .accessibilityLabel("站点设置")
-                    ZStack(alignment: .leading) {
-                        TextField("搜索或输入网址", text: Binding(
-                            get: { addressBarDisplayValue },
-                            set: { browserAddress = $0 }
-                        ))
-                            .keyboardType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.go)
-                            .focused($addressBarFocused)
-                            .onChange(of: addressBarFocused) { focused in
-                                // 进入编辑时也按同一套格式回填，避免出现 https://host/ 这种多余斜杠。
-                                if focused, let url = currentPageURL {
-                                    browserAddress = Self.addressText(url.absoluteString)
-                                }
-                            }
-                            .onSubmit {
-                                // Submitting ends the edit session, so subsequent navigation
-                                // callbacks may update the field again.
-                                addressBarFocused = false
-                                loadBrowserAddress()
-                            }
-                        // TextField 自己会吃掉长按（弹放大镜和选择菜单），未编辑时盖一层透明层接管：
-                        // 轻点进入编辑，长按直接复制当前网页地址。
-                        if !addressBarFocused {
-                            Color.clear
-                                .frame(maxWidth: .infinity, minHeight: 24)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    browserAddress = currentPageURL?.absoluteString ?? browserAddress
-                                    addressBarFocused = true
-                                }
-                                .onLongPressGesture(minimumDuration: 0.55) {
-                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                    copyCurrentPageURL()
-                                }
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    if browserController.isLoading {
-                        Button {
-                            tapFeedback()
-                            browserController.stopLoading()
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
-                                .frame(width: 34, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(PressScaleStyle())
-                    } else {
-                        Button {
-                            tapFeedback()
-                            refreshSpin.toggle()
-                            browserController.reload()
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { refreshSpin = false }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .foregroundStyle(.secondary)
-                                .rotationEffect(.degrees(refreshSpin ? 360 : 0))
-                                .animation(refreshSpin ? .linear(duration: 0.55) : nil, value: refreshSpin)
-                                .frame(width: 34, height: 44)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(PressScaleStyle())
-                        .disabled(currentPageURL == nil)
-                    }
-                    // 书签图标：点按看书签列表（浏览目的地的高频动作），长按收藏/取消收藏当前页。
-                    Image(systemName: currentPageIsBookmarked ? "bookmark.fill" : "bookmark")
-                        .frame(width: 34, height: 44)
-                        .contentShape(Rectangle())
-                        .opacity(currentPageURL == nil ? 0.35 : 1)
-                        .onTapGesture {
-                            guard currentPageURL != nil else { return }
-                            tapFeedback()
-                            showingBookmarks = true
-                        }
-                        .onLongPressGesture(minimumDuration: 0.45) {
-                            guard currentPageURL != nil else { return }
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                            toggleCurrentBookmark()
-                        }
-                        .accessibilityLabel(currentPageIsBookmarked ? "已收藏，长按取消收藏" : "书签，长按收藏本页")
-                        .accessibilityAddTraits(.isButton)
-                }
-                .font(.system(size: 16))
-                .padding(.horizontal, 14)
-                .frame(height: 46)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-                .overlay(Capsule().stroke(Color(uiColor: .separator).opacity(0.2)))
-                .padding(.horizontal, 14).padding(.vertical, 8)
-
-                if browserController.showsNavigationProgress {
-                    ProgressView(value: browserController.estimatedProgress)
-                        .progressViewStyle(.linear)
-                        .tint(.blue)
-                        .frame(height: 2)
-                        .padding(.horizontal, 14)
-                        .padding(.top, -5)
-                        .padding(.bottom, 3)
-                }
-
-                ZStack {
-                    // 每次换标签换一个 identity，靠 transition 做「新标签打开」的动作；
-                    // 外层再包一层 ZStack，动画期间新旧两帧重叠在同一格里，不会挤动工具栏。
-                    ZStack {
-                        BrowserView(
-                        address: browserAddress,
-                        controller: browserController,
-                        onCapture: addCandidate,
-                        onAddressChange: { value in
-                            // Page navigation callbacks must never overwrite what the user is
-                            // typing. While the address field is focused, only the tab state and
-                            // visit history are updated; the field keeps the pending input.
-                            if !addressBarFocused {
-                                browserAddress = value
-                            }
-                            let title = browserController.webView?.title ?? URL(string: value)?.host ?? value
-                            tabManager.update(tabManager.activeTabID, url: value, title: title)
-                            if let url = URL(string: value), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
-                                library.recordVisit(url: url, title: title)
-                            }
-                        },
-                        onNewTab: { url in
-                            openNewTabFromLink(url)
-                        },
-                        onAdPicker: { action, selector, count in
-                            handleAdPickerEvent(action, selector, count)
-                        },
-                        onFileDownload: { request in
-                            // 主文档是 zip/ipa 时浏览器层已经取消导航，这里先弹确认框让用户改名，确认后才入队。
-                            presentFileDownload(request)
-                        },
-                        isSniffingEnabled: hlsSniffingEnabled,
-                        isVideoSniffingEnabled: videoSniffingEnabled,
-                        isAdRedirectBlockingEnabled: adRedirectBlockingEnabled,
-                        isPopupBlockingEnabled: popupBlockingEnabled,
-                        adRuleEngine: adRuleEngine,
-                        isDesktopMode: tabManager.activeTab.desktopMode,
-                        stripMobilePrefix: tabManager.activeTab.stripMobilePrefix,
-                        zoomLevel: tabManager.activeTab.zoomLevel,
-                        showConsole: tabManager.activeTab.showConsole,
-                        userAgentMode: tabManager.activeTab.userAgentMode,
-                        customUserAgent: tabManager.activeTab.customUserAgent
-                    )
-                    // 冷启动时网页是空的，先藏起来，等页面真正开始呈现再淡入。
-                    .opacity(browserController.isColdStarting ? 0 : 1)
-                    .animation(.easeOut(duration: 0.22), value: browserController.isColdStarting)
-                    .overlay(alignment: .bottom) {
-                        if adPicking {
-                            adPickerBar
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
-                    }
-
-                    if browserController.isColdStarting {
-                        coldStartPlaceholder
-                            // 网页先淡入，占位晚 0.06s 再退，两层重叠着，慢站也不会闪白。
-                            .transition(.asymmetric(
-                                insertion: .identity,
-                                removal: .opacity.animation(.easeOut(duration: 0.22).delay(0.06))
-                            ))
-                            .allowsHitTesting(false)
-                    }
-
-                    if let failure = browserController.failure,
-                       !browserController.isColdStarting,
-                       !browserController.isShowingStartPage {
-                        navigationFailureCard(failure)
-                            .transition(.opacity)
-                    }
-
-                    if browserController.isShowingStartPage {
-                        ScrollView {
-                            VStack(spacing: 24) {
-                                VStack(spacing: 8) {
-                                    Image(systemName: "safari").font(.system(size: 44, weight: .light)).foregroundStyle(.blue)
-                                    Text("轻装上网").font(.title3.weight(.semibold))
-                                    Text("搜索，或输入网址开始浏览").font(.caption).foregroundStyle(.secondary)
-                                }
-                                HStack {
-                                    Text("快捷入口").font(.headline)
-                                    Spacer()
-                                    Button(isEditingHomeShortcuts ? "完成" : "编辑") {
-                                        isEditingHomeShortcuts.toggle()
-                                    }.font(.subheadline.weight(.medium))
-                                }
-                                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 4), spacing: 20) {
-                                    ForEach(homeShortcuts) { shortcut in
-                                        Button {
-                                            if isEditingHomeShortcuts {
-                                                editingHomeShortcut = shortcut
-                                            } else if shortcut.isTVBox {
-                                                showingTVBox = true
-                                            } else if shortcut.url == "app://downloads" {
-                                                showingDownloads = true
-                                            } else if shortcut.url == "app://files" {
-                                                showingFiles = true
-                                            } else if shortcut.url == "app://bookmarks" {
-                                                showingBookmarks = true
-                                            } else if let url = URL(string: shortcut.url) {
-                                                browserAddress = url.absoluteString
-                                                // 和地址栏提交走同一条路：空标签页先亮占位，别一点就白屏。
-                                                openAddress(url)
-                                            }
-                                        } label: {
-                                            VStack(spacing: 8) {
-                                                Image(systemName: shortcut.icon)
-                                                    .font(.system(size: 21))
-                                                    .foregroundStyle(.primary)
-                                                    .frame(width: 54, height: 54)
-                                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 17))
-                                                Text(shortcut.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                            }.frame(maxWidth: .infinity)
-                                        }
-                                        .buttonStyle(.plain)
-                                        .onLongPressGesture { isEditingHomeShortcuts = true }
-                                        .draggable(shortcut.id.uuidString)
-                                        .dropDestination(for: String.self) { values, _ in
-                                            guard isEditingHomeShortcuts, let raw = values.first,
-                                                  let sourceID = UUID(uuidString: raw) else { return false }
-                                            moveHomeShortcut(sourceID, before: shortcut.id)
-                                            return true
-                                        }
-                                    }
-                                    ForEach(0..<max(0, 8 - homeShortcuts.count), id: \.self) { _ in
-                                        Button {
-                                            editingHomeShortcut = BrowserShortcut(title: "", icon: "globe", url: "", isTVBox: false)
-                                        } label: {
-                                            VStack(spacing: 8) {
-                                                Image(systemName: "plus")
-                                                    .font(.system(size: 21))
-                                                    .foregroundStyle(.secondary)
-                                                    .frame(width: 54, height: 54)
-                                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 17))
-                                                Text("添加").font(.caption).foregroundStyle(.secondary)
-                                            }.frame(maxWidth: .infinity)
-                                        }.buttonStyle(.plain)
-                                    }
-                                    if homeShortcuts.count >= 8 && isEditingHomeShortcuts {
-                                        Button {
-                                            editingHomeShortcut = BrowserShortcut(title: "", icon: "globe", url: "", isTVBox: false)
-                                        } label: {
-                                            VStack(spacing: 8) {
-                                                Image(systemName: "plus")
-                                                    .font(.system(size: 21))
-                                                    .foregroundStyle(.secondary)
-                                                    .frame(width: 54, height: 54)
-                                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 17))
-                                                Text("添加").font(.caption).foregroundStyle(.secondary)
-                                            }.frame(maxWidth: .infinity)
-                                        }.buttonStyle(.plain)
-                                    }
-                                }
-                                if isEditingHomeShortcuts {
-                                    Text("编辑模式：长按后拖动排序；点击入口修改或删除，也可从已有标签和收藏中添加。")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(.horizontal, 20)
-                            .padding(.top, 38)
-                            .padding(.bottom, 28)
-                        }
-                        .background(Color(uiColor: .systemBackground))
-                    }
-                    }
-                    .id(tabManager.activeTabID.uuidString + browserController.webViewID.uuidString)
-                    .transition(tabTransition)
-                }
-                .animation(.easeInOut(duration: 0.22), value: browserController.isColdStarting)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .overlay(alignment: .bottom) {
-                    if let toast = downloadToast {
-                        downloadToastBanner(toast)
-                            .padding(.horizontal, 14)
-                            .padding(.bottom, 12)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
-                }
-                .overlay(alignment: .top) {
-                    if let blocked = browserController.blockedNavigation {
-                        blockedDomainBanner(blocked)
-                            .padding(.horizontal, 14)
-                            .padding(.top, 8)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                }
-
-                HStack(spacing: 0) {
-                    browserTool("chevron.left", disabled: !browserController.canGoBack) { browserController.goBack() }
-                    browserTool("chevron.right", disabled: !browserController.canGoForward) { browserController.goForward() }
-                    browserTool("house") { openHomePage() }
-                    Button {
-                        tapFeedback()
-                        captureTabPreviews()
-                        showingTabOverview = true
-                    } label: {
-                        ZStack {
-                            Image(systemName: "square")
-                                .font(.system(size: 19, weight: .medium))
-                            if tabManager.tabs.count > 1 {
-                                Text("\(tabManager.tabs.count)")
-                                    .font(.system(size: 9, weight: .bold))
-                                    .foregroundStyle(.primary)
-                                    .minimumScaleFactor(0.7)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 48)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressScaleStyle())
-                    // 长按标签图标：一键关掉全部标签，先确认再动手。
-                    .highPriorityGesture(
-                        LongPressGesture(minimumDuration: 0.5).onEnded { _ in
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                            showingCloseAllTabsConfirm = true
-                        }
-                    )
-                    .accessibilityLabel("标签页，共 \(tabManager.tabs.count) 个，长按可关闭全部")
-                    Button {
-                        tapFeedback()
-                        showingBrowserMenu = true
-                    } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "line.3.horizontal")
-                                .font(.system(size: 19, weight: .medium))
-                                .frame(maxWidth: .infinity, minHeight: 48)
-                            if !candidates.isEmpty {
-                                Circle().fill(.blue).frame(width: 7, height: 7).offset(x: -12, y: 9)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PressScaleStyle())
-                }
-                .padding(.horizontal, 8)
-                .background(.ultraThinMaterial)
-                .overlay(alignment: .top) {
-                    Rectangle().fill(Color(uiColor: .separator).opacity(0.2)).frame(height: 0.5)
-                }
+                browserAddressBar
+                browserProgressBar
+                browserContentArea
+                browserBottomBar
             }
             .background(Color(uiColor: .systemBackground))
             .navigationBarHidden(true)
@@ -887,6 +533,384 @@ struct ContentView: View {
                     saveHomeShortcuts(remaining)
                 }
             }
+        }
+    }
+
+    private var browserAddressBar: some View {
+        HStack(spacing: 10) {
+            // 小锁既是连接状态，也是站点工具箱的入口：桌面版、去 m. 前缀、缩放都在里面，
+            // 不用再走「菜单 → 设置 → 页面显示」三层。编辑地址或无页面时不响应。
+            Button {
+                tapFeedback()
+                showingSiteToolbox = true
+            } label: {
+                Image(systemName: addressBarLeadingSymbol)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(addressBarLeadingTint)
+                    .frame(width: 28, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(addressBarFocused || currentPageURL == nil)
+            .accessibilityLabel("站点设置")
+            ZStack(alignment: .leading) {
+                TextField("搜索或输入网址", text: Binding(
+                    get: { addressBarDisplayValue },
+                    set: { browserAddress = $0 }
+                ))
+                    .keyboardType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .submitLabel(.go)
+                    .focused($addressBarFocused)
+                    .onChange(of: addressBarFocused) { focused in
+                        // 进入编辑时也按同一套格式回填，避免出现 https://host/ 这种多余斜杠。
+                        if focused, let url = currentPageURL {
+                            browserAddress = Self.addressText(url.absoluteString)
+                        }
+                    }
+                    .onSubmit {
+                        // Submitting ends the edit session, so subsequent navigation
+                        // callbacks may update the field again.
+                        addressBarFocused = false
+                        loadBrowserAddress()
+                    }
+                // TextField 自己会吃掉长按（弹放大镜和选择菜单），未编辑时盖一层透明层接管：
+                // 轻点进入编辑，长按直接复制当前网页地址。
+                if !addressBarFocused {
+                    Color.clear
+                        .frame(maxWidth: .infinity, minHeight: 24)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            browserAddress = currentPageURL?.absoluteString ?? browserAddress
+                            addressBarFocused = true
+                        }
+                        .onLongPressGesture(minimumDuration: 0.55) {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            copyCurrentPageURL()
+                        }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if browserController.isLoading {
+                Button {
+                    tapFeedback()
+                    browserController.stopLoading()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .frame(width: 34, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScaleStyle())
+            } else {
+                Button {
+                    tapFeedback()
+                    refreshSpin.toggle()
+                    browserController.reload()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { refreshSpin = false }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(refreshSpin ? 360 : 0))
+                        .animation(refreshSpin ? .linear(duration: 0.55) : nil, value: refreshSpin)
+                        .frame(width: 34, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressScaleStyle())
+                .disabled(currentPageURL == nil)
+            }
+            // 书签图标：点按看书签列表（浏览目的地的高频动作），长按收藏/取消收藏当前页。
+            Image(systemName: currentPageIsBookmarked ? "bookmark.fill" : "bookmark")
+                .frame(width: 34, height: 44)
+                .contentShape(Rectangle())
+                .opacity(currentPageURL == nil ? 0.35 : 1)
+                .onTapGesture {
+                    guard currentPageURL != nil else { return }
+                    tapFeedback()
+                    showingBookmarks = true
+                }
+                .onLongPressGesture(minimumDuration: 0.45) {
+                    guard currentPageURL != nil else { return }
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    toggleCurrentBookmark()
+                }
+                .accessibilityLabel(currentPageIsBookmarked ? "已收藏，长按取消收藏" : "书签，长按收藏本页")
+                .accessibilityAddTraits(.isButton)
+        }
+        .font(.system(size: 16))
+        .padding(.horizontal, 14)
+        .frame(height: 46)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+        .overlay(Capsule().stroke(Color(uiColor: .separator).opacity(0.2)))
+        .padding(.horizontal, 14).padding(.vertical, 8)
+    }
+
+    @ViewBuilder
+    private var browserProgressBar: some View {
+        if browserController.showsNavigationProgress {
+            ProgressView(value: browserController.estimatedProgress)
+                .progressViewStyle(.linear)
+                .tint(.blue)
+                .frame(height: 2)
+                .padding(.horizontal, 14)
+                .padding(.top, -5)
+                .padding(.bottom, 3)
+        }
+    }
+
+    private var browserContentArea: some View {
+        ZStack {
+            // 每次换标签换一个 identity，靠 transition 做「新标签打开」的动作；
+            // 外层再包一层 ZStack，动画期间新旧两帧重叠在同一格里，不会挤动工具栏。
+            ZStack {
+                browserWebView
+
+            if browserController.isColdStarting {
+                coldStartPlaceholder
+                    // 网页先淡入，占位晚 0.06s 再退，两层重叠着，慢站也不会闪白。
+                    .transition(.asymmetric(
+                        insertion: .identity,
+                        removal: .opacity.animation(.easeOut(duration: 0.22).delay(0.06))
+                    ))
+                    .allowsHitTesting(false)
+            }
+
+            if let failure = browserController.failure,
+               !browserController.isColdStarting,
+               !browserController.isShowingStartPage {
+                navigationFailureCard(failure)
+                    .transition(.opacity)
+            }
+
+            if browserController.isShowingStartPage {
+                browserStartPage
+            }
+            }
+            .id(tabManager.activeTabID.uuidString + browserController.webViewID.uuidString)
+            .transition(tabTransition)
+        }
+        .animation(.easeInOut(duration: 0.22), value: browserController.isColdStarting)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipped()
+        .overlay(alignment: .bottom) {
+            if let toast = downloadToast {
+                downloadToastBanner(toast)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 12)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .overlay(alignment: .top) {
+            if let blocked = browserController.blockedNavigation {
+                blockedDomainBanner(blocked)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+    }
+
+    /// 网页本体：BrowserView 的参数和闭包单独放一份，别和页面骨架挤在同一个表达式里。
+    private var browserWebView: some View {
+        BrowserView(
+        address: browserAddress,
+        controller: browserController,
+        onCapture: addCandidate,
+        onAddressChange: { value in
+            // Page navigation callbacks must never overwrite what the user is
+            // typing. While the address field is focused, only the tab state and
+            // visit history are updated; the field keeps the pending input.
+            if !addressBarFocused {
+                browserAddress = value
+            }
+            let title = browserController.webView?.title ?? URL(string: value)?.host ?? value
+            tabManager.update(tabManager.activeTabID, url: value, title: title)
+            if let url = URL(string: value), ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+                library.recordVisit(url: url, title: title)
+            }
+        },
+        onNewTab: { url in
+            openNewTabFromLink(url)
+        },
+        onAdPicker: { action, selector, count in
+            handleAdPickerEvent(action, selector, count)
+        },
+        onFileDownload: { request in
+            // 主文档是 zip/ipa 时浏览器层已经取消导航，这里先弹确认框让用户改名，确认后才入队。
+            presentFileDownload(request)
+        },
+        isSniffingEnabled: hlsSniffingEnabled,
+        isVideoSniffingEnabled: videoSniffingEnabled,
+        isAdRedirectBlockingEnabled: adRedirectBlockingEnabled,
+        isPopupBlockingEnabled: popupBlockingEnabled,
+        adRuleEngine: adRuleEngine,
+        isDesktopMode: tabManager.activeTab.desktopMode,
+        stripMobilePrefix: tabManager.activeTab.stripMobilePrefix,
+        zoomLevel: tabManager.activeTab.zoomLevel,
+        showConsole: tabManager.activeTab.showConsole,
+        userAgentMode: tabManager.activeTab.userAgentMode,
+        customUserAgent: tabManager.activeTab.customUserAgent
+    )
+    // 冷启动时网页是空的，先藏起来，等页面真正开始呈现再淡入。
+    .opacity(browserController.isColdStarting ? 0 : 1)
+    .animation(.easeOut(duration: 0.22), value: browserController.isColdStarting)
+    .overlay(alignment: .bottom) {
+        if adPicking {
+            adPickerBar
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+    }
+
+    /// 起始页：搜索提示 + 快捷入口网格 + 编辑提示。
+    private var browserStartPage: some View {
+        ScrollView {
+            VStack(spacing: 24) {
+                VStack(spacing: 8) {
+                    Image(systemName: "safari").font(.system(size: 44, weight: .light)).foregroundStyle(.blue)
+                    Text("轻装上网").font(.title3.weight(.semibold))
+                    Text("搜索，或输入网址开始浏览").font(.caption).foregroundStyle(.secondary)
+                }
+                HStack {
+                    Text("快捷入口").font(.headline)
+                    Spacer()
+                    Button(isEditingHomeShortcuts ? "完成" : "编辑") {
+                        isEditingHomeShortcuts.toggle()
+                    }.font(.subheadline.weight(.medium))
+                }
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 4), spacing: 20) {
+                    ForEach(homeShortcuts) { shortcut in
+                        Button {
+                            if isEditingHomeShortcuts {
+                                editingHomeShortcut = shortcut
+                            } else if shortcut.isTVBox {
+                                showingTVBox = true
+                            } else if shortcut.url == "app://downloads" {
+                                showingDownloads = true
+                            } else if shortcut.url == "app://files" {
+                                showingFiles = true
+                            } else if shortcut.url == "app://bookmarks" {
+                                showingBookmarks = true
+                            } else if let url = URL(string: shortcut.url) {
+                                browserAddress = url.absoluteString
+                                // 和地址栏提交走同一条路：空标签页先亮占位，别一点就白屏。
+                                openAddress(url)
+                            }
+                        } label: {
+                            VStack(spacing: 8) {
+                                Image(systemName: shortcut.icon)
+                                    .font(.system(size: 21))
+                                    .foregroundStyle(.primary)
+                                    .frame(width: 54, height: 54)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 17))
+                                Text(shortcut.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            }.frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.plain)
+                        .onLongPressGesture { isEditingHomeShortcuts = true }
+                        .draggable(shortcut.id.uuidString)
+                        .dropDestination(for: String.self) { values, _ in
+                            guard isEditingHomeShortcuts, let raw = values.first,
+                                  let sourceID = UUID(uuidString: raw) else { return false }
+                            moveHomeShortcut(sourceID, before: shortcut.id)
+                            return true
+                        }
+                    }
+                    ForEach(0..<max(0, 8 - homeShortcuts.count), id: \.self) { _ in
+                        Button {
+                            editingHomeShortcut = BrowserShortcut(title: "", icon: "globe", url: "", isTVBox: false)
+                        } label: {
+                            VStack(spacing: 8) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 21))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 54, height: 54)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 17))
+                                Text("添加").font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity)
+                        }.buttonStyle(.plain)
+                    }
+                    if homeShortcuts.count >= 8 && isEditingHomeShortcuts {
+                        Button {
+                            editingHomeShortcut = BrowserShortcut(title: "", icon: "globe", url: "", isTVBox: false)
+                        } label: {
+                            VStack(spacing: 8) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 21))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 54, height: 54)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 17))
+                                Text("添加").font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity)
+                        }.buttonStyle(.plain)
+                    }
+                }
+                if isEditingHomeShortcuts {
+                    Text("编辑模式：长按后拖动排序；点击入口修改或删除，也可从已有标签和收藏中添加。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 38)
+            .padding(.bottom, 28)
+        }
+        .background(Color(uiColor: .systemBackground))
+    }
+
+    private var browserBottomBar: some View {
+        HStack(spacing: 0) {
+            browserTool("chevron.left", disabled: !browserController.canGoBack) { browserController.goBack() }
+            browserTool("chevron.right", disabled: !browserController.canGoForward) { browserController.goForward() }
+            browserTool("house") { openHomePage() }
+            Button {
+                tapFeedback()
+                captureTabPreviews()
+                showingTabOverview = true
+            } label: {
+                ZStack {
+                    Image(systemName: "square")
+                        .font(.system(size: 19, weight: .medium))
+                    if tabManager.tabs.count > 1 {
+                        Text("\(tabManager.tabs.count)")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .minimumScaleFactor(0.7)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleStyle())
+            // 长按标签图标：一键关掉全部标签，先确认再动手。
+            .highPriorityGesture(
+                LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    showingCloseAllTabsConfirm = true
+                }
+            )
+            .accessibilityLabel("标签页，共 \(tabManager.tabs.count) 个，长按可关闭全部")
+            Button {
+                tapFeedback()
+                showingBrowserMenu = true
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 19, weight: .medium))
+                        .frame(maxWidth: .infinity, minHeight: 48)
+                    if !candidates.isEmpty {
+                        Circle().fill(.blue).frame(width: 7, height: 7).offset(x: -12, y: 9)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(PressScaleStyle())
+        }
+        .padding(.horizontal, 8)
+        .background(.ultraThinMaterial)
+        .overlay(alignment: .top) {
+            Rectangle().fill(Color(uiColor: .separator).opacity(0.2)).frame(height: 0.5)
         }
     }
 
