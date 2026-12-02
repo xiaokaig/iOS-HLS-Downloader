@@ -12,8 +12,10 @@ permissions:
   actions: read    # 生成发布说明时只读查询 ios-build.yml 的历史运行，不需要写权限
 
 concurrency:
+  # 发版分支上只保留最新一次构建：macOS runner 卡住没拿到机器时，
+  # 旧的 run 会把后面每次推送都堵在 pending，只能等它超时。
   group: ios-release-v2-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   release:
