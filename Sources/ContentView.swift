@@ -1411,6 +1411,11 @@ struct ContentView: View {
                     Text("下载")
                 }
                 Section {
+                    NavigationLink {
+                        ReaderHomeView()
+                    } label: {
+                        settingsRow("阅读", "书源与书架", "book")
+                    }
                     ForEach(orderedMenuItems(browserMenuRecordOrder, defaults: menuRecordDefaults), id: \.self) { item in
                         browserMenuRow(item)
                     }
