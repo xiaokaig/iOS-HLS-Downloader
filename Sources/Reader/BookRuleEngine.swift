@@ -93,7 +93,27 @@ enum BookRuleEngine {
             return JSONPath.query(cleaned, root: root).map { Node.json($0) }
         }
         let document = try SwiftSoup.parse(html)
-        return try document.select(cleaned).array().map { Node.element($0) }
+        // 书源的列表规则带 `@` 链：`class.book-list@tag.li`。
+        // 整串丢给 CSS 会因为 `@` 非法直接选空，这里和单值规则一样按段下钻。
+        var current: [Element] = [document]
+        for part in cleaned.components(separatedBy: "@") {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, attributeName(trimmed) == nil else { continue }
+            let (selector, wantIndex) = splitIndex(normalizePrefix(trimmed))
+            var next: [Element] = []
+            for element in current {
+                if selector.isEmpty {
+                    next.append(element)
+                    continue
+                }
+                guard let selected = try? element.select(selector) else { continue }
+                next.append(contentsOf: selected.array())
+            }
+            if let wantIndex { next = pick(next, index: wantIndex) }
+            current = next
+            if current.isEmpty { return [] }
+        }
+        return current.map { Node.element($0) }
     }
 
     /// 在一个列表节点上取字段。
