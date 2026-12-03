@@ -41,9 +41,6 @@ enum OPDSError: LocalizedError {
 }
 
 enum OPDSClient {
-    /// 书库根地址存在 UserDefaults，默认值就是自己那台 Kavita。
-    static let defaultCatalog = "https://example.com/api/opds/REDACTED"
-
     static func load(_ urlString: String) async throws -> OPDSFeed {
         guard let url = URLSanitizer.make(urlString) else { throw OPDSError.badURL }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)

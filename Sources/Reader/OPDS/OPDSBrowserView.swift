@@ -1,41 +1,54 @@
 import SwiftUI
 
+/// 书库内的一个位置：catalog 是根地址（用来拼搜索），url 是当前这一页。
+struct OPDSRoute: Hashable {
+    let catalog: String
+    let url: String
+}
+
 /// 在线书库入口：Kavita / Calibre-Web / Komga 的 OPDS 1.2。
+/// 地址由用户自己添加，密钥只留在本机，不写进代码。
 struct OPDSBrowserView: View {
     @ObservedObject private var library = OPDSLibraryStore.shared
-    @AppStorage("opds.catalog") private var catalog = OPDSClient.defaultCatalog
-
+    @ObservedObject private var catalogs = OPDSCatalogStore.shared
     @Environment(\.dismiss) private var dismiss
+
     @State private var path = NavigationPath()
-    @State private var keyword = ""
+    @State private var showingAdd = false
 
     var body: some View {
         NavigationStack(path: $path) {
             List {
                 Section {
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("搜索书库里的书名或作者", text: $keyword)
-                            .submitLabel(.search)
-                            .autocorrectionDisabled()
-                            .onSubmit { search() }
-                        if !keyword.isEmpty {
-                            Button("搜索") { search() }
-                                .font(.caption.weight(.medium))
-                                .buttonStyle(.borderless)
+                    ForEach(catalogs.catalogs) { catalog in
+                        NavigationLink(value: OPDSRoute(catalog: catalog.url, url: catalog.url)) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(catalog.name).font(.subheadline)
+                                Text(hostOnly(catalog.url))
+                                    .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
                         }
                     }
+                    Button {
+                        showingAdd = true
+                    } label: {
+                        Label("添加书库", systemImage: "plus.circle")
+                    }
+                } header: {
+                    Text("书库")
+                } footer: {
+                    Text("OPDS 地址一般自带密钥，等同于账号密码，只保存在这台设备上。")
                 }
 
-                Section {
-                    NavigationLink(value: catalog) {
-                        Label("浏览书库", systemImage: "books.vertical")
+                if catalogs.catalogs.isEmpty {
+                    Section {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("还没有书库").font(.subheadline)
+                            Text("点「添加书库」，把 OPDS 地址粘进来。Kavita 的地址在「用户设置 → OPDS」里，形如 /api/opds/xxxx。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
                     }
-                } footer: {
-                    Text(catalog)
-                        .font(.caption2)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
                 }
 
                 if !library.books.isEmpty {
@@ -64,22 +77,77 @@ struct OPDSBrowserView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showingAdd = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                }
             }
-            .navigationDestination(for: String.self) { OPDSFeedPage(url: $0) }
-            .navigationDestination(for: OPDSEntry.self) { OPDSBookPage(entry: $0) }
+            .navigationDestination(for: OPDSRoute.self) { route in
+                OPDSFeedPage(route: route)
+            }
+            .navigationDestination(for: OPDSEntry.self) { entry in
+                OPDSBookPage(entry: entry)
+            }
+            .sheet(isPresented: $showingAdd) {
+                OPDSCatalogEditor { name, url in
+                    catalogs.add(name: name, url: url)
+                }
+            }
         }
     }
 
-    private func search() {
-        let text = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        path.append(OPDSClient.searchURL(catalog: catalog, keyword: text))
+    private func hostOnly(_ url: String) -> String {
+        guard let host = URL(string: url)?.host else { return url }
+        return host
+    }
+}
+
+/// 添加书库：只填名称和地址。
+struct OPDSCatalogEditor: View {
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name = ""
+    @State private var url = ""
+    let onSave: (String, String) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("名称（可留空）", text: $name)
+                        .autocorrectionDisabled()
+                    TextField("OPDS 地址，https://…/api/opds/…", text: $url)
+                        .keyboardType(.URL)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                } footer: {
+                    Text("地址里带密钥，只存在这台设备上，不会同步到别处。")
+                }
+            }
+            .navigationTitle("添加书库")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("保存") {
+                        onSave(name, url)
+                        dismiss()
+                    }
+                    .disabled(url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
     }
 }
 
 /// 一页 OPDS 目录：可能全是导航（资料库/分类），也可能是一串书。
 struct OPDSFeedPage: View {
-    let url: String
+    let route: OPDSRoute
 
     @State private var entries: [OPDSEntry] = []
     @State private var title = ""
@@ -87,9 +155,29 @@ struct OPDSFeedPage: View {
     @State private var loading = true
     @State private var loadingMore = false
     @State private var error: String?
+    @State private var keyword = ""
+
+    private var isRootPage: Bool { route.url == route.catalog }
 
     var body: some View {
         List {
+            if isRootPage {
+                Section {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                        TextField("在书库里搜书名或作者", text: $keyword)
+                            .submitLabel(.search)
+                            .autocorrectionDisabled()
+                    }
+                    if !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        NavigationLink(value: searchRoute()) {
+                            Label("搜索「\(keyword.trimmingCharacters(in: .whitespacesAndNewlines))」", systemImage: "magnifyingglass")
+                                .font(.subheadline)
+                        }
+                    }
+                }
+            }
+
             if let error {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
@@ -97,7 +185,7 @@ struct OPDSFeedPage: View {
                 if entry.canDownload {
                     NavigationLink(value: entry) { row(entry) }
                 } else if entry.canNavigate {
-                    NavigationLink(value: entry.navURL) { row(entry) }
+                    NavigationLink(value: OPDSRoute(catalog: route.catalog, url: entry.navURL)) { row(entry) }
                 } else {
                     row(entry)
                 }
@@ -121,6 +209,11 @@ struct OPDSFeedPage: View {
         .task { await load() }
     }
 
+    private func searchRoute() -> OPDSRoute {
+        let text = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        return OPDSRoute(catalog: route.catalog, url: OPDSClient.searchURL(catalog: route.catalog, keyword: text))
+    }
+
     private func row(_ entry: OPDSEntry) -> some View {
         HStack(spacing: 10) {
             AsyncImage(url: URLSanitizer.make(entry.coverURL)) { phase in
@@ -140,7 +233,7 @@ struct OPDSFeedPage: View {
                     Text(entry.author).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if entry.canNavigate && !entry.canDownload {
-                    Text("分类 · \(entry.summary.isEmpty ? "点进去看" : String(entry.summary.prefix(30)))")
+                    Text(entry.summary.isEmpty ? "点进去看" : String(entry.summary.prefix(30)))
                         .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
                 }
             }
@@ -151,7 +244,7 @@ struct OPDSFeedPage: View {
         loading = true
         error = nil
         do {
-            let feed = try await OPDSClient.load(url)
+            let feed = try await OPDSClient.load(route.url)
             entries = feed.entries
             title = feed.title
             nextURL = feed.nextURL
@@ -268,4 +361,3 @@ struct OPDSBookPage: View {
         }
     }
 }
-
