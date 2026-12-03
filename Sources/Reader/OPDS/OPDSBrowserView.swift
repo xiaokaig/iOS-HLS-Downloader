@@ -22,12 +22,14 @@ struct OPDSCatalogListView: View {
     var body: some View {
         List {
             ForEach(items) { catalog in
-                NavigationLink(value: OPDSRoute(
-                    catalog: catalog.url,
-                    url: catalog.url,
-                    username: catalog.username,
-                    password: catalog.password
-                )) {
+                NavigationLink {
+                    OPDSFeedPage(route: OPDSRoute(
+                        catalog: catalog.url,
+                        url: catalog.url,
+                        username: catalog.username,
+                        password: catalog.password
+                    ))
+                } label: {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(catalog.name).font(.subheadline)
                         Text(hostOnly(catalog.url))
@@ -180,7 +182,9 @@ struct OPDSFeedPage: View {
                             .autocorrectionDisabled()
                     }
                     if !keyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        NavigationLink(value: searchRoute()) {
+                        NavigationLink {
+                            OPDSFeedPage(route: searchRoute())
+                        } label: {
                             Label("搜索「\(keyword.trimmingCharacters(in: .whitespacesAndNewlines))」", systemImage: "magnifyingglass")
                                 .font(.subheadline)
                         }
@@ -193,14 +197,22 @@ struct OPDSFeedPage: View {
             }
             ForEach(entries) { entry in
                 if entry.canDownload || entry.isComic {
-                    NavigationLink(value: entry) { row(entry) }
+                    NavigationLink {
+                        OPDSBookPage(entry: entry)
+                    } label: {
+                        row(entry)
+                    }
                 } else if entry.canNavigate {
-                    NavigationLink(value: OPDSRoute(
-                        catalog: route.catalog,
-                        url: entry.navURL,
-                        username: route.username,
-                        password: route.password
-                    )) { row(entry) }
+                    NavigationLink {
+                        OPDSFeedPage(route: OPDSRoute(
+                            catalog: route.catalog,
+                            url: entry.navURL,
+                            username: route.username,
+                            password: route.password
+                        ))
+                    } label: {
+                        row(entry)
+                    }
                 } else {
                     row(entry)
                 }

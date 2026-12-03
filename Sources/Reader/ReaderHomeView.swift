@@ -59,12 +59,6 @@ struct ReaderHomeView: View {
             }
             .navigationTitle("阅读")
             .navigationBarTitleDisplayMode(.inline)
-            .navigationDestination(for: OPDSRoute.self) { route in
-                OPDSFeedPage(route: route)
-            }
-            .navigationDestination(for: OPDSEntry.self) { entry in
-                OPDSBookPage(entry: entry)
-            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
