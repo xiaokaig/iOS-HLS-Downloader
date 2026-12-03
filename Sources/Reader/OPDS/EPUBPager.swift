@@ -45,11 +45,16 @@ final class ChapterPager {
         let heading = title.trimmingCharacters(in: .whitespacesAndNewlines) + "\n"
         composed.append(NSAttributedString(string: heading, attributes: titleAttributes))
 
-        let body = text
+        var paragraphs = text
             .components(separatedBy: "\n\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
-            .joined(separator: "\n")
+        // 有些 ebook 的正文第一段又写了一遍章节名，标题已经单独排过，这里去掉免得重复。
+        if let first = paragraphs.first,
+           first == title.trimmingCharacters(in: .whitespacesAndNewlines) {
+            paragraphs.removeFirst()
+        }
+        let body = paragraphs.joined(separator: "\n")
         composed.append(NSAttributedString(string: body + "\n", attributes: bodyAttributes))
 
         storage.setAttributedString(composed)

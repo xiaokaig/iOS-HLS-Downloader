@@ -19,7 +19,9 @@ struct PagedTextSurface: UIViewRepresentable {
 
         let view = UICollectionView(frame: .zero, collectionViewLayout: layout)
         view.isPagingEnabled = true
-        view.alwaysBounceHorizontal = false
+        // 必须开：整章只有一页时内容宽度就等于屏幕宽度，没有可滚范围又不强制回弹，
+        // 横向完全拖不动，章末翻章的回调就永远不触发。表现就是"这种直接翻不动"。
+        view.alwaysBounceHorizontal = true
         view.showsHorizontalScrollIndicator = false
         view.showsVerticalScrollIndicator = false
         view.backgroundColor = .clear
@@ -117,10 +119,12 @@ struct PagedTextSurface: UIViewRepresentable {
         func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
             guard let pager, pager.pageSize.width > 1 else { return }
             let maxX = max(scrollView.contentSize.width - scrollView.bounds.width, 0)
-            if scrollView.contentOffset.x > maxX + 40 {
+            // 阈值原来 40pt：章末轻扫一下常常越界不到 40 就回弹，用户得再用力推一次，
+            // 表现就是“要翻两次才到下一章”。放到 8pt，只要确实越界了就算翻章。
+            if scrollView.contentOffset.x > maxX + 8 {
                 ignoreSyncUntil = CACurrentMediaTime() + 0.4
                 onOverflow(1)
-            } else if scrollView.contentOffset.x < -40 {
+            } else if scrollView.contentOffset.x < -8 {
                 ignoreSyncUntil = CACurrentMediaTime() + 0.4
                 onOverflow(-1)
             }
@@ -233,6 +237,12 @@ struct EpubReaderView: View {
     @State private var showTOC = false
     @State private var showFontPanel = false
     @State private var typesetSeq = 0
+    /// 正在排的是哪一章：连点翻章时用来拦住重复请求，别把上一次排版白白丢掉。
+    @State private var pendingChapter: Int?
+    /// 打开时从上次位置恢复：存的是章内相对位置，换字号后页码也能落回原处。
+    @State private var restoreRatio: Double?
+    /// 恢复目标章：版心尺寸如果比解析晚到，重排时要落回这一章而不是第 0 章。
+    @State private var restoreChapter: Int?
     @State private var pagerStore = ChapterPagerStore()
     @State private var prefetchTask: Task<Void, Never>?
 
@@ -318,17 +328,35 @@ struct EpubReaderView: View {
             if controlsVisible && !loading {
                 controls.transition(.opacity)
             }
+
+            // 工具栏收起时留一条很淡的页码：不然想看进度得先点一下屏幕把它叫出来。
+            if !controlsVisible, !loading, let pager {
+                VStack {
+                    Spacer()
+                    Text("\(page + 1)/\(max(pager.pageCount, 1))")
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                        .foregroundStyle(foreground.opacity(0.3))
+                        .padding(.bottom, 6)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
         }
         .statusBarHidden(!controlsVisible)
         .onChange(of: layoutSignature) { newValue in
             pagerStore.updateSignature(newValue)
             guard !chapters.isEmpty else { return }
-            Task { await typeset(target: chapterIndex, keepPage: true) }
+            // 恢复还没落地（版心尺寸晚到）就继续往目标章排，别退回第 0 章。
+            let target = restoreChapter ?? chapterIndex
+            Task { await typeset(target: target, keepPage: restoreChapter == nil) }
         }
+        .onChange(of: page) { _ in savePosition() }
+        .onDisappear { savePosition() }
         .sheet(isPresented: $showTOC) { tocSheet }
         .sheet(isPresented: $showFontPanel) { fontSheet }
         .task { await load() }
-        .readerEdgeSwipeBack { dismiss() }
+        // 不再挂 readerEdgeSwipeBack：它从左侧 32pt 起手、右移 80pt 就 dismiss，
+        // 而"往回翻一页"正好是同一动作，读的时候经常被直接弹出阅读器。退出用左上角 X。
     }
 
     // MARK: 版心
@@ -569,9 +597,10 @@ struct EpubReaderView: View {
 
     private func handleTap(_ x: CGFloat, _ width: CGFloat) {
         guard width > 1 else { return }
-        if x < width * 0.3 {
+        // 中间留一半宽度：原来只有 40%，想点出工具栏得瞄着屏幕正中按，很容易偏到翻页区。
+        if x < width * 0.25 {
             turn(-1)
-        } else if x > width * 0.7 {
+        } else if x > width * 0.75 {
             turn(1)
         } else {
             withAnimation(.easeInOut(duration: 0.18)) { controlsVisible.toggle() }
@@ -632,6 +661,31 @@ struct EpubReaderView: View {
 
     // MARK: 加载与排版
 
+    // MARK: 阅读进度
+
+    private var positionKey: String { "reader.position.\(book.id)" }
+
+    /// 只存「第几章 + 章内百分比」。页码会随字号和屏宽变，存绝对页码换设备就错位。
+    private func savePosition() {
+        guard let pager, pager.pageCount > 0 else { return }
+        UserDefaults.standard.set(
+            [
+                "chapter": chapterIndex,
+                "ratio": Double(page) / Double(pager.pageCount),
+                // 总章数一起存：书架要算整本读到百分之几，不解析 epub 是拿不到的。
+                "total": chapters.count
+            ],
+            forKey: positionKey
+        )
+    }
+
+    private static func savedPosition(_ key: String) -> (chapter: Int, ratio: Double)? {
+        guard let raw = UserDefaults.standard.dictionary(forKey: key),
+              let chapter = raw["chapter"] as? Int,
+              let ratio = raw["ratio"] as? Double else { return nil }
+        return (chapter, ratio)
+    }
+
     @MainActor
     private func load() async {
         pagerStore.updateSignature(layoutSignature)
@@ -648,7 +702,15 @@ struct EpubReaderView: View {
         case .success(let parsed):
             chapters = parsed.chapters
             loading = false
-            await typeset(target: 0, keepPage: false)
+            // 上次读到哪就接着读，别再从头翻一遍。
+            if let saved = Self.savedPosition(positionKey),
+               saved.chapter > 0 || saved.ratio > 0.001 {
+                restoreRatio = saved.ratio
+                restoreChapter = saved.chapter
+                await typeset(target: saved.chapter, keepPage: false)
+            } else {
+                await typeset(target: 0, keepPage: false)
+            }
         case .failure(let err):
             error = err.localizedDescription
             loading = false
@@ -666,8 +728,12 @@ struct EpubReaderView: View {
         let index = min(max(target ?? chapterIndex, 0), chapters.count - 1)
         let previousPage = page
 
+        // 已经在排这一章：直接等它排完，重入只会把上一次的结果作废，画面反而更慢。
+        if typesetting, pendingChapter == index { return }
+
         if let cached = pagerStore.pager(for: index) {
             typesetting = false
+            pendingChapter = nil
             apply(cached, index: index, keepPage: keepPage, toLastPage: toLastPage, previousPage: previousPage)
             prefetch(around: index)
             return
@@ -679,6 +745,7 @@ struct EpubReaderView: View {
         let signature = layoutSignature
 
         typesetting = true
+        pendingChapter = index
         let built = await buildPager(
             chapter: chapter,
             size: pageSize,
@@ -686,10 +753,12 @@ struct EpubReaderView: View {
             color: UIColor(hex: isDark ? 0xE8E3D8 : 0x191712)
         )
 
-        guard seq == typesetSeq else { return }
+        // 先入库再判序列号：就算这次请求已被新的取代，排版结果也别浪费，下次翻回来直接命中。
         pagerStore.store(built, for: index, signature: signature)
+        guard seq == typesetSeq else { return }
         apply(built, index: index, keepPage: keepPage, toLastPage: toLastPage, previousPage: previousPage)
         typesetting = false
+        pendingChapter = nil
         prefetch(around: index)
     }
 
@@ -699,6 +768,10 @@ struct EpubReaderView: View {
         pager = built
         if toLastPage {
             page = max(built.pageCount - 1, 0)
+        } else if let ratio = restoreRatio, built.pageCount > 0 {
+            page = min(Int((Double(built.pageCount) * ratio).rounded(.down)), built.pageCount - 1)
+            restoreRatio = nil
+            restoreChapter = nil
         } else if keepPage {
             page = min(previousPage, max(built.pageCount - 1, 0))
         } else {
