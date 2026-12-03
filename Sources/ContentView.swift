@@ -178,6 +178,8 @@ struct ContentView: View {
     @State private var showingBrowserMenu = false
     /// 元素点选模式：网页里高亮方块，底部工具条做扩大/缩小/保存/取消。
     @State private var adPicking = false
+    /// 点选浮条停靠位置：贴底会挡住页面最下面的元素，可以一键挪到顶部再点。
+    @State private var adPickerBarAtBottom = true
     @State private var adPickSelector = ""
     @State private var adPickHost = ""
     /// 预览态：临时按当前选择器隐藏命中元素，确认会不会误伤。
@@ -755,10 +757,10 @@ struct ContentView: View {
     // 冷启动时网页是空的，先藏起来，等页面真正开始呈现再淡入。
     .opacity(browserController.isColdStarting ? 0 : 1)
     .animation(.easeOut(duration: 0.22), value: browserController.isColdStarting)
-    .overlay(alignment: .bottom) {
+    .overlay(alignment: adPickerBarAtBottom ? .bottom : .top) {
         if adPicking {
             adPickerBar
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(.move(edge: adPickerBarAtBottom ? .bottom : .top).combined(with: .opacity))
         }
     }
     }
@@ -1243,6 +1245,7 @@ struct ContentView: View {
         guard let host = currentPageURL?.host else { return }
         adPickHost = host
         adPickSelector = ""
+        adPickerBarAtBottom = true
         adPickPreviewing = false
         adPickMatchCount = 0
         adPicking = true
@@ -1302,11 +1305,22 @@ struct ContentView: View {
 
     private var adPickerBar: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(adPickSelector.isEmpty ? "点一下要隐藏的区域" : adPickSelector)
-                .font(.caption2.monospaced())
-                .lineLimit(2)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .top, spacing: 8) {
+                Text(adPickSelector.isEmpty ? "点一下要隐藏的区域" : adPickSelector)
+                    .font(.caption2.monospaced())
+                    .lineLimit(2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    adPickerBarAtBottom.toggle()
+                } label: {
+                    Image(systemName: adPickerBarAtBottom ? "arrow.up.to.line" : "arrow.down.to.line")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(width: 30, height: 24)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(adPickerBarAtBottom ? "把工具条移到顶部" : "把工具条移回底部")
+            }
             if adPickMatchCount > 0 {
                 Text(adPickMatchCount == 1
                      ? "这一条只会隐藏 1 个元素"
@@ -1340,7 +1354,8 @@ struct ContentView: View {
                 .stroke(Color(uiColor: .separator).opacity(0.5), lineWidth: 0.5)
         )
         .padding(.horizontal, 10)
-        .padding(.bottom, 8)
+        .padding(.top, adPickerBarAtBottom ? 0 : 8)
+        .padding(.bottom, adPickerBarAtBottom ? 8 : 0)
         .alert("这条规则会隐藏 \(pendingAdSaveCount) 个元素", isPresented: $showingAdSaveConfirm) {
             Button("仍然保存", role: .destructive) { savePickedElement(pendingAdSaveSelector) }
             Button("返回调整", role: .cancel) {}

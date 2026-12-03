@@ -32,6 +32,9 @@ struct TVBoxCatalogView: View {
     @State private var categories: [TVBoxCategory] = []
     @State private var catalogVideos: [TVBoxVideo] = []
     @State private var selectedCategoryID: String?
+    /// 首次进页面才拉「全部」。从详情返回时 SwiftUI 会再跑一次 .task，
+    /// 以前那样会把用户正在看的分类冲回「全部」。
+    @State private var didInitialLoad = false
     @State private var isSearching = false
     @State private var isLoadingCatalog = false
     @State private var errorMessage: String?
@@ -235,7 +238,9 @@ struct TVBoxCatalogView: View {
         .navigationTitle(site.name)
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            await loadCatalog(categoryID: nil, page: 1)
+            guard !didInitialLoad else { return }
+            didInitialLoad = true
+            await loadCatalog(categoryID: selectedCategoryID, page: 1)
             if let cached = TVBoxCategoryProbeCache.load(api: site.api) {
                 emptyCategoryIDs = cached
             } else {
@@ -255,6 +260,8 @@ struct TVBoxCatalogView: View {
     private func reconcileSelectedCategoryIfHidden() {
         guard hideEmptyCategories, let current = selectedCategoryID else { return }
         guard !displayCategories.contains(where: { $0.id == current }) else { return }
+        // 这一个分类已经拉出内容了，探测结果说它空多半是口径不同，别再把人踢回「全部」。
+        guard catalogVideos.isEmpty else { return }
         selectedCategoryID = nil
         catalogTask?.cancel()
         catalogVideos = []
