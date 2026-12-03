@@ -5,6 +5,7 @@ struct OPDSBrowserView: View {
     @ObservedObject private var library = OPDSLibraryStore.shared
     @AppStorage("opds.catalog") private var catalog = OPDSClient.defaultCatalog
 
+    @Environment(\.dismiss) private var dismiss
     @State private var path = NavigationPath()
     @State private var keyword = ""
 
@@ -59,6 +60,11 @@ struct OPDSBrowserView: View {
             }
             .navigationTitle("在线书库")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("关闭") { dismiss() }
+                }
+            }
             .navigationDestination(for: String.self) { OPDSFeedPage(url: $0) }
             .navigationDestination(for: OPDSEntry.self) { OPDSBookPage(entry: $0) }
         }

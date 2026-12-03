@@ -9,6 +9,7 @@ struct ReaderHomeView: View {
     @State private var results: [BookCandidate] = []
     @State private var searchTask: Task<Void, Never>?
     @State private var showingSources = false
+    @State private var showingOPDS = false
     @State private var message: String?
 
     var body: some View {
@@ -87,10 +88,14 @@ struct ReaderHomeView: View {
                 }
 
                 Section {
-                    NavigationLink {
-                        OPDSBrowserView()
+                    Button {
+                        showingOPDS = true
                     } label: {
-                        Label("在线书库（Kavita / OPDS）", systemImage: "globe")
+                        HStack {
+                            Label("在线书库（Kavita / OPDS）", systemImage: "globe")
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                        }
                     }
                 } footer: {
                     Text("接自己那台 Kavita，两万多本 epub，可搜索、下载后离线读。")
@@ -109,6 +114,9 @@ struct ReaderHomeView: View {
             }
             .sheet(isPresented: $showingSources) {
                 BookSourceListView()
+            }
+            .fullScreenCover(isPresented: $showingOPDS) {
+                OPDSBrowserView()
             }
             .onDisappear { searchTask?.cancel() }
         }
