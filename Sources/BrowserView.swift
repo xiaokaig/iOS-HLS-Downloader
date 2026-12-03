@@ -3001,8 +3001,93 @@ struct BrowserView: UIViewRepresentable {
             syncViewportScriptMode(webView)
             logViewportDiagnostics(webView, url: webView.url)
             webView.evaluateJavaScript("document.documentElement.style.zoom = '\(zoomLevel)'", completionHandler: nil)
+            scheduleOverflowInspection(webView)
             if let url = webView.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
                 onAddressChange(url.absoluteString)
+            }
+        }
+
+        /// 页面比视口宽时，右侧控件会被推到屏幕外，看着像播放器黑屏、按钮点不到。
+        /// 这里延后一拍等首屏动态内容铺开，再回读 scrollWidth 与最外层超宽元素写进日志，
+        /// 同时对整页做一次等比收束（以当前页面缩放为基准），让溢出的控件回到可见区域。
+        private func scheduleOverflowInspection(_ webView: WKWebView) {
+            guard !effectiveDesktopLayout else { return }
+            let baseZoom = zoomLevel
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak webView] in
+                guard let self, let webView, self.controller.webView === webView else { return }
+                self.inspectHorizontalOverflow(webView, baseZoom: baseZoom)
+            }
+        }
+
+        private func inspectHorizontalOverflow(_ webView: WKWebView, baseZoom: Double) {
+            guard let url = webView.url,
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
+            let expectedURL = url
+            let expectedWebViewID = controller.webViewID
+            let js = """
+            (function () {
+              try {
+                var doc = document.documentElement;
+                var body = document.body;
+                var width = window.innerWidth || (doc ? doc.clientWidth : 0) || 0;
+                var scrollWidth = Math.max(doc ? (doc.scrollWidth || 0) : 0, body ? (body.scrollWidth || 0) : 0);
+                var offenders = [];
+                if (width > 0 && scrollWidth > width + 2 && body) {
+                  var nodes = body.querySelectorAll('*');
+                  for (var i = 0; i < nodes.length && offenders.length < 6; i++) {
+                    var el = nodes[i];
+                    var rect = el.getBoundingClientRect();
+                    if (rect.width < width + 4) continue;
+                    var parent = el.parentElement;
+                    if (parent) {
+                      var pr = parent.getBoundingClientRect();
+                      if (pr.width >= rect.width - 1) continue;
+                    }
+                    var cls = (typeof el.className === 'string' && el.className.trim())
+                      ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+                      : '';
+                    offenders.push(el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + cls + '@' + Math.round(rect.width));
+                  }
+                }
+                var ratio = (width > 0 && scrollWidth > width + 2) ? width / scrollWidth : 1;
+                var applied = null;
+                if (ratio > 0 && ratio < 1 && ratio >= 0.6) {
+                  applied = Math.round(BASE_ZOOM * ratio * 1000) / 1000;
+                  if (doc) doc.style.zoom = String(applied);
+                }
+                return JSON.stringify({
+                  innerWidth: width,
+                  scrollWidth: scrollWidth,
+                  ratio: Math.round(ratio * 1000) / 1000,
+                  baseZoom: BASE_ZOOM,
+                  appliedZoom: applied,
+                  offenders: offenders
+                });
+              } catch (e) {
+                return 'error:' + String(e);
+              }
+            })()
+            """
+            .replacingOccurrences(of: "BASE_ZOOM", with: String(format: "%.3f", baseZoom))
+            webView.evaluateJavaScript(js) { [weak self, weak webView] result, error in
+                guard let self, let webView else { return }
+                guard self.controller.webView === webView,
+                      self.controller.webViewID == expectedWebViewID,
+                      webView.url == expectedURL else { return }
+                if let error {
+                    AppDiagnostics.shared.log(
+                        "OVERFLOW",
+                        "读取失败 url=\(AppDiagnostics.safeURL(expectedURL)) error=\(error.localizedDescription)",
+                        deduplicateFor: 0
+                    )
+                    return
+                }
+                let payload = (result as? String) ?? "<无法序列化>"
+                AppDiagnostics.shared.log(
+                    "OVERFLOW",
+                    "url=\(AppDiagnostics.safeURL(expectedURL)) payload=\(payload)",
+                    deduplicateFor: 0
+                )
             }
         }
 
