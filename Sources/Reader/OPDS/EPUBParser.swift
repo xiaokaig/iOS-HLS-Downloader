@@ -209,8 +209,9 @@ enum EPUBParser {
             }
             guard !title.isEmpty, cleanTitle(title) != "" else { continue }
 
-            let content = try? point.select("content").first()
-            let src = content?.flatMap { attribute($0, "src") } ?? ""
+            let contentNode = try? point.select("content").first()
+            var src = ""
+            if let node = contentNode { src = attribute(node, "src") }
             guard !src.isEmpty else { continue }
             let split = splitHref(src)
             let path = normalizePath(resolvePath(base: clean, target: split.path))

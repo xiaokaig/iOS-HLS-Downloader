@@ -26,19 +26,23 @@ struct AppUpdateView: View {
                         LabeledContent("发布时间", value: publishedAt)
                     }
                     if updateService.hasUpdate {
+                        if updateService.canInstallViaOTA {
+                            Button {
+                                updateService.openOTA()
+                            } label: {
+                                Label("立即更新（OTA 安装）", systemImage: "arrow.triangle.2.circlepath")
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                            }
+                            .disabled(updateService.isDownloading)
+                        }
                         Button {
                             download(signed: true)
                         } label: {
-                            Label("下载安装包", systemImage: "arrow.down.circle.fill")
-                                .frame(maxWidth: .infinity, alignment: .center)
-                        }
-                        .disabled(updateService.isDownloading)
-
-                        Button {
-                            updateService.openOTA()
-                        } label: {
-                            Label("通过 OTA 安装", systemImage: "arrow.triangle.2.circlepath")
-                                .frame(maxWidth: .infinity, alignment: .center)
+                            Label(
+                                updateService.canInstallViaOTA ? "下载安装包" : "下载更新包（交给签名工具）",
+                                systemImage: "arrow.down.circle.fill"
+                            )
+                            .frame(maxWidth: .infinity, alignment: .center)
                         }
                         .disabled(updateService.isDownloading)
                     } else {

@@ -397,14 +397,19 @@ struct ContentView: View {
                     build: latest.build,
                     releaseNotes: latest.releaseNotes,
                     publishedAt: appUpdateService.publishedAtText,
+                    primaryTitle: appUpdateService.canInstallViaOTA ? "立即更新" : "下载更新包",
                     onUpdate: {
                         showingAppUpdatePrompt = false
-                        // 有直链就下载下来交分享面板；只有 OTA 时才退回 itms-services。
-                        Task {
-                            if let url = await appUpdateService.downloadPackage(unsigned: false) {
-                                updateShare = ShareRequest(url: url)
-                            } else {
-                                appUpdateService.openOTA()
+                        // 自己的签名包照旧一步 OTA；被重签过的设备 OTA 装不上，改成下载。
+                        if appUpdateService.canInstallViaOTA {
+                            appUpdateService.openOTA()
+                        } else {
+                            Task {
+                                if let url = await appUpdateService.downloadPackage(unsigned: false) {
+                                    updateShare = ShareRequest(url: url)
+                                } else {
+                                    appUpdateService.openOTA()
+                                }
                             }
                         }
                     },

@@ -25,6 +25,33 @@ final class AppUpdateService: ObservableObject {
     static let unsignedPackageURL =
         "https://github.com/xiaokaig/iOS-HLS-Downloader/releases/download/unsigned-latest/HLSDownloader-unsigned.ipa"
 
+    /// 自己 ad-hoc 包的 Team ID。被签名工具重签过的包这里读不到它，
+    /// 那种设备走 OTA 一定装不上，只能下载 IPA 再交给签名工具。
+    private static let officialTeamID = "H36U2JZ699"
+
+    /// true = 这份 App 是自己的签名包，OTA 能装：保持原来的「点一下直接更新」。
+    /// false = 被第三方重签（朋友那台），只能下载 + 分享。
+    static let isOfficialTeamBuild: Bool = {
+        guard let path = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision"),
+              let data = FileManager.default.contents(atPath: path),
+              let text = String(data: data, encoding: .isoLatin1),
+              let start = text.range(of: "<?xml"),
+              let end = text.range(of: "</plist>") else {
+            // 没有描述文件（TrollStore / 越狱环境）也不可能是 OTA 包。
+            return false
+        }
+        let xml = String(text[start.lowerBound..<end.upperBound])
+        guard let xmlData = xml.data(using: .utf8),
+              let plist = try? PropertyListSerialization.propertyList(from: xmlData, format: nil),
+              let dict = plist as? [String: Any],
+              let teams = dict["TeamIdentifier"] as? [String] else {
+            return false
+        }
+        return teams.contains(officialTeamID)
+    }()
+
+    var canInstallViaOTA: Bool { Self.isOfficialTeamBuild }
+
     /// 更新源由构建期注入（Info.plist 的 UpdateManifestURL），源码里不带任何私有地址。
     /// 为空表示这个构建没有内置更新源：检查按钮置灰，仍允许在「检查更新」页手填地址覆盖。
     private static let bundledManifestURL: String? = {

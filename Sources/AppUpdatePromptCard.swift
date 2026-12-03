@@ -9,6 +9,7 @@ struct AppUpdatePromptCard: View {
     let build: Int
     let releaseNotes: String
     let publishedAt: String?
+    var primaryTitle: String = "立即更新"
     let onUpdate: () -> Void
     let onLater: () -> Void
 
@@ -62,7 +63,7 @@ struct AppUpdatePromptCard: View {
 
                 VStack(spacing: 4) {
                     Button(action: onUpdate) {
-                        Text("立即更新")
+                        Text(primaryTitle)
                             .font(.headline)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 13)
