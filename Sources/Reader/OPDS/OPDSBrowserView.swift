@@ -320,10 +320,20 @@ struct OPDSBookPage: View {
                     Button {
                         opened = existing
                     } label: {
-                        Label("开始阅读", systemImage: "book")
+                        Label("内置阅读", systemImage: "book")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
+
+                    ShareLink(item: library.localURL(for: existing)) {
+                        Label("用「图书」打开", systemImage: "square.and.arrow.up")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+
+                    Text("交给系统「图书」能保留 epub 的原版排版和图片；内置阅读只取正文，图多的书用前者。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 } else if entry.canDownload {
                     Button {
                         Task { await download() }
