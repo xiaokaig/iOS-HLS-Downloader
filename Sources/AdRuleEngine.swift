@@ -314,9 +314,21 @@ final class AdRuleEngine: ObservableObject {
             completion([])
             return
         }
-        let rules: [[String: Any]] = subset.map { domain in
-            [
-                "trigger": ["url-filter": ".*", "if-domain": [domain, "*." + domain]],
+        let rules: [[String: Any]] = subset.compactMap { domain -> [String: Any]? in
+            guard let filter = Self.urlFilter(forDomain: domain) else { return nil }
+            return [
+                "trigger": [
+                    "url-filter": filter,
+                    // 明确列资源类型等于把 document 排除在外：主文档被 block 的话，
+                    // 整个页面直接打不开，WebKit 报 WebKitErrorDomain 104。
+                    "resource-type": [
+                        "image", "style-sheet", "script", "font",
+                        "media", "raw", "svg-document", "popup", "ping"
+                    ],
+                    // 只拦第三方。站点自己的资源一律放行：广告名单里混进整站域名时，
+                    // 至少页面还能正常显示，而不是白屏。
+                    "load-type": ["third-party"]
+                ],
                 "action": ["type": "block"]
             ]
         }
@@ -339,6 +351,20 @@ final class AdRuleEngine: ObservableObject {
             }
             completion([list])
         }
+    }
+
+    /// 域名 → 匹配它和它子域下资源的正则。
+    ///
+    /// 这里以前写的是 `url-filter: ".*"` + `if-domain: [domain]`，方向是反的：
+    /// if-domain 表示「这条规则在哪些页面上生效」，不是「要拦哪个域名」。
+    /// 结果变成「只要打开这个域名，页面里所有东西全拦」，连主文档一起拦掉了，
+    /// 表现就是 WebKitErrorDomain 104 / URL 已被内容拦截器阻止。
+    nonisolated static func urlFilter(forDomain domain: String) -> String? {
+        guard isValidAdDomain(domain) else { return nil }
+        let escaped = domain
+            .replacingOccurrences(of: ".", with: "\\.")
+            .replacingOccurrences(of: "-", with: "\\-")
+        return "^https?://([^/]+\\.)?" + escaped + "([:/]|$)"
     }
 
     static func stableHash(_ text: String) -> String {
@@ -463,7 +489,10 @@ private let adNeverBlock: Set<String> = [
     "baidu.com", "deepseek.com", "github.com", "apple.com", "icloud.com",
     "bilibili.com", "zhihu.com", "weibo.com", "qq.com", "weixin.qq.com",
     "taobao.com", "tmall.com", "jd.com", "alipay.com",
-    "doubao.com", "douyin.com", "youtube.com", "bing.com"
+    "doubao.com", "douyin.com", "youtube.com", "bing.com",
+    // 搜索引擎是入口，被规则拦掉等于浏览器废了；名单里混进来的整域规则也不让步。
+    "duckduckgo.com", "google.com", "google.com.hk", "gstatic.com",
+    "sogou.com", "so.com", "yandex.com", "startpage.com"
 ]
 
 /// 内置的常见广告域名，即使用户一条订阅都没下载，也有基础拦截。
