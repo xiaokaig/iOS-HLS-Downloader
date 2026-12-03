@@ -2314,6 +2314,7 @@ struct BrowserView: UIViewRepresentable {
             )
             installContentRules(in: contentController, coordinator: context.coordinator)
             context.coordinator.webView = existing
+            context.coordinator.attachFullscreenRecovery(to: existing)
             if settingsChanged, existing.url != nil { existing.reload() }
             return existing
         }
@@ -2370,6 +2371,7 @@ struct BrowserView: UIViewRepresentable {
         } else if let url = URL(string: address), let scheme = url.scheme, ["http", "https"].contains(scheme), url.host != nil {
             controller.load(url)
         }
+        context.coordinator.attachFullscreenRecovery(to: webView)
         return webView
     }
 
@@ -2479,6 +2481,7 @@ struct BrowserView: UIViewRepresentable {
         // Keep inactive tab WebViews and their navigation state alive.
         // 只撤掉这一页的看门狗：切走的标签不该在后台悄悄断开连接再重发请求。
         coordinator.controller.suspendNavigationTimers()
+        coordinator.detachFullscreenRecovery()
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
@@ -3004,6 +3007,67 @@ struct BrowserView: UIViewRepresentable {
             scheduleOverflowInspection(webView)
             if let url = webView.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
                 onAddressChange(url.absoluteString)
+            }
+        }
+
+        /// iOS 上 <video> 走的是原生全屏播放器，退出后页面并不一定收到尺寸变化：
+        /// xgplayer / dplayer 这类自定义控件层常把全屏时的尺寸或 pointer-events 留着，
+        /// 表现出来就是「画面还在，按钮点不动」。这里在主窗口重新成为 key 时补一次
+        /// resize 与缩放重置，让播放器自己重算布局，并把页面当时的状态写进日志。
+        private var mainWindowObserver: NSObjectProtocol?
+
+        func attachFullscreenRecovery(to webView: WKWebView) {
+            guard mainWindowObserver == nil else { return }
+            mainWindowObserver = NotificationCenter.default.addObserver(
+                forName: UIWindow.didBecomeKeyNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self, weak webView] _ in
+                guard let self, let webView else { return }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self, weak webView] in
+                    guard let self, let webView, self.controller.webView === webView else { return }
+                    self.recoverFromFullscreen(webView)
+                }
+            }
+        }
+
+        func detachFullscreenRecovery() {
+            if let observer = mainWindowObserver {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            mainWindowObserver = nil
+        }
+
+        private func recoverFromFullscreen(_ webView: WKWebView) {
+            let base = zoomLevel
+            let js = """
+            (function () {
+              try {
+                var doc = document.documentElement;
+                var state = {
+                  fullscreen: document.fullscreenElement ? 'element'
+                    : (document.webkitFullscreenElement ? 'webkit' : 'none'),
+                  scrollHeight: doc.scrollHeight,
+                  innerHeight: window.innerHeight,
+                  bodyOverflow: document.body ? getComputedStyle(document.body).overflow : null
+                };
+                window.dispatchEvent(new Event('resize'));
+                doc.style.zoom = 'ZOOM_VALUE';
+                return JSON.stringify(state);
+              } catch (e) {
+                return 'error:' + String(e);
+              }
+            })()
+            """
+            .replacingOccurrences(of: "ZOOM_VALUE", with: String(format: "%.3f", base))
+            webView.evaluateJavaScript(js) { [weak webView] result, error in
+                let text = (result as? String) ?? "<nil>"
+                let detail = error.map { $0.localizedDescription } ?? "-"
+                AppDiagnostics.shared.log(
+                    "FULLSCREEN",
+                    "主窗口重新获得焦点，已补发 resize url=\(AppDiagnostics.safeURL(webView?.url)) state=\(text) error=\(detail)",
+                    deduplicateFor: 0
+                )
             }
         }
 
