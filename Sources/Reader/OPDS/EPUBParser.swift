@@ -142,13 +142,7 @@ enum EPUBParser {
             let normalized = normalizePath(item.href.removingPercentEncoding ?? item.href)
             let tocItems = tocByPath[normalized] ?? []
             let pieces = split(doc: doc, toc: tocItems, fallbackTitle: inferTitle(doc))
-            for piece in chunk(title: piece.title, text: piece.text) {
-                let text = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { continue }
-                index += 1
-                let title = piece.title.isEmpty ? "第 \(index) 节" : piece.title
-                chapters.append(EPUBChapter(id: index, title: title, text: text))
-            }
+            appendChapters(pieces, to: &chapters, index: &index)
         }
 
         // 还有一种情况：spine 里写的文件全都没解出来（txt 转 epub 常见），
@@ -158,13 +152,7 @@ enum EPUBParser {
             for candidateURL in candidates {
                 guard let html = readString(candidateURL), let doc = try? SwiftSoup.parse(html) else { continue }
                 let pieces = split(doc: doc, toc: [], fallbackTitle: inferTitle(doc))
-                for piece in chunk(title: piece.title, text: piece.text) {
-                    let text = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { continue }
-                    index += 1
-                    let title = piece.title.isEmpty ? "第 \(index) 节" : piece.title
-                    chapters.append(EPUBChapter(id: index, title: title, text: text))
-                }
+                appendChapters(pieces, to: &chapters, index: &index)
             }
         }
 
@@ -176,13 +164,7 @@ enum EPUBParser {
             for url in txtFiles {
                 guard let raw = readString(url) else { continue }
                 let pieces = splitPlainText(raw, fallbackTitle: url.deletingPathExtension().lastPathComponent)
-                for piece in chunk(title: piece.title, text: piece.text) {
-                    let text = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { continue }
-                    index += 1
-                    let title = piece.title.isEmpty ? "第 \(index) 节" : piece.title
-                    chapters.append(EPUBChapter(id: index, title: title, text: text))
-                }
+                appendChapters(pieces, to: &chapters, index: &index)
             }
         }
 
@@ -265,6 +247,22 @@ enum EPUBParser {
     }
 
     // MARK: 切章
+
+    /// 「节」再切成章节：split 按目录切、chunk 把过长的节按字数切开，两层都要走。
+    /// 三条解析路径（spine、html 兜底、txt 兜底）共用这一处，省得各写一遍还写错。
+    private static func appendChapters(_ pieces: [Piece],
+                                       to chapters: inout [EPUBChapter],
+                                       index: inout Int) {
+        for piece in pieces {
+            for part in chunk(title: piece.title, text: piece.text) {
+                let text = part.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+                index += 1
+                let title = part.title.isEmpty ? "第 \(index) 节" : part.title
+                chapters.append(EPUBChapter(id: index, title: title, text: text))
+            }
+        }
+    }
 
     private static func split(doc: Document, toc: [TOCItem], fallbackTitle: String) -> [Piece] {
         for tag in ["script", "style", "nav"] {
