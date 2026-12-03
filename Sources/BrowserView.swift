@@ -1591,116 +1591,6 @@ struct BrowserView: UIViewRepresentable {
     /// 关闭控制台：移除悬浮球，并清掉幂等标记。
     private static let erudaTeardown = ";(function(){try{if(window.eruda&&window.eruda.destroy)window.eruda.destroy();}catch(e){}window.__erudaBooted=false;})();"
 
-    private static let dplayerLayoutScript = """
-    (() => {
-      if (window.__appDPlayerLayoutInstalled) return;
-      window.__appDPlayerLayoutInstalled = true;
-      const styleId = '__app_dplayer_bottom_layout';
-      const install = () => {
-        if (!document.documentElement || document.getElementById(styleId)) return;
-        const style = document.createElement('style');
-        style.id = styleId;
-        style.textContent = `
-          .dplayer-controller {
-            left: 0 !important; right: 0 !important; bottom: 0 !important;
-            width: 100% !important; height: auto !important;
-            box-sizing: border-box !important; padding: 0 18px 12px !important;
-            display: flex !important; flex-direction: column !important;
-            justify-content: flex-end !important;
-          }
-          .dplayer-controller .dplayer-bar-wrap {
-            order: 1 !important; position: relative !important;
-            left: auto !important; right: auto !important; bottom: auto !important;
-            width: 100% !important; margin: 0 0 10px !important;
-          }
-          .dplayer-controller .dplayer-icons {
-            order: 2 !important; display: flex !important;
-            align-items: center !important; justify-content: space-between !important;
-            width: 100% !important; height: 44px !important;
-          }
-          .dplayer-controller .dplayer-icons-left,
-          .dplayer-controller .dplayer-icons-right {
-            display: flex !important; align-items: center !important;
-            gap: 16px !important; float: none !important;
-          }
-        `;
-        document.documentElement.appendChild(style);
-      };
-      install();
-      try {
-        new MutationObserver(install).observe(document.documentElement || document, {
-          childList: true, subtree: true
-        });
-      } catch (_) {}
-    })();
-    """;
-
-    /// 网页播放器按下播放后，很多站点会给页面套一层半透明黑底再进沉浸模式，
-    /// 尺寸算错时就成了「整页变暗、播放器控件不见」。这里在 playing / 全屏切换 /
-    /// 回到前台这几个时机拍快照，把覆盖大半视口的固定定位图层连同背景色、层级、
-    /// pointer-events 一起报上来，用来判断是哪一层在压着页面。
-    private static let playingProbeScript = """
-    (() => {
-      if (window.__dsPlayingProbeInstalled) return;
-      window.__dsPlayingProbeInstalled = true;
-
-      const describe = el => {
-        if (!el) return 'null';
-        const cls = (typeof el.className === 'string' && el.className.trim())
-          ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
-          : '';
-        return el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + cls;
-      };
-
-      const sample = reason => {
-        try {
-          const w = window.innerWidth || 0;
-          const h = window.innerHeight || 0;
-          const overlays = [];
-          const nodes = document.querySelectorAll('body *');
-          for (let i = 0; i < nodes.length && overlays.length < 8; i++) {
-            const el = nodes[i];
-            const cs = getComputedStyle(el);
-            if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
-            if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
-            const rect = el.getBoundingClientRect();
-            if (rect.width < w * 0.8 || rect.height < h * 0.5) continue;
-            overlays.push(describe(el) + ' ' + cs.position + ' z=' + cs.zIndex
-              + ' bg=' + cs.backgroundColor + ' op=' + cs.opacity + ' pe=' + cs.pointerEvents);
-          }
-          const video = document.querySelector('video');
-          let box = null;
-          const hits = [];
-          if (video) {
-            const r = video.getBoundingClientRect();
-            box = Math.round(r.width) + 'x' + Math.round(r.height)
-              + ' top=' + Math.round(r.top) + ' left=' + Math.round(r.left);
-            [[0.5, 0.5], [0.5, 0.9]].forEach(p => {
-              const x = r.left + r.width * p[0];
-              const y = r.top + r.height * p[1];
-              if (x < 0 || y < 0 || x > w || y > h) return;
-              hits.push(describe(document.elementFromPoint(x, y)));
-            });
-          }
-          const payload = JSON.stringify({
-            reason: reason,
-            w: w,
-            h: h,
-            scrollY: Math.round(window.scrollY),
-            bodyOverflow: document.body ? getComputedStyle(document.body).overflow : null,
-            video: box,
-            hits: hits,
-            overlays: overlays
-          });
-          window.webkit.messageHandlers.pageProbe.postMessage(payload);
-        } catch (_) {}
-      };
-
-      document.addEventListener('playing', () => setTimeout(() => sample('playing'), 2000), true);
-      document.addEventListener('fullscreenchange', () => setTimeout(() => sample('fullscreen'), 800), true);
-      document.addEventListener('webkitfullscreenchange', () => setTimeout(() => sample('webkitfullscreen'), 800), true);
-    })();
-    """
 
     /// 桌面模式只改写页面自己声明的 width=device-width viewport，不创建或删除 meta。
     /// 脚本仅注入主框架；模式切换时由 Coordinator 通过 __dsViewport.setEnabled 同步。
@@ -2152,7 +2042,8 @@ struct BrowserView: UIViewRepresentable {
         contentController.removeAllUserScripts()
         contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        contentController.addUserScript(WKUserScript(source: Self.dplayerLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        // dplayer 站点交给它自己的布局：强制改成底边通栏（column + order）会把控制条
+        // 挤出视频区域，看起来就是「控件在、点不到」。这里只保留播放快照做验证。
         contentController.addUserScript(WKUserScript(source: Self.playingProbeScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         if isSniffingEnabled {
             contentController.addUserScript(WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
