@@ -147,7 +147,7 @@ struct ReadingView: View {
                                 .lineLimit(2)
                             Spacer()
                             if position == index {
-                                Image(systemName: "checkmark").font(.caption2).foregroundStyle(.accent)
+                                Image(systemName: "checkmark").font(.caption2).foregroundStyle(Color.accentColor)
                             }
                         }
                     }
