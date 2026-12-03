@@ -132,6 +132,7 @@ jobs:
           xcodebuild -resolvePackageDependencies -project HLSDownloader.xcodeproj -scheme HLSDownloader
 
       - name: Archive signed app
+        id: archive
         run: |
           set -euo pipefail
           echo "STAGE=编译并签名" >> "$GITHUB_ENV"
@@ -357,7 +358,7 @@ jobs:
         continue-on-error: true
         env:
           BARK_KEY: ${{ secrets.BARK_KEY }}
-          BUILD_OUTCOME: ${{ steps.ipa.outcome }}
+          BUILD_OUTCOME: ${{ steps.archive.outcome }}
           PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
           VERIFIED: ${{ steps.verify.outputs.published }}
@@ -367,14 +368,14 @@ jobs:
           NOTES_FILE: ${{ runner.temp }}/release-notes.txt
           COMPILE_ERRORS_FILE: ${{ runner.temp }}/compile-errors.txt
         run: |
-          set -euo pipefail
+          set -eo pipefail
           if [ -z "${BARK_KEY:-}" ]; then
             echo "::warning::secret BARK_KEY 为空，跳过推送通知（这就是收不到通知的直接原因）"
             exit 0
           fi
           NOTES="$(cat "$NOTES_FILE" 2>/dev/null || true)"
           # 标题里固定带构建号，避免"成功/失败"看串到别的构建。
-          if [ "$BUILD_OUTCOME" != "success" ]; then
+          if [ "${BUILD_OUTCOME:-}" != "success" ]; then
             TITLE="HLS 下载器 ❌ 构建失败 · $APP_BUILD"
             BODY="版本 $APP_VERSION (build $APP_BUILD) 未通过编译或打包阶段（ipa=$BUILD_OUTCOME）。"
             COMPILE_ERRORS="$(head -2 "$COMPILE_ERRORS_FILE" 2>/dev/null || true)"
@@ -382,14 +383,14 @@ jobs:
               BODY="$(printf '%s\n%s' "$BODY" "$COMPILE_ERRORS")"
             fi
             OPEN_URL="$RUN_URL"
-          elif [ "$VERIFY_OUTCOME" = "success" ] && [ "$VERIFIED" = "true" ] && [ -n "$OTA_URL" ]; then
+          elif [ "${VERIFY_OUTCOME:-}" = "success" ] && [ "${VERIFIED:-}" = "true" ] && [ -n "${OTA_URL:-}" ]; then
             TITLE="HLS 下载器 ✅ 发布成功 · $VERIFIED_BUILD"
             BODY="版本 $APP_VERSION (build $VERIFIED_BUILD) 已发布并通过回读校验（commit ${VERIFIED_COMMIT:0:7}）。"
             if [ -n "$NOTES" ]; then
               BODY="$(printf '%s\n%s' "$BODY" "$NOTES")"
             fi
             OPEN_URL="$OTA_URL"
-          elif [ "$PUBLISH_OUTCOME" = "skipped" ] && [ "$GITHUB_REF" != "refs/heads/fix/ts-remux-build239" ]; then
+          elif [ "${PUBLISH_OUTCOME:-}" = "skipped" ] && [ "${GITHUB_REF:-}" != "refs/heads/fix/ts-remux-build239" ]; then
             TITLE="HLS 下载器 ✅ 构建成功（未发布）· $APP_BUILD"
             BODY="版本 $APP_VERSION (build $APP_BUILD) 已构建。分支 ${GITHUB_REF_NAME} 不在发布白名单，仅保留构建产物。"
             OPEN_URL="$RUN_URL"
