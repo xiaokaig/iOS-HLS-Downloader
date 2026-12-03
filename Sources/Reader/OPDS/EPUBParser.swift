@@ -108,6 +108,8 @@ enum EPUBParser {
         )
     }
 
+    /// 正文按段落取。SwiftSoup 的 text() 会把整页压成一整段，读起来是灾难，
+    /// 所以优先拿 <p>，没有 <p> 再按 <br> 切，最后才退化成整段文本。
     private static func plainText(_ doc: Document) -> String {
         for tag in ["script", "style", "nav"] {
             if let nodes = try? doc.select(tag).array() {
@@ -115,8 +117,31 @@ enum EPUBParser {
             }
         }
         guard let body = try? doc.body() else { return "" }
-        let raw = (try? body.text()) ?? ""
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var paragraphs: [String] = []
+        if let nodes = try? body.select("p").array(), nodes.count >= 2 {
+            for node in nodes {
+                let text = ((try? node.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { paragraphs.append(text) }
+            }
+        }
+
+        if paragraphs.isEmpty {
+            let raw = (try? body.html()) ?? ""
+            let pieces = raw
+                .replacingOccurrences(of: "(?i)<br\s*/?>", with: "\n", options: .regularExpression)
+                .replacingOccurrences(of: "(?i)</p\s*>", with: "\n", options: .regularExpression)
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .components(separatedBy: "\n")
+            paragraphs = pieces
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+        }
+
+        if paragraphs.isEmpty {
+            paragraphs = [((try? body.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)]
+        }
+        return paragraphs.filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
     private static func readString(_ url: URL) -> String? {
