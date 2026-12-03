@@ -629,11 +629,41 @@ final class BrowserController: ObservableObject {
         paint();
         send('preview', selector, nodes.length);
       };
+      // 点弹窗里的字，通常想隐藏的是整个弹窗：遮罩往往是它的祖先或并列兄弟，
+      // 只隐藏弹窗本体的话遮罩还在，整页会一直发暗。
+      const coverRatio = (node) => {
+        const cs = getComputedStyle(node);
+        if (cs.position !== 'fixed' && cs.position !== 'absolute') return 0;
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return 0;
+        const vw = window.innerWidth || 1;
+        const vh = window.innerHeight || 1;
+        const rect = node.getBoundingClientRect();
+        const width = Math.max(0, Math.min(rect.right, vw) - Math.max(rect.left, 0));
+        const height = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
+        return (width * height) / (vw * vh);
+      };
+      const effectiveTarget = (el) => {
+        if (!el || el === document.body || el === document.documentElement) return el;
+        // 含 video 的容器不合并：那多半是播放器本身。
+        let node = el;
+        for (let i = 0; i < 8 && node; i++) {
+          if (coverRatio(node) >= 0.85) return node.querySelector('video') ? el : node;
+          node = node.parentElement;
+        }
+        const scope = el.parentElement;
+        if (scope && scope !== document.body && scope !== document.documentElement) {
+          for (const sibling of scope.children) {
+            if (sibling === el || sibling.tagName === 'VIDEO') continue;
+            if (coverRatio(sibling) >= 0.85) return scope;
+          }
+        }
+        return el;
+      };
       const hit = (event) => {
         event.preventDefault();
         event.stopPropagation();
         const el = document.elementFromPoint(event.clientX, event.clientY);
-        if (el && el.id !== '__ad_picker_layer') draw(el);
+        if (el && el.id !== '__ad_picker_layer') draw(effectiveTarget(el));
       };
       const follow = () => { if (matches.length) paint(); };
       document.addEventListener('click', hit, true);
@@ -2708,6 +2738,8 @@ struct BrowserView: UIViewRepresentable {
                 return
             }
             if message.name == "newTab" {
+                // 只认主框架的请求：iframe 里的广告最容易靠 window.open 偷偷开标签。
+                guard message.frameInfo.isMainFrame else { return }
                 guard let value = message.body as? String, let url = URL(string: value),
                       ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return }
                 if isPopupBlockingEnabled {
