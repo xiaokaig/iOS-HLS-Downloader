@@ -95,8 +95,12 @@ struct OPDSCatalogListView: View {
 }
 
 /// 一页 OPDS 目录：导航项走一行，作品走封面网格。
+/// embedded = true 时作为"漫画"tab 的主体直接铺开，顶栏只留标题和关闭。
 struct OPDSFeedPage: View {
     let route: OPDSRoute
+    var embedded: Bool = false
+    var bottomInset: CGFloat = 0
+    var onClose: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @State private var entries: [OPDSEntry] = []
@@ -200,7 +204,7 @@ struct OPDSFeedPage: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.bottom, 40)
+                .padding(.bottom, 40 + bottomInset)
             }
 
             navBar
@@ -210,17 +214,37 @@ struct OPDSFeedPage: View {
         .fullScreenCover(item: $opened) { entry in
             OPDSBookPage(entry: entry)
         }
+        .readerEdgeSwipeBack {
+            if embedded && isRootPage {
+                onClose?()
+            } else {
+                dismiss()
+            }
+        }
     }
 
     private var navBar: some View {
         HStack(spacing: 12) {
-            ReaderIconButton(systemImage: "chevron.left", size: 32) { dismiss() }
-            Text(title.isEmpty ? "书库" : title)
-                .font(.system(size: 12.5))
-                .foregroundStyle(ReaderTheme.dim)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .center)
-            Color.clear.frame(width: 32, height: 32)
+            if embedded && isRootPage {
+                Text(title.isEmpty ? "目录" : title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(ReaderTheme.ink)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                ReaderIconButton(systemImage: "xmark", size: 32) { onClose?() }
+            } else {
+                ReaderIconButton(systemImage: "chevron.left", size: 32) { dismiss() }
+                Text(title.isEmpty ? "书库" : title)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(ReaderTheme.dim)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                ReaderIconButton(systemImage: "xmark", size: 32) {
+                    if embedded { onClose?() }
+                }
+                .opacity(embedded ? 1 : 0)
+                .disabled(!embedded)
+            }
         }
         .padding(.horizontal, 18)
         .padding(.top, 6)
@@ -398,6 +422,7 @@ struct OPDSBookPage: View {
             navBar
         }
         .navigationBarHidden(true)
+        .readerEdgeSwipeBack { dismiss() }
         .fullScreenCover(item: $opened) { book in
             EpubReaderView(book: book)
         }

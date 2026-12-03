@@ -8,8 +8,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
-  actions: read    # 生成发布说明时只读查询 ios-build.yml 的历史运行，不需要写权限
+  contents: write    # 每次发版覆盖一个固定 tag 的 Release，用来放未签名测试包
+  actions: read      # 生成发布说明时只读查询 ios-build.yml 的历史运行
 
 concurrency:
   # 发版分支上只保留最新一次构建：macOS runner 卡住没拿到机器时，
@@ -220,6 +220,65 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+
+      - name: Build unsigned IPA
+        if: always() && steps.ipa.outcome == 'success'
+        run: |
+          set -euo pipefail
+          echo "STAGE=生成未签名 IPA" >> "$GITHUB_ENV"
+          SRC="$RUNNER_TEMP/ipa-check/Payload/HLSDownloader.app"
+          test -d "$SRC"
+          rm -rf "$RUNNER_TEMP/unsigned"
+          mkdir -p "$RUNNER_TEMP/unsigned/Payload"
+          # 从已签名的 .app 复制一份，把签名逐层剥掉：删掉描述文件、_CodeSignature，
+          # 再对每个带执行位的 Mach-O 去掉签名。签名工具重签时看到未签名包最省事。
+          cp -R "$SRC" "$RUNNER_TEMP/unsigned/Payload/"
+          APP="$RUNNER_TEMP/unsigned/Payload/HLSDownloader.app"
+          rm -rf "$APP/_CodeSignature"
+          rm -f "$APP/embedded.mobileprovision"
+          find "$APP" -type f -perm -u+x -print0 \
+            | xargs -0 -I{} codesign --remove-signature {} 2>/dev/null || true
+          if codesign -dv "$APP" 2>&1 | grep -q "Authority="; then
+            echo "::error title=未签名包处理失败::app 仍然带签名证书"
+            exit 1
+          fi
+          cd "$RUNNER_TEMP/unsigned"
+          zip -qry "$RUNNER_TEMP/HLSDownloader-unsigned.ipa" Payload
+          test -s "$RUNNER_TEMP/HLSDownloader-unsigned.ipa"
+          unzip -tq "$RUNNER_TEMP/HLSDownloader-unsigned.ipa" >/dev/null
+          echo "未签名包 $(stat -f%z "$RUNNER_TEMP/HLSDownloader-unsigned.ipa") 字节"
+          echo "UNSIGNED_IPA=$RUNNER_TEMP/HLSDownloader-unsigned.ipa" >> "$GITHUB_ENV"
+
+      - name: Preserve unsigned IPA artifact
+        if: always() && env.UNSIGNED_IPA != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: HLSDownloader-${{ env.APP_VERSION }}-${{ env.APP_BUILD }}-unsigned-ipa
+          path: ${{ env.UNSIGNED_IPA }}
+          if-no-files-found: warn
+          retention-days: 14
+          compression-level: 0
+
+      - name: Publish unsigned IPA to Release
+        id: unsigned_release
+        if: success() && github.ref_name == env.PUBLISH_BRANCH && env.UNSIGNED_IPA != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "STAGE=发布未签名包" >> "$GITHUB_ENV"
+          # 固定 tag + 固定资产名 → App 里的下载地址永远不变，朋友拿一次链接就能反复取新包。
+          TAG="unsigned-latest"
+          TITLE="未签名测试包 · build $APP_BUILD"
+          NOTES="version $APP_VERSION · build $APP_BUILD · commit ${GITHUB_SHA:0:7}——未签名包，需用轻松签 / 芒果签 / Sideloadly 等任意签名工具自签后安装。"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$UNSIGNED_IPA#HLSDownloader-unsigned.ipa" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$UNSIGNED_IPA#HLSDownloader-unsigned.ipa" \
+              --title "$TITLE" --notes "$NOTES"
+          fi
+          echo "unsigned_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/HLSDownloader-unsigned.ipa" >> "$GITHUB_OUTPUT"
 
       - name: Publish IPA
         id: publish

@@ -7,6 +7,8 @@ struct PublishedAppVersion {
     let build: Int
     let releaseNotes: String
     let otaUrl: String
+    /// 已签名 IPA 的直链；更新源没给就是 nil，此时只能走 OTA。
+    let ipaUrl: String?
     let publishedAt: String?
 }
 
@@ -14,8 +16,14 @@ struct PublishedAppVersion {
 final class AppUpdateService: ObservableObject {
     @Published private(set) var latest: PublishedAppVersion?
     @Published private(set) var isChecking = false
+    @Published private(set) var isDownloading = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var status = "点击按钮检查最新版本"
+
+    /// 每次发版 CI 都会覆盖这个固定名字的 GitHub Release 资产，
+    /// 所以未签名包的地址是稳定的，朋友拿到链接就能自签安装。
+    static let unsignedPackageURL =
+        "https://github.com/xiaokaig/iOS-HLS-Downloader/releases/download/unsigned-latest/HLSDownloader-unsigned.ipa"
 
     /// 更新源由构建期注入（Info.plist 的 UpdateManifestURL），源码里不带任何私有地址。
     /// 为空表示这个构建没有内置更新源：检查按钮置灰，仍允许在「检查更新」页手填地址覆盖。
@@ -124,6 +132,7 @@ final class AppUpdateService: ObservableObject {
             let version = string(["version", "shortVersion"]) ?? "1.0.0"
             let notes = string(["releaseNotes", "release_notes", "notes"]) ?? ""
             let publishedAt = string(["publishedAt", "published_at"])
+            let ipaURL = string(["ipa", "ipaUrl", "ipa_url", "downloadUrl", "download_url"])
             var ota = string(["otaUrl", "ota_url"])
             if ota == nil, let manifest = string(["manifest", "manifestUrl", "manifest_url"]) {
                 var components = URLComponents()
@@ -138,7 +147,7 @@ final class AppUpdateService: ObservableObject {
                 throw URLError(.cannotParseResponse)
             }
             latest = PublishedAppVersion(version: version, build: remoteBuild,
-                releaseNotes: notes, otaUrl: ota, publishedAt: publishedAt)
+                releaseNotes: notes, otaUrl: ota, ipaUrl: ipaURL, publishedAt: publishedAt)
             status = "检查完成"
         } catch {
             errorMessage = "检查更新失败：\(error.localizedDescription)"
@@ -149,5 +158,59 @@ final class AppUpdateService: ObservableObject {
     func openOTA() {
         guard hasUpdate, let latest, let url = URL(string: latest.otaUrl) else { return }
         UIApplication.shared.open(url)
+    }
+
+    /// 可下载的已签名包地址；更新源只给了 OTA 时这里是 nil。
+    var signedPackageURL: String? {
+        guard let raw = latest?.ipaUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    /// 把 IPA 拉到本机「下载」目录，返回文件地址交给系统分享面板，
+    /// 由用户选「轻松签」之类的自签工具或存到「文件」。
+    func downloadPackage(unsigned: Bool) async -> URL? {
+        guard !isDownloading else { return nil }
+        let raw = unsigned ? Self.unsignedPackageURL : (signedPackageURL ?? "")
+        guard let url = URL(string: raw), url.scheme?.lowercased() == "https" else {
+            errorMessage = unsigned ? "未签名包地址不可用" : "这个更新源没有安装包直链，只能走 OTA"
+            return nil
+        }
+        isDownloading = true
+        errorMessage = nil
+        status = unsigned ? "正在下载未签名包…" : "正在下载安装包…"
+        defer { isDownloading = false }
+
+        do {
+            var request = URLRequest(url: url, timeoutInterval: 300)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("iOS-HLS-Downloader updater", forHTTPHeaderField: "User-Agent")
+            let (temp, response) = try await URLSession.shared.download(for: request)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
+            let size = ((try? FileManager.default.attributesOfItem(atPath: temp.path))?[.size] as? NSNumber)?.intValue ?? 0
+            guard size > 1_000_000 else { throw URLError(.zeroByteResource) }
+
+            let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Downloads", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let name: String
+            if unsigned {
+                name = "HLSDownloader-unsigned.ipa"
+            } else {
+                name = "HLSDownloader-\(latest?.version ?? currentVersion)-\(latest?.build ?? currentBuild).ipa"
+            }
+            let destination = folder.appendingPathComponent(name)
+            try? FileManager.default.removeItem(at: destination)
+            try FileManager.default.moveItem(at: temp, to: destination)
+            status = "安装包已保存到「下载」"
+            AppDiagnostics.shared.log("UPDATE", "下载安装包 \(name) \(size) 字节")
+            return destination
+        } catch {
+            errorMessage = "下载失败：\(error.localizedDescription)"
+            status = "下载失败"
+            return nil
+        }
     }
 }

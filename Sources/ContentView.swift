@@ -188,6 +188,8 @@ struct ContentView: View {
     @StateObject private var downloadQueue = DownloadQueueManager()
     @StateObject private var alistUploader = AListUploadManager()
     @StateObject private var appUpdateService = AppUpdateService()
+    /// 更新包下载完要交给系统分享面板，装了什么签名工具就出现什么。
+    @State private var updateShare: ShareRequest?
     private var browserController: BrowserController { tabManager.activeController }
     @State private var showingBrowserMenu = false
     /// 元素点选模式：网页里高亮方块，底部工具条做扩大/缩小/保存/取消。
@@ -385,6 +387,9 @@ struct ContentView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(item: $updateShare) { request in
+            FileShareSheet(url: request.url)
+        }
         .overlay {
             if showingAppUpdatePrompt, let latest = appUpdateService.latest {
                 AppUpdatePromptCard(
@@ -394,7 +399,14 @@ struct ContentView: View {
                     publishedAt: appUpdateService.publishedAtText,
                     onUpdate: {
                         showingAppUpdatePrompt = false
-                        appUpdateService.openOTA()
+                        // 有直链就下载下来交分享面板；只有 OTA 时才退回 itms-services。
+                        Task {
+                            if let url = await appUpdateService.downloadPackage(unsigned: false) {
+                                updateShare = ShareRequest(url: url)
+                            } else {
+                                appUpdateService.openOTA()
+                            }
+                        }
                     },
                     onLater: { showingAppUpdatePrompt = false }
                 )

@@ -1,17 +1,61 @@
 import SwiftUI
+import UIKit
 
 /// 阅读模块的统一视觉：纸底、墨字、一个朱红。所有新界面都从这里取值。
+/// 每个色都是"随系统深浅切换"的动态色，夜间自动落到暖黑底。
 enum ReaderTheme {
-    static let paper = Color(red: 0.957, green: 0.945, blue: 0.918)
-    static let paperDeep = Color(red: 0.918, green: 0.898, blue: 0.851)
-    static let shell = Color(red: 0.984, green: 0.976, blue: 0.957)
-    static let ink = Color(red: 0.098, green: 0.090, blue: 0.071)
-    static let dim = Color(red: 0.478, green: 0.447, blue: 0.388)
-    static let faint = Color(red: 0.549, green: 0.522, blue: 0.467)
-    static let accent = Color(red: 0.749, green: 0.239, blue: 0.157)
+    static let paper = adaptive(light: 0xF4F1EA, dark: 0x12100E)
+    static let paperDeep = adaptive(light: 0xEAE5D9, dark: 0x1C1917)
+    static let shell = adaptive(light: 0xFBF9F4, dark: 0x1C1917)
+    static let ink = adaptive(light: 0x191712, dark: 0xE8E3D8)
+    static let dim = adaptive(light: 0x7A7263, dark: 0xA39C8E)
+    static let faint = adaptive(light: 0x8C8577, dark: 0x8F887B)
+    static let accent = adaptive(light: 0xBF3D28, dark: 0xD9533C)
 
-    static var hairline: Color { ink.opacity(0.12) }
-    static var hairlineSoft: Color { ink.opacity(0.07) }
+    static var hairline: Color { ink.opacity(0.14) }
+    static var hairlineSoft: Color { ink.opacity(0.08) }
+    static var shadow: Color { Color.black.opacity(0.18) }
+
+    static func adaptive(light: UInt32, dark: UInt32) -> Color {
+        Color(uiColor: UIColor { trait in
+            UIColor(hex: trait.userInterfaceStyle == .dark ? dark : light)
+        })
+    }
+}
+
+extension UIColor {
+    convenience init(hex: UInt32) {
+        self.init(
+            red: CGFloat((hex >> 16) & 0xFF) / 255.0,
+            green: CGFloat((hex >> 8) & 0xFF) / 255.0,
+            blue: CGFloat(hex & 0xFF) / 255.0,
+            alpha: 1
+        )
+    }
+}
+
+/// 左缘向右拖 = 返回上一层。NavigationStack 隐藏了系统导航栏时，
+/// 系统的 edge-pop 手势会失效，这里补一个。
+struct ReaderEdgeSwipeBack: ViewModifier {
+    var action: () -> Void
+
+    func body(content: Content) -> some View {
+        content.simultaneousGesture(
+            DragGesture(minimumDistance: 12, coordinateSpace: .global)
+                .onEnded { value in
+                    guard value.startLocation.x < 32,
+                          value.translation.width > 80,
+                          abs(value.translation.height) < 120 else { return }
+                    action()
+                }
+        )
+    }
+}
+
+extension View {
+    func readerEdgeSwipeBack(_ action: @escaping () -> Void) -> some View {
+        modifier(ReaderEdgeSwipeBack(action: action))
+    }
 }
 
 /// 封面：直角、投影落纸，不描边。是整个模块唯一的"画面"。
@@ -40,7 +84,7 @@ struct ReaderCover: View {
         .clipped()
         .background(ReaderTheme.paperDeep)
         .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-        .shadow(color: .black.opacity(0.18), radius: 9, x: 0, y: 6)
+        .shadow(color: ReaderTheme.shadow, radius: 9, x: 0, y: 6)
     }
 }
 
@@ -68,7 +112,7 @@ struct ReaderCoverTile: View {
         .clipped()
         .background(ReaderTheme.paperDeep)
         .clipShape(RoundedRectangle(cornerRadius: 1, style: .continuous))
-        .shadow(color: .black.opacity(0.18), radius: 9, x: 0, y: 6)
+        .shadow(color: ReaderTheme.shadow, radius: 9, x: 0, y: 6)
     }
 }
 

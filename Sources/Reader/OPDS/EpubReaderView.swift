@@ -1,296 +1,422 @@
 import SwiftUI
 import UIKit
 
-/// 分页滚动控制器：把点击换算成"滚一屏"，滚到头就交给上层换章。
-final class ReaderPageController: ObservableObject {
-    weak var textView: UITextView?
-    var onTap: ((CGFloat, CGFloat) -> Void)?
-    var onReachEnd: (() -> Void)?
-    var onReachStart: (() -> Void)?
+/// 横向整页翻页的正文容器：一个 NSLayoutManager 分好的页，交给 UICollectionView 一页一格。
+/// 翻页只改 contentOffset，天然左右滑动 + 点击翻页，不再上下滚。
+struct PagedTextSurface: UIViewRepresentable {
+    let pager: EPUBPager
+    @Binding var pageIndex: Int
+    var onTap: (CGFloat, CGFloat) -> Void
 
-    func page(_ direction: Int) {
-        guard let textView else { return }
-        let height = textView.bounds.height
-        guard height > 0 else { return }
-        let maxOffset = max(0, textView.contentSize.height - height + textView.textContainerInset.bottom + textView.textContainerInset.top)
-        let step = max(height * 0.86, 180)
-        let target = textView.contentOffset.y + CGFloat(direction) * step
+    func makeUIView(context: Context) -> UICollectionView {
+        let layout = UICollectionViewFlowLayout()
+        layout.scrollDirection = .horizontal
+        layout.minimumLineSpacing = 0
+        layout.minimumInteritemSpacing = 0
+        layout.itemSize = pager.pageSize
+        layout.sectionInset = .zero
 
-        if direction > 0 {
-            if target >= maxOffset - 12 {
-                onReachEnd?()
-            } else {
-                textView.setContentOffset(CGPoint(x: 0, y: min(target, maxOffset)), animated: true)
+        let view = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        view.isPagingEnabled = true
+        view.alwaysBounceHorizontal = false
+        view.showsHorizontalScrollIndicator = false
+        view.showsVerticalScrollIndicator = false
+        view.backgroundColor = .clear
+        view.contentInsetAdjustmentBehavior = .never
+        view.register(ReaderPageCell.self, forCellWithReuseIdentifier: ReaderPageCell.reuseID)
+        view.dataSource = context.coordinator
+        view.delegate = context.coordinator
+        view.decelerationRate = .fast
+
+        let tap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTap(_:))
+        )
+        view.addGestureRecognizer(tap)
+
+        context.coordinator.view = view
+        context.coordinator.pager = pager
+        context.coordinator.pageIndex = pageIndex
+        context.coordinator.onTap = onTap
+        return view
+    }
+
+    func updateUIView(_ view: UICollectionView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.onTap = onTap
+
+        if coordinator.pager !== pager {
+            coordinator.pager = pager
+            coordinator.pageIndex = pageIndex
+            if let layout = view.collectionViewLayout as? UICollectionViewFlowLayout {
+                layout.itemSize = pager.pageSize
+                layout.invalidateLayout()
             }
-        } else {
-            if target <= 0 {
-                if textView.contentOffset.y <= 2 { onReachStart?() }
-                textView.setContentOffset(.zero, animated: true)
-            } else {
-                textView.setContentOffset(CGPoint(x: 0, y: target), animated: true)
-            }
+            view.reloadData()
+            view.setContentOffset(.zero, animated: false)
+            coordinator.scroll(to: pageIndex, animated: false)
+        } else if coordinator.pageIndex != pageIndex {
+            coordinator.scroll(to: pageIndex, animated: true)
         }
     }
 
-    /// 换章后回到顶部。
-    func resetToTop() {
-        textView?.setContentOffset(.zero, animated: false)
-    }
-}
-
-/// 用 UITextView 承载正文：能精确滚一屏，也保留了长按复制。
-struct ReaderTextView: UIViewRepresentable {
-    let attributed: NSAttributedString
-    let revision: Int
-    let controller: ReaderPageController
-
-    func makeUIView(context: Context) -> UITextView {
-        let textView = UITextView()
-        textView.isEditable = false
-        textView.isSelectable = true
-        textView.isScrollEnabled = true
-        textView.backgroundColor = .clear
-        textView.showsVerticalScrollIndicator = false
-        textView.textContainerInset = UIEdgeInsets(top: 16, left: 0, bottom: 40, right: 0)
-        textView.contentInsetAdjustmentBehavior = .never
-
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
-        textView.addGestureRecognizer(tap)
-
-        controller.textView = textView
-        context.coordinator.lastRevision = revision
-        textView.attributedText = attributed
-        return textView
-    }
-
-    func updateUIView(_ textView: UITextView, context: Context) {
-        controller.textView = textView
-        // 只有换章/改字号/换主题时才重建文本，否则每次控件显隐都会把阅读位置顶回顶部。
-        guard context.coordinator.lastRevision != revision else { return }
-        context.coordinator.lastRevision = revision
-        textView.attributedText = attributed
-        textView.setContentOffset(.zero, animated: false)
-    }
-
     func makeCoordinator() -> Coordinator {
-        Coordinator(controller: controller)
+        Coordinator(pageIndex: _pageIndex, onTap: onTap)
     }
 
-    final class Coordinator: NSObject {
-        let controller: ReaderPageController
-        var lastRevision = -1
+    final class Coordinator: NSObject, UICollectionViewDataSource, UICollectionViewDelegate {
+        var pager: EPUBPager?
+        var pageIndex: Int
+        var onTap: (CGFloat, CGFloat) -> Void
+        weak var view: UICollectionView?
 
-        init(controller: ReaderPageController) {
-            self.controller = controller
+        private let binding: Binding<Int>
+
+        init(pageIndex: Binding<Int>, onTap: @escaping (CGFloat, CGFloat) -> Void) {
+            self.binding = pageIndex
+            self.pageIndex = pageIndex.wrappedValue
+            self.onTap = onTap
+        }
+
+        func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
+            pager?.pageCount ?? 0
+        }
+
+        func collectionView(
+            _ collectionView: UICollectionView,
+            cellForItemAt indexPath: IndexPath
+        ) -> UICollectionViewCell {
+            let cell = collectionView.dequeueReusableCell(
+                withReuseIdentifier: ReaderPageCell.reuseID,
+                for: indexPath
+            )
+            if let pageCell = cell as? ReaderPageCell,
+               let pager,
+               indexPath.item < pager.containers.count {
+                pageCell.configure(container: pager.containers[indexPath.item], size: pager.pageSize)
+            }
+            return cell
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            syncPage(scrollView)
+        }
+
+        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+            syncPage(scrollView)
+        }
+
+        private func syncPage(_ scrollView: UIScrollView) {
+            guard let pager, pager.pageSize.width > 1 else { return }
+            let raw = Int(round(scrollView.contentOffset.x / pager.pageSize.width))
+            let clamped = min(max(raw, 0), max(pager.pageCount - 1, 0))
+            pageIndex = clamped
+            if binding.wrappedValue != clamped {
+                binding.wrappedValue = clamped
+            }
+        }
+
+        func scroll(to index: Int, animated: Bool) {
+            guard let view, let pager, pager.pageSize.width > 1 else { return }
+            let clamped = min(max(index, 0), max(pager.pageCount - 1, 0))
+            pageIndex = clamped
+            let point = CGPoint(x: CGFloat(clamped) * pager.pageSize.width, y: 0)
+            view.setContentOffset(point, animated: animated)
         }
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let view = gesture.view else { return }
             let point = gesture.location(in: view)
-            controller.onTap?(point.x, view.bounds.width)
+            onTap(point.x, view.bounds.width)
         }
     }
 }
 
-/// 本地 epub 阅读器：沉浸排版，点左右翻屏（到末尾自动下一章），点中间呼出工具栏。
+/// 一页：直接让 NSLayoutManager 把这一页的 glyph 画出来。
+/// 不用 UITextView，是因为 UIKit 文本控件会改写 NSTextContainer 的尺寸，
+/// 而这里所有容器是同一个 layoutManager 依次分好的，尺寸一变就会串页。
+final class ReaderPageCell: UICollectionViewCell {
+    static let reuseID = "ReaderPageCell"
+
+    private let pageView = ReaderPageView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        contentView.backgroundColor = .clear
+        contentView.addSubview(pageView)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        pageView.container = nil
+    }
+
+    func configure(container: NSTextContainer, size: CGSize) {
+        pageView.frame = CGRect(origin: .zero, size: size)
+        pageView.container = container
+        pageView.setNeedsDisplay()
+    }
+}
+
+final class ReaderPageView: UIView {
+    var container: NSTextContainer? {
+        didSet { setNeedsDisplay() }
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let container, let manager = container.layoutManager else { return }
+        manager.ensureLayout(for: container)
+        let range = manager.glyphRange(for: container)
+        guard range.length > 0 else { return }
+        manager.drawBackground(forGlyphRange: range, at: .zero)
+        manager.drawGlyphs(forGlyphRange: range, at: .zero)
+    }
+}
+
+/// 本地 epub 阅读器：真正的左右整页翻页（TextKit 预分页 + 横向 collection）、
+/// 真实目录跳转、沉浸工具栏、跟随系统的夜间底色。
 struct EpubReaderView: View {
     let book: LocalEPUBBook
 
     @ObservedObject private var library = OPDSLibraryStore.shared
     @Environment(\.dismiss) private var dismiss
-    @StateObject private var controller = ReaderPageController()
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var chapters: [EPUBChapter] = []
-    @State private var index = 0
+    @State private var pager: EPUBPager?
+    @State private var page = 0
+    @State private var pageSize: CGSize = .zero
     @State private var loading = true
+    @State private var typesetting = false
     @State private var error: String?
     @State private var controlsVisible = true
     @State private var showTOC = false
     @State private var showFontPanel = false
+    @State private var typesetSeq = 0
 
     @AppStorage("reader.fontSize") private var fontSize: Double = 19
     @AppStorage("reader.theme") private var themeRaw: Int = 0
 
-    private var revision: Int {
-        index &* 1000 &+ Int(fontSize) &* 10 &+ themeRaw
+    private var isDark: Bool {
+        switch themeRaw {
+        case 1: return false
+        case 2: return true
+        default: return colorScheme == .dark
+        }
+    }
+
+    private var background: Color {
+        isDark
+            ? Color(red: 0.071, green: 0.063, blue: 0.055)
+            : Color(red: 0.957, green: 0.945, blue: 0.918)
+    }
+
+    private var foreground: Color {
+        isDark
+            ? Color(red: 0.910, green: 0.890, blue: 0.847)
+            : Color(red: 0.098, green: 0.090, blue: 0.071)
+    }
+
+    private var layoutSignature: String {
+        "\(Int(pageSize.width))x\(Int(pageSize.height))-\(Int(fontSize))-\(isDark ? 1 : 0)"
     }
 
     var body: some View {
         ZStack {
             background.ignoresSafeArea()
 
-            if loading {
+            GeometryReader { geo in
+                let size = pageGeometry(geo)
+                ZStack {
+                    if let pager {
+                        PagedTextSurface(pager: pager, pageIndex: $page, onTap: handleTap)
+                            .frame(width: size.width, height: size.height)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .onAppear { pageSize = size }
+                .onChange(of: size) { newValue in
+                    if newValue != pageSize { pageSize = newValue }
+                }
+            }
+
+            if loading || typesetting {
                 VStack(spacing: 12) {
-                    ProgressView()
-                    Text("正在解析 \(book.title)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    ProgressView().tint(foreground)
+                    Text(loading ? "正在解析 \(book.title)" : "正在排版…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(foreground.opacity(0.6))
                 }
             } else if let error {
                 VStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle")
                     Text(error)
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 32)
                 }
-                .foregroundStyle(.secondary)
-            } else {
-                ReaderTextView(
-                    attributed: attributedText,
-                    revision: revision,
-                    controller: controller
-                )
-                .padding(.horizontal, 22)
-                .ignoresSafeArea(edges: .bottom)
+                .foregroundStyle(foreground.opacity(0.6))
             }
 
-            if controlsVisible && !loading && error == nil {
-                controls
-                    .transition(.opacity)
+            if controlsVisible && !loading {
+                controls.transition(.opacity)
             }
         }
         .statusBarHidden(!controlsVisible)
-        .onAppear {
-            controller.onTap = { x, width in handleTap(x: x, width: width) }
-            controller.onReachEnd = { turn(1) }
-            controller.onReachStart = { turn(-1) }
+        .onChange(of: layoutSignature) { _ in
+            Task { await typeset() }
         }
         .sheet(isPresented: $showTOC) { tocSheet }
         .sheet(isPresented: $showFontPanel) { fontSheet }
         .task { await load() }
+        .readerEdgeSwipeBack { dismiss() }
     }
 
-    // MARK: 正文
+    // MARK: 版心
 
-    private var attributedText: NSAttributedString {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineSpacing = 9
-        paragraph.paragraphSpacing = 12
-        paragraph.firstLineHeadIndent = fontSize * 2
-
-        let bodyAttributes: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: fontSize),
-            .foregroundColor: UIColor(foreground),
-            .paragraphStyle: paragraph
-        ]
-        let titleAttributes: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: fontSize + 5, weight: .semibold),
-            .foregroundColor: UIColor(foreground)
-        ]
-
-        let result = NSMutableAttributedString()
-        if index >= 0, index < chapters.count {
-            result.append(NSAttributedString(string: chapters[index].title + "\n\n", attributes: titleAttributes))
-            let body = chapters[index].text
-                .components(separatedBy: "\n\n")
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n")
-            result.append(NSAttributedString(string: body, attributes: bodyAttributes))
-        }
-        return result
+    private func pageGeometry(_ geo: GeometryProxy) -> CGSize {
+        let width = max(geo.size.width - 52, 160).rounded(.down)
+        let height = max(geo.size.height - 96, 160).rounded(.down)
+        return CGSize(width: width, height: height)
     }
 
-    // MARK: 浮动工具栏
+    // MARK: 工具栏
 
     private var controls: some View {
-        VStack {
-            HStack(spacing: 12) {
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 32, height: 32)
-                        .background(.ultraThinMaterial, in: Circle())
-                }
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                iconButton("xmark") { dismiss() }
 
-                Text(chapters.isEmpty ? book.title : chapters[index].title)
-                    .font(.caption)
+                Text(headerTitle)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(foreground.opacity(0.55))
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .center)
 
-                Button {
-                    showTOC = true
-                } label: {
-                    Image(systemName: "list.bullet")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 32, height: 32)
-                        .background(.ultraThinMaterial, in: Circle())
-                }
-
-                Button {
-                    showFontPanel = true
-                } label: {
-                    Image(systemName: "textformat.size")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(width: 32, height: 32)
-                        .background(.ultraThinMaterial, in: Circle())
-                }
+                iconButton("list.bullet") { showTOC = true }
+                iconButton("textformat.size") { showFontPanel = true }
             }
-            .foregroundStyle(foreground)
             .padding(.horizontal, 16)
-            .padding(.top, 6)
+            .padding(.top, 4)
 
-            Spacer()
+            Spacer(minLength: 0)
 
-            HStack {
-                Button {
-                    turn(-1)
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .frame(width: 40, height: 34)
-                }
-                .disabled(index == 0)
-
-                Spacer()
-
-                VStack(spacing: 4) {
-                    Text("\(index + 1) / \(max(chapters.count, 1))")
-                        .font(.caption2.monospacedDigit())
-                    ProgressView(value: Double(index + 1), total: Double(max(chapters.count, 1)))
-                        .frame(width: 90)
-                        .tint(.secondary)
-                }
-
-                Spacer()
-
-                Button {
-                    turn(1)
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .frame(width: 40, height: 34)
-                }
-                .disabled(index >= chapters.count - 1)
-            }
-            .foregroundStyle(foreground.opacity(0.8))
-            .padding(.horizontal, 24)
-            .padding(.bottom, 18)
+            bottomStatus
         }
     }
 
-    // MARK: 面板
+    private var headerTitle: String {
+        guard let pager, pager.pageCount > 0 else { return book.title }
+        let title = pager.chapterTitle(at: page)
+        return title.isEmpty ? book.title : title
+    }
+
+    private var bottomStatus: some View {
+        VStack(spacing: 8) {
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Rectangle()
+                        .fill(foreground.opacity(0.14))
+                        .frame(height: 1)
+                    Rectangle()
+                        .fill(foreground.opacity(0.55))
+                        .frame(width: geo.size.width * progress, height: 1)
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+            }
+            .frame(height: 8)
+
+            HStack {
+                Text("\(page + 1) / \(max(pager?.pageCount ?? 0, 1))")
+                    .font(.system(size: 10.5, weight: .medium).monospacedDigit())
+                Spacer()
+                Text(percentText)
+                    .font(.system(size: 10.5).monospacedDigit())
+            }
+            .foregroundStyle(foreground.opacity(0.45))
+        }
+        .padding(.horizontal, 26)
+        .padding(.bottom, 14)
+        .padding(.top, 10)
+    }
+
+    private var progress: CGFloat {
+        guard let pager, pager.pageCount > 0 else { return 0 }
+        return CGFloat(page + 1) / CGFloat(pager.pageCount)
+    }
+
+    private var percentText: String {
+        "\(Int((progress * 100).rounded()))%"
+    }
+
+    private func iconButton(_ name: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(foreground.opacity(0.85))
+                .frame(width: 32, height: 32)
+                .background(foreground.opacity(0.06), in: Circle())
+                .overlay(Circle().strokeBorder(foreground.opacity(0.14), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 目录
 
     private var tocSheet: some View {
         NavigationStack {
-            List(chapters) { chapter in
-                Button {
-                    turn(to: chapter.id - 1)
-                    showTOC = false
-                } label: {
-                    HStack {
-                        Text(chapter.title)
-                            .font(.subheadline)
-                            .lineLimit(2)
-                            .foregroundStyle(.primary)
-                        Spacer()
-                        if chapter.id - 1 == index {
-                            Image(systemName: "checkmark").font(.caption).foregroundStyle(.tint)
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(chapters.indices, id: \.self) { offset in
+                        let chapter = chapters[offset]
+                        Button {
+                            jump(toChapter: offset)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Text(chapter.title)
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(ReaderTheme.ink)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                                Spacer(minLength: 8)
+                                if let pager, pager.chapterIndex(forPage: page) == offset {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(ReaderTheme.accent)
+                                }
+                            }
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 13)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .overlay(alignment: .bottom) {
+                            Rectangle()
+                                .fill(ReaderTheme.hairlineSoft)
+                                .frame(height: 1)
+                                .padding(.leading, 22)
                         }
                     }
                 }
+                .padding(.bottom, 30)
             }
+            .background(ReaderTheme.paper)
             .navigationTitle("目录 · \(chapters.count) 章")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -300,92 +426,134 @@ struct EpubReaderView: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .preferredColorScheme(isDark ? .dark : .light)
     }
 
+    // MARK: 阅读设置
+
     private var fontSheet: some View {
-        NavigationStack {
-            Form {
-                Section("字号") {
-                    HStack {
-                        Text("A").font(.caption)
-                        Slider(value: $fontSize, in: 14...28, step: 1)
-                        Text("A").font(.title3)
-                    }
-                    Text("当前 \(Int(fontSize)) pt")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("阅读设置")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(ReaderTheme.ink)
+                    .padding(.top, 26)
 
-                Section("背景") {
-                    Picker("背景", selection: $themeRaw) {
-                        Text("跟随系统").tag(0)
-                        Text("纸张").tag(1)
-                        Text("夜间").tag(2)
-                    }
-                    .pickerStyle(.segmented)
-                }
+                sectionLabel("字号")
+                    .padding(.top, 26)
 
-                Section {
-                    Text("点左右翻一屏，翻到章末自动进下一章；点中间呼出或收起工具栏。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                HStack(spacing: 14) {
+                    Button {
+                        fontSize = max(14, fontSize - 1)
+                    } label: {
+                        Text("A").font(.system(size: 12)).frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(ReaderTheme.ink)
+                    .background(Circle().strokeBorder(ReaderTheme.hairline, lineWidth: 1))
+
+                    Slider(value: $fontSize, in: 14...30, step: 1)
+                        .tint(ReaderTheme.accent)
+
+                    Button {
+                        fontSize = min(30, fontSize + 1)
+                    } label: {
+                        Text("A").font(.system(size: 18)).frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(ReaderTheme.ink)
+                    .background(Circle().strokeBorder(ReaderTheme.hairline, lineWidth: 1))
                 }
-            }
-            .navigationTitle("阅读设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { showFontPanel = false }
+                .padding(.top, 14)
+
+                Text("当前 \(Int(fontSize)) pt")
+                    .font(.system(size: 11))
+                    .foregroundStyle(ReaderTheme.faint)
+                    .padding(.top, 8)
+
+                sectionLabel("底色")
+                    .padding(.top, 28)
+
+                HStack(spacing: 10) {
+                    themeChip("跟随系统", value: 0)
+                    themeChip("纸张", value: 1)
+                    themeChip("夜间", value: 2)
                 }
+                .padding(.top, 14)
+
+                Text("左右轻点翻页，也可以直接横滑；点中间呼出或收起工具栏。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(ReaderTheme.faint)
+                    .lineSpacing(4)
+                    .padding(.top, 26)
             }
+            .padding(.horizontal, 26)
+            .padding(.bottom, 30)
         }
-        .presentationDetents([.height(360)])
+        .readerPaperBackground()
+        .presentationDetents([.height(400)])
+        .presentationDragIndicator(.visible)
+    }
+
+    private func sectionLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold))
+            .tracking(1.6)
+            .foregroundStyle(ReaderTheme.dim)
+    }
+
+    private func themeChip(_ title: String, value: Int) -> some View {
+        Button {
+            themeRaw = value
+        } label: {
+            Text(title)
+                .font(.system(size: 12.5))
+                .foregroundStyle(themeRaw == value ? ReaderTheme.paper : ReaderTheme.dim)
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .background(
+                    Capsule().fill(themeRaw == value ? ReaderTheme.ink : Color.clear)
+                )
+                .overlay(Capsule().strokeBorder(ReaderTheme.hairline, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: 交互
 
-    private func handleTap(x: CGFloat, width: CGFloat) {
-        if x < width * 0.32 {
-            controller.page(-1)
-        } else if x > width * 0.68 {
-            controller.page(1)
+    private func handleTap(_ x: CGFloat, _ width: CGFloat) {
+        guard width > 1 else { return }
+        if x < width * 0.3 {
+            turn(-1)
+        } else if x > width * 0.7 {
+            turn(1)
         } else {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                controlsVisible.toggle()
-            }
+            withAnimation(.easeInOut(duration: 0.18)) { controlsVisible.toggle() }
         }
     }
 
     private func turn(_ delta: Int) {
-        turn(to: index + delta)
-    }
-
-    private func turn(to target: Int) {
-        guard target >= 0, target < chapters.count, target != index else { return }
-        index = target
-        controller.resetToTop()
-    }
-
-    // MARK: 主题
-
-    private var background: Color {
-        switch themeRaw {
-        case 1: return Color(red: 0.96, green: 0.94, blue: 0.87)
-        case 2: return Color(red: 0.07, green: 0.07, blue: 0.08)
-        default: return Color(uiColor: .systemBackground)
+        guard let pager else { return }
+        let target = page + delta
+        guard target >= 0, target < pager.pageCount else {
+            withAnimation(.easeInOut(duration: 0.18)) { controlsVisible = true }
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.22)) { page = target }
+        if controlsVisible {
+            withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = false }
         }
     }
 
-    private var foreground: Color {
-        switch themeRaw {
-        case 1: return Color(red: 0.20, green: 0.17, blue: 0.12)
-        case 2: return Color(white: 0.82)
-        default: return .primary
-        }
+    private func jump(toChapter offset: Int) {
+        guard let pager, offset >= 0, offset < chapters.count else { return }
+        page = pager.pageIndex(forChapter: offset)
+        showTOC = false
     }
 
-    // MARK: 加载
+    // MARK: 加载与排版
 
+    @MainActor
     private func load() async {
         let fileURL = library.localURL(for: book)
         let result = await Task.detached(priority: .userInitiated) { () -> Result<EPUBBook, Error> in
@@ -400,10 +568,39 @@ struct EpubReaderView: View {
         case .success(let parsed):
             chapters = parsed.chapters
             loading = false
+            await typeset()
         case .failure(let err):
             error = err.localizedDescription
             loading = false
         }
-        AppDiagnostics.shared.log("OPDS", "打开 \(book.title) 章数\(chapters.count) 错误\(error ?? "无")")
+        AppDiagnostics.shared.log(
+            "OPDS",
+            "打开 \(book.title) 章数\(chapters.count) 页数\(pager?.pageCount ?? 0) 错误\(error ?? "无")"
+        )
+    }
+
+    @MainActor
+    private func typeset() async {
+        guard !chapters.isEmpty, pageSize.width > 100, pageSize.height > 100 else { return }
+        typesetSeq += 1
+        let seq = typesetSeq
+        let snapshot = chapters
+        let size = pageSize
+        let pointSize = CGFloat(fontSize)
+        let dark = isDark
+        let color = UIColor(hex: dark ? 0xE8E3D8 : 0x191712)
+        let anchorChapter = pager.map { $0.chapterIndex(forPage: page) } ?? 0
+
+        typesetting = true
+        let built = await Task.detached(priority: .userInitiated) { () -> EPUBPager in
+            let instance = EPUBPager()
+            instance.build(chapters: snapshot, fontSize: pointSize, pageSize: size, textColor: color)
+            return instance
+        }.value
+
+        guard seq == typesetSeq else { return }
+        pager = built
+        page = built.pageIndex(forChapter: anchorChapter)
+        typesetting = false
     }
 }

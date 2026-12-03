@@ -5,6 +5,7 @@ import UIKit
 struct AppUpdateView: View {
     @StateObject private var updateService = AppUpdateService()
     @AppStorage("updateManifestURLOverride") private var manifestOverride = ""
+    @State private var share: ShareRequest?
 
     var body: some View {
         List {
@@ -25,10 +26,21 @@ struct AppUpdateView: View {
                         LabeledContent("发布时间", value: publishedAt)
                     }
                     if updateService.hasUpdate {
-                        Button { updateService.openOTA() } label: {
-                            Label("立即更新", systemImage: "arrow.down.circle.fill")
+                        Button {
+                            download(signed: true)
+                        } label: {
+                            Label("下载安装包", systemImage: "arrow.down.circle.fill")
                                 .frame(maxWidth: .infinity, alignment: .center)
                         }
+                        .disabled(updateService.isDownloading)
+
+                        Button {
+                            updateService.openOTA()
+                        } label: {
+                            Label("通过 OTA 安装", systemImage: "arrow.triangle.2.circlepath")
+                                .frame(maxWidth: .infinity, alignment: .center)
+                        }
+                        .disabled(updateService.isDownloading)
                     } else {
                         Label("当前已是最新版本", systemImage: "checkmark.circle.fill")
                             .foregroundStyle(.green)
@@ -39,6 +51,33 @@ struct AppUpdateView: View {
                 if let error = updateService.errorMessage {
                     Text(error).font(.caption).foregroundStyle(.red)
                 }
+                if updateService.isDownloading {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(updateService.status).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section {
+                Button {
+                    download(signed: false)
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("取未签名包")
+                            Text("朋友用自己装的签名工具签完再安装")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
+                .disabled(updateService.isDownloading)
+            } header: {
+                Text("给朋友")
+            } footer: {
+                Text("下载后弹系统分享面板：设备上装了什么签名工具就出现什么（轻松签、芒果签、Sideloadly 等），也可以先存到「文件」——本 App 的文件夹在「文件」里可见，再从签名工具里导入。")
             }
             Section {
                 Button {
@@ -71,9 +110,20 @@ struct AppUpdateView: View {
         }
         .navigationTitle("检查更新")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $share) { request in
+            FileShareSheet(url: request.url)
+        }
         .task {
             if updateService.latest == nil && updateService.errorMessage == nil {
                 await updateService.checkForUpdates()
+            }
+        }
+    }
+
+    private func download(signed: Bool) {
+        Task {
+            if let url = await updateService.downloadPackage(unsigned: !signed) {
+                share = ShareRequest(url: url)
             }
         }
     }
