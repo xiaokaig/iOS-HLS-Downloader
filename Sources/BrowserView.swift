@@ -3007,19 +3007,20 @@ struct BrowserView: UIViewRepresentable {
             }
         }
 
-        /// 页面比视口宽时，右侧控件会被推到屏幕外，看着像播放器黑屏、按钮点不到。
-        /// 这里延后一拍等首屏动态内容铺开，再回读 scrollWidth 与最外层超宽元素写进日志，
-        /// 同时对整页做一次等比收束（以当前页面缩放为基准），让溢出的控件回到可见区域。
+        /// 播放器"黑屏、控件点不到"多半不是加载失败，而是控件被某个祖先容器裁掉、或被透明层盖住。
+        /// 页面比视口宽时整页等比收束（以当前页面缩放为基准）兜底；同时做一次命中测试：
+        /// 取最大的 video，在它矩形内采样几个点，记录 elementFromPoint 实际砸到的元素，
+        /// 并把 iframe 的 src / 尺寸一并写进日志，用来判断播放器是否在子框架里。
         private func scheduleOverflowInspection(_ webView: WKWebView) {
             guard !effectiveDesktopLayout else { return }
             let baseZoom = zoomLevel
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self, weak webView] in
                 guard let self, let webView, self.controller.webView === webView else { return }
-                self.inspectHorizontalOverflow(webView, baseZoom: baseZoom)
+                self.inspectPlayerHitTest(webView, baseZoom: baseZoom)
             }
         }
 
-        private func inspectHorizontalOverflow(_ webView: WKWebView, baseZoom: Double) {
+        private func inspectPlayerHitTest(_ webView: WKWebView, baseZoom: Double) {
             guard let url = webView.url,
                   ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return }
             let expectedURL = url
@@ -3030,38 +3031,77 @@ struct BrowserView: UIViewRepresentable {
                 var doc = document.documentElement;
                 var body = document.body;
                 var width = window.innerWidth || (doc ? doc.clientWidth : 0) || 0;
+                var height = window.innerHeight || 0;
                 var scrollWidth = Math.max(doc ? (doc.scrollWidth || 0) : 0, body ? (body.scrollWidth || 0) : 0);
-                var offenders = [];
-                if (width > 0 && scrollWidth > width + 2 && body) {
-                  var nodes = body.querySelectorAll('*');
-                  for (var i = 0; i < nodes.length && offenders.length < 6; i++) {
-                    var el = nodes[i];
-                    var rect = el.getBoundingClientRect();
-                    if (rect.width < width + 4) continue;
-                    var parent = el.parentElement;
-                    if (parent) {
-                      var pr = parent.getBoundingClientRect();
-                      if (pr.width >= rect.width - 1) continue;
-                    }
-                    var cls = (typeof el.className === 'string' && el.className.trim())
-                      ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
-                      : '';
-                    offenders.push(el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + cls + '@' + Math.round(rect.width));
-                  }
+
+                function describe(el) {
+                  if (!el) return 'null';
+                  var cls = (typeof el.className === 'string' && el.className.trim())
+                    ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+                    : '';
+                  return el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + cls;
                 }
+
                 var ratio = (width > 0 && scrollWidth > width + 2) ? width / scrollWidth : 1;
                 var applied = null;
                 if (ratio > 0 && ratio < 1 && ratio >= 0.6) {
                   applied = Math.round(BASE_ZOOM * ratio * 1000) / 1000;
                   if (doc) doc.style.zoom = String(applied);
                 }
+
+                var videos = document.querySelectorAll('video');
+                var picked = null;
+                var bestArea = 0;
+                for (var i = 0; i < videos.length; i++) {
+                  var r = videos[i].getBoundingClientRect();
+                  if (r.width * r.height > bestArea) { bestArea = r.width * r.height; picked = videos[i]; }
+                }
+
+                var hits = [];
+                var videoBox = null;
+                if (picked) {
+                  var rect = picked.getBoundingClientRect();
+                  videoBox = Math.round(rect.width) + 'x' + Math.round(rect.height)
+                    + ' right=' + Math.round(rect.right) + ' bottom=' + Math.round(rect.bottom);
+                  var pts = [[0.5, 0.5], [0.25, 0.8], [0.5, 0.9], [0.8, 0.8], [0.5, 0.2]];
+                  for (var k = 0; k < pts.length; k++) {
+                    var x = rect.left + rect.width * pts[k][0];
+                    var y = rect.top + rect.height * pts[k][1];
+                    if (x < 0 || y < 0 || x > width || y > height) continue;
+                    var hit = document.elementFromPoint(x, y);
+                    hits.push(Math.round(x) + ',' + Math.round(y) + '=' + describe(hit));
+                  }
+                }
+
+                var frames = [];
+                var list = document.querySelectorAll('iframe');
+                for (var f = 0; f < list.length && f < 4; f++) {
+                  var fr = list[f];
+                  var rr = fr.getBoundingClientRect();
+                  var entry = {
+                    src: String(fr.src || '').slice(0, 100),
+                    size: Math.round(rr.width) + 'x' + Math.round(rr.height)
+                  };
+                  try {
+                    entry.innerVideos = fr.contentDocument
+                      ? fr.contentDocument.querySelectorAll('video').length
+                      : -1;
+                  } catch (e) {
+                    entry.crossOrigin = true;
+                  }
+                  frames.push(entry);
+                }
+
                 return JSON.stringify({
                   innerWidth: width,
+                  innerHeight: height,
                   scrollWidth: scrollWidth,
                   ratio: Math.round(ratio * 1000) / 1000,
-                  baseZoom: BASE_ZOOM,
                   appliedZoom: applied,
-                  offenders: offenders
+                  videoCount: videos.length,
+                  videoBox: videoBox,
+                  hits: hits,
+                  frames: frames
                 });
               } catch (e) {
                 return 'error:' + String(e);
@@ -3076,7 +3116,7 @@ struct BrowserView: UIViewRepresentable {
                       webView.url == expectedURL else { return }
                 if let error {
                     AppDiagnostics.shared.log(
-                        "OVERFLOW",
+                        "HITTEST",
                         "读取失败 url=\(AppDiagnostics.safeURL(expectedURL)) error=\(error.localizedDescription)",
                         deduplicateFor: 0
                     )
@@ -3084,7 +3124,7 @@ struct BrowserView: UIViewRepresentable {
                 }
                 let payload = (result as? String) ?? "<无法序列化>"
                 AppDiagnostics.shared.log(
-                    "OVERFLOW",
+                    "HITTEST",
                     "url=\(AppDiagnostics.safeURL(expectedURL)) payload=\(payload)",
                     deduplicateFor: 0
                 )
