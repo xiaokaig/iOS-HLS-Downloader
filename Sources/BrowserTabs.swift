@@ -17,7 +17,8 @@ struct BrowserTab: Identifiable {
     var zoomLevel: Double
     /// 网页控制台（eruda）：手动打开才注入，按标签记住，站内跳转后依然生效。
     var showConsole: Bool
-    /// 浏览器标识：auto 跟随桌面版开关，其余为内置 UA，custom 用用户填的串。
+    /// 浏览器标识：ios 标准 Safari 串（默认），auto 跟随桌面版开关，
+    /// 其余为内置 UA，custom 用用户填的串。
     /// 按标签保存，专门对付那些按 UA 分流播放器 / 降级页面的站点。
     var userAgentMode: String
     var customUserAgent: String
@@ -26,7 +27,7 @@ struct BrowserTab: Identifiable {
          controller: BrowserController, openedAsLinkTarget: Bool = false,
          desktopMode: Bool = false, stripMobilePrefix: Bool = false,
          zoomLevel: Double = 1.0, showConsole: Bool = false,
-         userAgentMode: String = "auto", customUserAgent: String = "") {
+         userAgentMode: String = "ios", customUserAgent: String = "") {
         self.id = id
         self.url = url
         self.title = title
@@ -71,7 +72,7 @@ private struct SavedBrowserTab: Codable {
             ?? (UserDefaults.standard.object(forKey: "browserZoomLevel") as? Double)
             ?? 1.0
         showConsole = try container.decodeIfPresent(Bool.self, forKey: .showConsole) ?? false
-        userAgentMode = try container.decodeIfPresent(String.self, forKey: .userAgentMode) ?? "auto"
+        userAgentMode = try container.decodeIfPresent(String.self, forKey: .userAgentMode) ?? "ios"
         customUserAgent = try container.decodeIfPresent(String.self, forKey: .customUserAgent) ?? ""
     }
 
@@ -124,6 +125,10 @@ final class BrowserTabManager: ObservableObject {
             guard let url = URL(string: item.url), let scheme = url.scheme?.lowercased() else { return false }
             return ["http", "https"].contains(scheme) && url.host != nil
         }
+        // 老存档的 auto 是旧默认值，不是用户主动选的：一次性搬成标准 iOS Safari，
+        // 免得升级后每个标签仍显示「跟随桌面版」。搬完打标记，之后用户自己选回 auto 不会被再次覆盖。
+        let migratedKey = "browserUA.defaultedToSafari.v1"
+        let migrated = (UserDefaults.standard.object(forKey: migratedKey) as? Bool) ?? false
         if restorable.isEmpty {
             let first = BrowserTab(controller: BrowserController())
             tabs = [first]
@@ -136,14 +141,18 @@ final class BrowserTabManager: ObservableObject {
                 if let url = URL(string: item.url) {
                     controller.beginColdNavigation(to: url)
                 }
+                let mode = (!migrated && item.userAgentMode == "auto") ? "ios" : item.userAgentMode
                 return BrowserTab(id: item.id, url: item.url, title: item.title, controller: controller,
                                   desktopMode: item.desktopMode, stripMobilePrefix: item.stripMobilePrefix,
                                   zoomLevel: item.zoomLevel, showConsole: item.showConsole,
-                                  userAgentMode: item.userAgentMode, customUserAgent: item.customUserAgent)
+                                  userAgentMode: mode, customUserAgent: item.customUserAgent)
             }
             tabs = restoredTabs
             let requested = (UserDefaults.standard.string(forKey: activeKey)).flatMap(UUID.init(uuidString:))
             activeTabID = restoredTabs.first(where: { $0.id == requested })?.id ?? restoredTabs[0].id
+        }
+        if !migrated {
+            UserDefaults.standard.set(true, forKey: migratedKey)
         }
         persist()
     }

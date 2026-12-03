@@ -1029,10 +1029,6 @@ struct ContentView: View {
             }
         } header: {
             Text("本站")
-        } footer: {
-            if !siteCookies.isEmpty {
-                Text("长按 Cookie 行可复制为请求头格式。")
-            }
         }
 }
 
@@ -1068,8 +1064,6 @@ struct ContentView: View {
             .disabled(tabManager.activeTab.zoomLevel == 1)
         } header: {
             Text("页面显示")
-        } footer: {
-            Text("只作用于当前标签页。切换桌面版或浏览器标识都会按新身份重新加载本页；选 Android / Windows 串时请直接用，选 PC 串会同时按桌面视口排版。缩放只影响网页内容，设置页与播放器不受影响。")
         }
     }
 
@@ -1097,8 +1091,6 @@ struct ContentView: View {
             }
         } header: {
             Text("元素隐藏")
-        } footer: {
-            Text("点选保存的规则按站点保存，对该站所有页面生效，重开 App 也还在；删除后页面重载，对应元素立即恢复。新增用浏览器菜单 →「这一页」→「隐藏页面上这个元素」。")
         }
     }
 
@@ -1109,8 +1101,6 @@ struct ContentView: View {
             }
         } header: {
             Text("媒体嗅探")
-        } footer: {
-            Text("加入后本站不再采集视频候选（HLS 和普通视频都算），右下角小圆点不会亮；本站已嗅到的候选会一并清掉。名单在 设置 →「嗅探与拦截」→「嗅探黑名单」里管理。")
         }
     }
 
@@ -1119,8 +1109,6 @@ struct ContentView: View {
             Toggle("网页控制台", isOn: activeConsoleBinding)
         } header: {
             Text("调试")
-        } footer: {
-            Text("用的时候再开：打开后本页右下出现可拖动的悬浮球，可看日志、DOM、网络；关掉立即移除。只在当前标签生效。")
         }
     }
 
@@ -2662,10 +2650,6 @@ struct ContentView: View {
                 }
                 .font(.footnote)
                 .disabled(!canApplyCustomUserAgent)
-                Spacer()
-                Text("留空则用标准 iOS Safari")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -2673,11 +2657,11 @@ struct ContentView: View {
     private var userAgentSection: some View {
         Section {
             Picker("浏览器标识", selection: activeUserAgentModeBinding) {
-                Text("跟随桌面版").tag("auto")
                 Text("iOS Safari").tag("ios")
                 Text("Android Chrome").tag("android")
                 Text("Windows Chrome").tag("windows")
                 Text("macOS Safari").tag("mac")
+                Text("跟随桌面版").tag("auto")
                 Text("自定义").tag("custom")
             }
             if tabManager.activeTab.userAgentMode == "custom" {
@@ -2685,8 +2669,6 @@ struct ContentView: View {
             }
         } header: {
             Text("浏览器标识")
-        } footer: {
-            Text("按标签保存。切换到 Android / Windows 串会按对应平台重新加载本页；选 PC 串时同时按桌面视口排版。")
         }
     }
 
