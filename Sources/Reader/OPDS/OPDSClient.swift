@@ -84,7 +84,8 @@ enum OPDSClient {
             return OPDSFeed(title: "书库", entries: [], nextURL: "", total: 0)
         }
 
-        let feedTitle = firstText(doc, "feed > title").isEmpty ? "书库" : firstText(doc, "feed > title")
+        let rawFeedTitle = firstText(doc, "feed > title")
+        let feedTitle = cleanText(rawFeedTitle).isEmpty ? "书库" : cleanText(rawFeedTitle)
         let total = Int(firstText(doc, "totalResults")) ?? 0
 
         var nextURL = ""
@@ -97,11 +98,15 @@ enum OPDSClient {
         var entries: [OPDSEntry] = []
         let nodes = (try? doc.select("entry").array()) ?? []
         for (index, node) in nodes.enumerated() {
-            let title = firstText(node, "title")
+            let rawTitle = firstText(node, "title")
+            // Komga 的 publisher 条目把整个 <a> 塞进了 title 里，
+            // 直接显示就是 `&lt;a target=_blank href="/item/%E4%B8%80...`。剥掉标签再取文字。
+            var title = cleanText(rawTitle)
+            if title.isEmpty { title = fallbackTitle(node) }
             if title.isEmpty { continue }
             let rawID = firstText(node, "id")
-            let author = firstText(node, "author > name")
-            let summary = firstText(node, "summary")
+            let author = cleanText(firstText(node, "author > name"))
+            let summary = cleanText(firstText(node, "summary"))
             let sizeText = firstText(node, "extent")
 
             var nav = ""
@@ -213,5 +218,36 @@ enum OPDSClient {
         } catch {
             return ""
         }
+    }
+
+    /// OPDS 里偶尔会把 HTML 片段当纯文本塞进 title，二次解析取文字。
+    static func cleanText(_ raw: String) -> String {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return "" }
+        guard value.contains("<") || value.contains("&") else { return value }
+        if let doc = try? SwiftSoup.parse(value), let text = try? doc.text() {
+            let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty { return cleaned }
+        }
+        let stripped = value
+            .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped
+    }
+
+    /// title 实在取不出来时，用条目链接的最后一段（百分号解码后）当名字。
+    private static func fallbackTitle(_ node: Element) -> String {
+        guard let links = try? node.select("link").array() else { return "" }
+        for link in links {
+            let href = attr(link, "href")
+            guard !href.isEmpty else { continue }
+            var path = href
+            if let query = path.firstIndex(of: "?") { path = String(path[path.startIndex..<query]) }
+            while path.hasSuffix("/") { path.removeLast() }
+            guard let last = path.split(separator: "/").last else { continue }
+            let decoded = String(last).removingPercentEncoding ?? String(last)
+            if decoded.count >= 1, decoded.count <= 40 { return decoded }
+        }
+        return ""
     }
 }

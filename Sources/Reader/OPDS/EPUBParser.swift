@@ -77,15 +77,18 @@ enum EPUBParser {
         }
 
         var items: [String: ManifestItem] = [:]
+        var manifestOrder: [(id: String, item: ManifestItem)] = []
         if let nodes = try? opfDoc.select("item").array() {
             for item in nodes {
                 let id = attribute(item, "id")
                 guard !id.isEmpty else { continue }
-                items[id] = ManifestItem(
+                let entry = ManifestItem(
                     href: attribute(item, "href"),
                     properties: attribute(item, "properties").lowercased(),
                     mediaType: attribute(item, "media-type").lowercased()
                 )
+                items[id] = entry
+                manifestOrder.append((id, entry))
             }
         }
 
@@ -124,22 +127,62 @@ enum EPUBParser {
         var chapters: [EPUBChapter] = []
         var index = 0
 
+        // spine 缺失或全读不到时，用 manifest 里所有 html 兜底，再不行就扫目录。
+        if spineIDs.isEmpty {
+            spineIDs = manifestOrder
+                .filter { isHTML(mediaType: $0.item.mediaType, href: $0.item.href) }
+                .map { $0.id }
+        }
+
         for idref in spineIDs {
             guard let item = items[idref] else { continue }
-            let href = (item.href.removingPercentEncoding ?? item.href)
-            let normalized = normalizePath(href)
-            let fileURL = opfDir.appendingPathComponent(href)
-            guard let html = readString(fileURL), let doc = try? SwiftSoup.parse(html) else { continue }
+            guard let chapterURL = resolveResource(folder: folder, opfDir: opfDir, href: item.href) else { continue }
+            guard let html = readString(chapterURL), let doc = try? SwiftSoup.parse(html) else { continue }
 
+            let normalized = normalizePath(item.href.removingPercentEncoding ?? item.href)
             let tocItems = tocByPath[normalized] ?? []
-            let fallback = inferTitle(doc)
-            let pieces = split(doc: doc, toc: tocItems, fallbackTitle: fallback)
-            for piece in pieces {
+            let pieces = split(doc: doc, toc: tocItems, fallbackTitle: inferTitle(doc))
+            for piece in chunk(title: piece.title, text: piece.text) {
                 let text = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard text.count >= 8 else { continue }
+                guard !text.isEmpty else { continue }
                 index += 1
                 let title = piece.title.isEmpty ? "第 \(index) 节" : piece.title
                 chapters.append(EPUBChapter(id: index, title: title, text: text))
+            }
+        }
+
+        // 还有一种情况：spine 里写的文件全都没解出来（txt 转 epub 常见），
+        // 直接按目录里所有 html 文件顺序拼一遍，至少能看。
+        if chapters.isEmpty {
+            let candidates = scanHTMLFiles(in: folder)
+            for candidateURL in candidates {
+                guard let html = readString(candidateURL), let doc = try? SwiftSoup.parse(html) else { continue }
+                let pieces = split(doc: doc, toc: [], fallbackTitle: inferTitle(doc))
+                for piece in chunk(title: piece.title, text: piece.text) {
+                    let text = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
+                    index += 1
+                    let title = piece.title.isEmpty ? "第 \(index) 节" : piece.title
+                    chapters.append(EPUBChapter(id: index, title: title, text: text))
+                }
+            }
+        }
+
+        // 最后一层：有些"epub"其实是把整本 txt 塞了进来。
+        if chapters.isEmpty {
+            let txtFiles = allFiles(in: folder)
+                .filter { $0.pathExtension.lowercased() == "txt" }
+                .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            for url in txtFiles {
+                guard let raw = readString(url) else { continue }
+                let pieces = splitPlainText(raw, fallbackTitle: url.deletingPathExtension().lastPathComponent)
+                for piece in chunk(title: piece.title, text: piece.text) {
+                    let text = piece.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { continue }
+                    index += 1
+                    let title = piece.title.isEmpty ? "第 \(index) 节" : piece.title
+                    chapters.append(EPUBChapter(id: index, title: title, text: text))
+                }
             }
         }
 
@@ -229,7 +272,8 @@ enum EPUBParser {
                 for node in nodes { try? node.remove() }
             }
         }
-        guard let body = try? doc.body() else { return [] }
+        // 有的 txt 转 epub 没有 <body>，doc 本身就是根，body() 会返回 nil。
+        let body: Element = (try? doc.body()) ?? (doc as Element)
 
         let all = (try? body.getAllElements().array()) ?? []
         var orderOf: [ObjectIdentifier: Int] = [:]
@@ -247,12 +291,24 @@ enum EPUBParser {
             }
         }
 
-        let texts = blocks.map { ((try? $0.el.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        var texts = blocks.map { ((try? $0.el.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
 
-        if texts.isEmpty {
+        // 没有 <p>/<h*> 的书（大量 txt 转 epub 是这样）：正文全在 <div> + <br> 里。
+        // 这时按叶子 div 取段，再不行就整段按换行切。
+        if texts.filter({ !$0.isEmpty }).isEmpty {
+            blocks = leafDivBlocks(all: all, orderOf: orderOf)
+            texts = blocks.map { ((try? $0.el.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        }
+
+        if texts.filter({ !$0.isEmpty }).isEmpty {
             let flat = ((try? body.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let lines = flat
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let joined = lines.count > 1 ? lines.joined(separator: "\n\n") : flat
             let title = cleanTitle(fallbackTitle)
-            return flat.isEmpty ? [] : [Piece(title: title, text: flat)]
+            return joined.isEmpty ? [] : [Piece(title: title, text: joined)]
         }
 
         // 每个目录条目换算成"从第几个段落开始"
@@ -300,11 +356,125 @@ enum EPUBParser {
             var slice = Array(texts[start.pos..<end])
             slice = stripLeadingTitle(slice, title: start.title)
             let text = slice.filter { !$0.isEmpty }.joined(separator: "\n\n")
-            guard text.count >= 8 else { continue }
+            guard !text.isEmpty else { continue }
             let title = cleanTitle(start.title)
             pieces.append(Piece(title: title.isEmpty ? "正文" : title, text: text))
         }
         return pieces
+    }
+
+    /// 没有 p/h 的书：取最内层 div 当段落。
+    private static func leafDivBlocks(all: [Element], orderOf: [ObjectIdentifier: Int]) -> [(el: Element, order: Int)] {
+        var result: [(el: Element, order: Int)] = []
+        for (i, el) in all.enumerated() {
+            guard let tag = try? el.tagName().lowercased(), tag == "div" else { continue }
+            let children = (try? el.children().array()) ?? []
+            let hasBlockChild = children.contains { child in
+                guard let t = try? child.tagName().lowercased() else { return false }
+                return t == "div" || t == "p" || t.hasPrefix("h")
+            }
+            if hasBlockChild { continue }
+            let text = ((try? el.text()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if text.isEmpty { continue }
+            result.append((el, orderOf[ObjectIdentifier(el)] ?? i))
+        }
+        return result
+    }
+
+    /// 单章太长（有的 epub 整本一个文件）会拖垮分页，按段落切成若干块。
+    private static let maxChapterCharacters = 60_000
+
+    private static func chunk(title: String, text: String) -> [Piece] {
+        let limit = maxChapterCharacters
+        guard text.count > limit else { return [Piece(title: title, text: text)] }
+
+        var units: [String] = []
+        for para in text.components(separatedBy: "\n\n") {
+            if para.count <= limit {
+                units.append(para)
+                continue
+            }
+            var start = para.startIndex
+            while start < para.endIndex {
+                let end = para.index(start, offsetBy: limit, limitedBy: para.endIndex) ?? para.endIndex
+                units.append(String(para[start..<end]))
+                start = end
+            }
+        }
+
+        var buckets: [String] = []
+        var bucket = ""
+        for unit in units {
+            if !bucket.isEmpty, bucket.count + unit.count + 2 > limit {
+                buckets.append(bucket)
+                bucket = ""
+            }
+            bucket += bucket.isEmpty ? unit : "\n\n" + unit
+        }
+        if !bucket.isEmpty { buckets.append(bucket) }
+        guard buckets.count > 1 else { return [Piece(title: title, text: text)] }
+
+        return buckets.enumerated().map { offset, part in
+            Piece(title: "\(title)（\(offset + 1)/\(buckets.count)）", text: part)
+        }
+    }
+
+    private static func isHTML(mediaType: String, href: String) -> Bool {
+        if mediaType.contains("html") { return true }
+        let lower = href.lowercased()
+        return lower.hasSuffix(".xhtml") || lower.hasSuffix(".html") || lower.hasSuffix(".htm")
+    }
+
+    private static func allFiles(in folder: URL) -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: folder,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        var files: [URL] = []
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(forKeys: [.isRegularFileKey])
+            if values?.isRegularFile == true { files.append(url) }
+        }
+        return files
+    }
+
+    /// opf 里写的路径可能大小写不对、带百分号、或指到解压目录外面，逐级兜底。
+    private static func resolveResource(folder: URL, opfDir: URL, href: String) -> URL? {
+        let clean = href.removingPercentEncoding ?? href
+        let candidates = [
+            opfDir.appendingPathComponent(href),
+            opfDir.appendingPathComponent(clean),
+            folder.appendingPathComponent(clean)
+        ]
+        for url in candidates where FileManager.default.fileExists(atPath: url.path) {
+            return url
+        }
+        let target = normalizePath(clean).lowercased()
+        for url in allFiles(in: folder) {
+            var relative = url.path
+            if relative.hasPrefix(folder.path + "/") {
+                relative = String(relative.dropFirst(folder.path.count + 1))
+            }
+            if relative.lowercased() == target { return url }
+        }
+        return nil
+    }
+
+    private static func scanHTMLFiles(in folder: URL) -> [URL] {
+        allFiles(in: folder)
+            .filter { url in
+                let lower = url.lastPathComponent.lowercased()
+                return lower.hasSuffix(".xhtml") || lower.hasSuffix(".html") || lower.hasSuffix(".htm")
+            }
+            .filter { url in
+                let path = url.path.lowercased()
+                if path.contains("/meta-inf/") { return false }
+                let name = url.lastPathComponent.lowercased()
+                if name.hasPrefix("nav") || name.hasPrefix("toc") || name.contains("cover") { return false }
+                return true
+            }
+            .sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
     }
 
     /// 正文开头往往重复一遍章节名，去掉，别让读者看到"第六章"两遍。
@@ -401,9 +571,45 @@ enum EPUBParser {
         return parts.joined(separator: "/")
     }
 
+    private static func splitPlainText(_ raw: String, fallbackTitle: String) -> [Piece] {
+        let lines = raw.components(separatedBy: .newlines)
+        var pieces: [Piece] = []
+        var currentTitle = cleanTitle(fallbackTitle)
+        var buffer: [String] = []
+
+        func flush() {
+            let text = buffer.joined(separator: "\n\n")
+            if !text.isEmpty {
+                pieces.append(Piece(title: currentTitle.isEmpty ? "正文" : currentTitle, text: text))
+            }
+            buffer = []
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if isChapterHeading(trimmed) {
+                flush()
+                currentTitle = trimmed
+                continue
+            }
+            if !trimmed.isEmpty { buffer.append(trimmed) }
+        }
+        flush()
+        return pieces
+    }
+
+    private static func isChapterHeading(_ line: String) -> Bool {
+        guard !line.isEmpty, line.count <= 40 else { return false }
+        let pattern = "^(第[0-9零一二三四五六七八九十百千万两〇○]+[章节回卷篇]|Chapter\\s*[0-9]+|序章|序言|楔子|引子|尾声|后记|番外)"
+        return line.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
     private static func readString(_ url: URL) -> String? {
         guard let data = try? Data(contentsOf: url) else { return nil }
         if let text = String(data: data, encoding: .utf8) { return text }
+        // 中文 txt 常是 GB18030，isoLatin1 兜底会整篇乱码。
+        let gb18030 = String.Encoding(rawValue: 0x80000632)
+        if let text = String(data: data, encoding: gb18030) { return text }
         if let text = String(data: data, encoding: .utf16) { return text }
         return String(data: data, encoding: .isoLatin1)
     }

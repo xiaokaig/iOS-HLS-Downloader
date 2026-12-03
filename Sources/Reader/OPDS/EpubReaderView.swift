@@ -1,12 +1,13 @@
 import SwiftUI
 import UIKit
 
-/// 横向整页翻页的正文容器：一个 NSLayoutManager 分好的页，交给 UICollectionView 一页一格。
+/// 横向整页翻页的正文容器：一章排好的页，交给 UICollectionView 一页一格。
 /// 翻页只改 contentOffset，天然左右滑动 + 点击翻页，不再上下滚。
 struct PagedTextSurface: UIViewRepresentable {
-    let pager: EPUBPager
+    let pager: ChapterPager
     @Binding var pageIndex: Int
     var onTap: (CGFloat, CGFloat) -> Void
+    var onOverflow: (Int) -> Void
 
     func makeUIView(context: Context) -> UICollectionView {
         let layout = UICollectionViewFlowLayout()
@@ -38,12 +39,14 @@ struct PagedTextSurface: UIViewRepresentable {
         context.coordinator.pager = pager
         context.coordinator.pageIndex = pageIndex
         context.coordinator.onTap = onTap
+        context.coordinator.onOverflow = onOverflow
         return view
     }
 
     func updateUIView(_ view: UICollectionView, context: Context) {
         let coordinator = context.coordinator
         coordinator.onTap = onTap
+        coordinator.onOverflow = onOverflow
 
         if coordinator.pager !== pager {
             coordinator.pager = pager
@@ -53,6 +56,7 @@ struct PagedTextSurface: UIViewRepresentable {
                 layout.invalidateLayout()
             }
             view.reloadData()
+            view.layoutIfNeeded()
             view.setContentOffset(.zero, animated: false)
             coordinator.scroll(to: pageIndex, animated: false)
         } else if coordinator.pageIndex != pageIndex {
@@ -61,21 +65,24 @@ struct PagedTextSurface: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(pageIndex: _pageIndex, onTap: onTap)
+        Coordinator(pageIndex: _pageIndex, onTap: onTap, onOverflow: onOverflow)
     }
 
     final class Coordinator: NSObject, UICollectionViewDataSource, UICollectionViewDelegate {
-        var pager: EPUBPager?
+        var pager: ChapterPager?
         var pageIndex: Int
         var onTap: (CGFloat, CGFloat) -> Void
+        var onOverflow: (Int) -> Void
         weak var view: UICollectionView?
 
+        private var ignoreSyncUntil: TimeInterval = 0
         private let binding: Binding<Int>
 
-        init(pageIndex: Binding<Int>, onTap: @escaping (CGFloat, CGFloat) -> Void) {
+        init(pageIndex: Binding<Int>, onTap: @escaping (CGFloat, CGFloat) -> Void, onOverflow: @escaping (Int) -> Void) {
             self.binding = pageIndex
             self.pageIndex = pageIndex.wrappedValue
             self.onTap = onTap
+            self.onOverflow = onOverflow
         }
 
         func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
@@ -106,7 +113,22 @@ struct PagedTextSurface: UIViewRepresentable {
             syncPage(scrollView)
         }
 
+        /// 已经在章首/章末还继续拖，就翻章。松手时判定，回弹前就给出去。
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            guard let pager, pager.pageSize.width > 1 else { return }
+            let maxX = max(scrollView.contentSize.width - scrollView.bounds.width, 0)
+            if scrollView.contentOffset.x > maxX + 40 {
+                ignoreSyncUntil = CACurrentMediaTime() + 0.4
+                onOverflow(1)
+            } else if scrollView.contentOffset.x < -40 {
+                ignoreSyncUntil = CACurrentMediaTime() + 0.4
+                onOverflow(-1)
+            }
+        }
+
         private func syncPage(_ scrollView: UIScrollView) {
+            // 越界翻章回弹时不要再把页码写回去，否则新章会被旧页号覆盖。
+            if CACurrentMediaTime() < ignoreSyncUntil { return }
             guard let pager, pager.pageSize.width > 1 else { return }
             let raw = Int(round(scrollView.contentOffset.x / pager.pageSize.width))
             let clamped = min(max(raw, 0), max(pager.pageCount - 1, 0))
@@ -189,8 +211,9 @@ final class ReaderPageView: UIView {
     }
 }
 
-/// 本地 epub 阅读器：真正的左右整页翻页（TextKit 预分页 + 横向 collection）、
-/// 真实目录跳转、沉浸工具栏、跟随系统的夜间底色。
+/// 本地 epub 阅读器。
+/// 分页按「章」做：打开时只排第一章（几十毫秒），翻到章末再排下一章，
+/// 所以 1000+ 章的书也能秒开，不会出现「整本排完才能看」。
 struct EpubReaderView: View {
     let book: LocalEPUBBook
 
@@ -199,7 +222,8 @@ struct EpubReaderView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var chapters: [EPUBChapter] = []
-    @State private var pager: EPUBPager?
+    @State private var chapterIndex = 0
+    @State private var pager: ChapterPager?
     @State private var page = 0
     @State private var pageSize: CGSize = .zero
     @State private var loading = true
@@ -237,6 +261,12 @@ struct EpubReaderView: View {
         "\(Int(pageSize.width))x\(Int(pageSize.height))-\(Int(fontSize))-\(isDark ? 1 : 0)"
     }
 
+    private var currentChapterTitle: String {
+        guard chapterIndex >= 0, chapterIndex < chapters.count else { return book.title }
+        let title = chapters[chapterIndex].title
+        return title.isEmpty ? book.title : title
+    }
+
     var body: some View {
         ZStack {
             background.ignoresSafeArea()
@@ -245,7 +275,12 @@ struct EpubReaderView: View {
                 let size = pageGeometry(geo)
                 ZStack {
                     if let pager {
-                        PagedTextSurface(pager: pager, pageIndex: $page, onTap: handleTap)
+                        PagedTextSurface(
+                            pager: pager,
+                            pageIndex: $page,
+                            onTap: handleTap,
+                            onOverflow: { direction in turn(direction) }
+                        )
                             .frame(width: size.width, height: size.height)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -256,10 +291,10 @@ struct EpubReaderView: View {
                 }
             }
 
-            if loading || typesetting {
+            if loading {
                 VStack(spacing: 12) {
                     ProgressView().tint(foreground)
-                    Text(loading ? "正在解析 \(book.title)" : "正在排版…")
+                    Text("正在解析 \(book.title)")
                         .font(.system(size: 12))
                         .foregroundStyle(foreground.opacity(0.6))
                 }
@@ -272,6 +307,10 @@ struct EpubReaderView: View {
                         .padding(.horizontal, 32)
                 }
                 .foregroundStyle(foreground.opacity(0.6))
+            } else if pager == nil, !chapters.isEmpty, !typesetting {
+                Text("这一章没有正文")
+                    .font(.system(size: 12))
+                    .foregroundStyle(foreground.opacity(0.5))
             }
 
             if controlsVisible && !loading {
@@ -280,7 +319,8 @@ struct EpubReaderView: View {
         }
         .statusBarHidden(!controlsVisible)
         .onChange(of: layoutSignature) { _ in
-            Task { await typeset() }
+            guard !chapters.isEmpty else { return }
+            Task { await typeset(target: chapterIndex, keepPage: true) }
         }
         .sheet(isPresented: $showTOC) { tocSheet }
         .sheet(isPresented: $showFontPanel) { fontSheet }
@@ -303,7 +343,7 @@ struct EpubReaderView: View {
             HStack(spacing: 10) {
                 iconButton("xmark") { dismiss() }
 
-                Text(headerTitle)
+                Text(currentChapterTitle)
                     .font(.system(size: 11.5))
                     .foregroundStyle(foreground.opacity(0.55))
                     .lineLimit(1)
@@ -319,12 +359,6 @@ struct EpubReaderView: View {
 
             bottomStatus
         }
-    }
-
-    private var headerTitle: String {
-        guard let pager, pager.pageCount > 0 else { return book.title }
-        let title = pager.chapterTitle(at: page)
-        return title.isEmpty ? book.title : title
     }
 
     private var bottomStatus: some View {
@@ -343,7 +377,7 @@ struct EpubReaderView: View {
             .frame(height: 8)
 
             HStack {
-                Text("\(page + 1) / \(max(pager?.pageCount ?? 0, 1))")
+                Text(progressLabel)
                     .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                 Spacer()
                 Text(percentText)
@@ -356,9 +390,18 @@ struct EpubReaderView: View {
         .padding(.top, 10)
     }
 
+    private var progressLabel: String {
+        let chapterTotal = max(chapters.count, 1)
+        let pageTotal = max(pager?.pageCount ?? 0, 1)
+        return "第 \(min(chapterIndex + 1, chapterTotal))/\(chapterTotal) 章 · \(page + 1)/\(pageTotal) 页"
+    }
+
     private var progress: CGFloat {
-        guard let pager, pager.pageCount > 0 else { return 0 }
-        return CGFloat(page + 1) / CGFloat(pager.pageCount)
+        guard !chapters.isEmpty else { return 0 }
+        let pageTotal = CGFloat(max(pager?.pageCount ?? 0, 1))
+        let within = CGFloat(page + 1) / pageTotal
+        let value = (CGFloat(chapterIndex) + within) / CGFloat(chapters.count)
+        return min(max(value, 0), 1)
     }
 
     private var percentText: String {
@@ -395,7 +438,7 @@ struct EpubReaderView: View {
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
                                 Spacer(minLength: 8)
-                                if let pager, pager.chapterIndex(forPage: page) == offset {
+                                if chapterIndex == offset {
                                     Image(systemName: "checkmark")
                                         .font(.system(size: 11, weight: .semibold))
                                         .foregroundStyle(ReaderTheme.accent)
@@ -481,7 +524,7 @@ struct EpubReaderView: View {
                 }
                 .padding(.top, 14)
 
-                Text("左右轻点翻页，也可以直接横滑；点中间呼出或收起工具栏。")
+                Text("左右轻点翻页，也可以直接横滑；翻到章末自动进下一章；点中间呼出或收起工具栏。")
                     .font(.system(size: 11))
                     .foregroundStyle(ReaderTheme.faint)
                     .lineSpacing(4)
@@ -535,20 +578,47 @@ struct EpubReaderView: View {
     private func turn(_ delta: Int) {
         guard let pager else { return }
         let target = page + delta
-        guard target >= 0, target < pager.pageCount else {
-            withAnimation(.easeInOut(duration: 0.18)) { controlsVisible = true }
+
+        if target < 0 {
+            if chapterIndex > 0 {
+                openChapter(chapterIndex - 1, toLastPage: true)
+            } else {
+                flashControls()
+            }
             return
         }
+
+        if target >= pager.pageCount {
+            if chapterIndex + 1 < chapters.count {
+                openChapter(chapterIndex + 1, toLastPage: false)
+            } else {
+                flashControls()
+            }
+            return
+        }
+
         withAnimation(.easeInOut(duration: 0.22)) { page = target }
         if controlsVisible {
             withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = false }
         }
     }
 
+    private func openChapter(_ index: Int, toLastPage: Bool) {
+        guard index >= 0, index < chapters.count else { return }
+        chapterIndex = index
+        page = 0
+        pager = nil
+        Task { await typeset(target: index, keepPage: false, toLastPage: toLastPage) }
+    }
+
     private func jump(toChapter offset: Int) {
-        guard let pager, offset >= 0, offset < chapters.count else { return }
-        page = pager.pageIndex(forChapter: offset)
+        guard offset >= 0, offset < chapters.count else { return }
         showTOC = false
+        openChapter(offset, toLastPage: false)
+    }
+
+    private func flashControls() {
+        withAnimation(.easeInOut(duration: 0.18)) { controlsVisible = true }
     }
 
     // MARK: 加载与排版
@@ -568,39 +638,53 @@ struct EpubReaderView: View {
         case .success(let parsed):
             chapters = parsed.chapters
             loading = false
-            await typeset()
+            await typeset(target: 0, keepPage: false)
         case .failure(let err):
             error = err.localizedDescription
             loading = false
         }
         AppDiagnostics.shared.log(
             "OPDS",
-            "打开 \(book.title) 章数\(chapters.count) 页数\(pager?.pageCount ?? 0) 错误\(error ?? "无")"
+            "打开 \(book.title) 章数\(chapters.count) 当前章页数\(pager?.pageCount ?? 0) 错误\(error ?? "无")"
         )
     }
 
+    /// 只排目标这一章：几十毫秒，翻到章末再排下一章。
     @MainActor
-    private func typeset() async {
+    private func typeset(target: Int?, keepPage: Bool, toLastPage: Bool = false) async {
         guard !chapters.isEmpty, pageSize.width > 100, pageSize.height > 100 else { return }
+        let index = min(max(target ?? chapterIndex, 0), chapters.count - 1)
         typesetSeq += 1
         let seq = typesetSeq
-        let snapshot = chapters
+        let chapter = chapters[index]
         let size = pageSize
         let pointSize = CGFloat(fontSize)
-        let dark = isDark
-        let color = UIColor(hex: dark ? 0xE8E3D8 : 0x191712)
-        let anchorChapter = pager.map { $0.chapterIndex(forPage: page) } ?? 0
+        let color = UIColor(hex: isDark ? 0xE8E3D8 : 0x191712)
+        let previousPage = page
 
         typesetting = true
-        let built = await Task.detached(priority: .userInitiated) { () -> EPUBPager in
-            let instance = EPUBPager()
-            instance.build(chapters: snapshot, fontSize: pointSize, pageSize: size, textColor: color)
+        let built = await Task.detached(priority: .userInitiated) { () -> ChapterPager in
+            let instance = ChapterPager()
+            instance.build(
+                title: chapter.title,
+                text: chapter.text,
+                fontSize: pointSize,
+                pageSize: size,
+                textColor: color
+            )
             return instance
         }.value
 
         guard seq == typesetSeq else { return }
+        chapterIndex = index
         pager = built
-        page = built.pageIndex(forChapter: anchorChapter)
+        if toLastPage {
+            page = max(built.pageCount - 1, 0)
+        } else if keepPage {
+            page = min(previousPage, max(built.pageCount - 1, 0))
+        } else {
+            page = 0
+        }
         typesetting = false
     }
 }
