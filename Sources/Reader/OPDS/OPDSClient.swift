@@ -126,7 +126,7 @@ enum OPDSClient {
                         if cover.isEmpty { cover = absolute(href, base: base) }
                     } else if rel == "http://vaemendis.net/opds-pse/stream" {
                         pageStream = absolute(href, base: base)
-                        pageCount = Int(attr(link, "p5:count")) ?? Int(attr(link, "count")) ?? 0
+                        pageCount = pageCountOf(link)
                     }
                 }
             }
@@ -134,6 +134,11 @@ enum OPDSClient {
                 format = download.lowercased().hasSuffix(".pdf") ? "application/pdf" : "application/epub+zip"
             }
 
+            if index < 2 {
+                let rels = ((try? node.select("link").array()) ?? []).map { attr($0, "rel") }
+                let detail = "条目[\(index)] rel=\(rels.joined(separator: ",")) pse=\(pageStream.isEmpty ? "无" : "有") 页数=\(pageCount)"
+                Task { @MainActor in AppDiagnostics.shared.log("OPDS", detail) }
+            }
             let id = rawID.isEmpty ? "\(base.absoluteString)#\(index)" : rawID
             entries.append(OPDSEntry(
                 id: id,
@@ -159,6 +164,15 @@ enum OPDSClient {
         while base.hasSuffix("/") { base.removeLast() }
         let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? keyword
         return "\(base)/series?query=\(encoded)"
+    }
+
+    /// PSE 的页数属性前缀各家不一样（p5:count / count / opds-pse:count），挨个试。
+    private static func pageCountOf(_ link: Element) -> Int {
+        for name in ["p5:count", "count", "opds-pse:count", "opdsPse:count", "pse:count"] {
+            let raw = attr(link, name)
+            if let value = Int(raw.trimmingCharacters(in: .whitespaces)), value > 0 { return value }
+        }
+        return 0
     }
 
     private static func describe(_ url: URL) -> String {

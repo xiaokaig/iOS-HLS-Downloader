@@ -42,6 +42,11 @@ final class OPDSLibraryStore: ObservableObject {
 
         var request = URLRequest(url: url, timeoutInterval: 120)
         request.setValue("iOS-HLS-Downloader OPDS", forHTTPHeaderField: "User-Agent")
+        // Komga 这类书库的下载链接也要认证，不然直接 403。
+        if let username = entry.username, !username.isEmpty {
+            let token = Data("\(username):\(entry.password ?? "")".utf8).base64EncodedString()
+            request.setValue("Basic \(token)", forHTTPHeaderField: "Authorization")
+        }
         let (tempURL, response) = try await URLSession.shared.download(for: request)
         guard let http = response as? HTTPURLResponse else { throw OPDSError.parse("没有响应") }
         guard (200..<300).contains(http.statusCode) else { throw OPDSError.http(http.statusCode) }

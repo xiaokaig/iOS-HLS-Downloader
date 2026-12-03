@@ -370,6 +370,9 @@ struct OPDSBookPage: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                } else if entry.format.lowercased().contains("zip") {
+                    Text("这本是压缩包（cbz），暂时不支持在线阅读。")
+                        .font(.caption).foregroundStyle(.secondary)
                 } else if entry.canDownload {
                     Button {
                         Task { await download() }
