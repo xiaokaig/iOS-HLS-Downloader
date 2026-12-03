@@ -10,9 +10,23 @@ struct BookSourceService {
         guard !source.searchUrl.isEmpty else { throw BookSourceError.emptyRule("searchUrl") }
         guard !source.ruleSearch.bookList.isEmpty else { throw BookSourceError.emptyRule("ruleSearch.bookList") }
         let request = try searchRequest(keyword: keyword, source: source, page: page)
-        let (html, finalURL) = try await ReaderNetwork.fetch(request, referer: URL(string: source.url))
-        let containers = try BookRuleEngine.nodes(source.ruleSearch.bookList, html: html)
-        let pageURL = finalURL
+        let response = try await ReaderNetwork.fetch(request, referer: URL(string: source.url))
+        var html = response.html
+        var pageURL = response.finalURL
+        var containers = try BookRuleEngine.nodes(source.ruleSearch.bookList, html: html)
+
+        // 移动 UA 拿到的是手机版页面，选择器是按桌面版写的就一条都选不到。
+        // 源自己没指定 UA 时，换桌面 UA 再来一次。
+        if containers.isEmpty, !source.header.keys.contains(where: { $0.lowercased() == "user-agent" }) {
+            if let retry = try? searchRequest(keyword: keyword, source: source, page: page, desktopUA: true),
+               let retried = try? await ReaderNetwork.fetch(retry, referer: URL(string: source.url)),
+               let retryContainers = try? BookRuleEngine.nodes(source.ruleSearch.bookList, html: retried.html),
+               !retryContainers.isEmpty {
+                containers = retryContainers
+                html = retried.html
+                pageURL = retried.finalURL
+            }
+        }
         return containers.compactMap { node in
             let name = BookRuleEngine.first(source.ruleSearch.name, node: node, baseURL: pageURL)
             let rawURL = BookRuleEngine.first(source.ruleSearch.bookUrl, node: node, baseURL: pageURL)
@@ -45,7 +59,7 @@ struct BookSourceService {
     /// 书源地址后面可以跟一段 JSON 选项，最常见的写法是
     /// `https://x/search,{"method":"POST","body":"key={{key}}"}`，不解析这段就只能发 GET，
     /// 大量站在搜索上是 POST，会全部搜不到。
-    private static func searchRequest(keyword: String, source: BookSource, page: Int) throws -> URLRequest {
+    private static func searchRequest(keyword: String, source: BookSource, page: Int, desktopUA: Bool = false) throws -> URLRequest {
         let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
         var path = source.searchUrl
         var options: [String: Any] = [:]
@@ -79,7 +93,15 @@ struct BookSourceService {
         if path.hasPrefix("/") {
             path = source.url.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + path
         }
-        guard let url = URLSanitizer.make(path) else { throw BookSourceError.invalidURL }
+        let lowered = path.lowercased()
+        if lowered.hasPrefix("@js:") || lowered.hasPrefix("data:") || lowered == "-" || lowered.isEmpty {
+            throw BookSourceError.network("JS 脚本书源，暂不支持")
+        }
+        guard let url = URLSanitizer.make(path),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            throw BookSourceError.invalidURL
+        }
 
         var request = URLRequest(url: url)
         let method = ((options["method"] as? String) ?? "GET").uppercased()
@@ -99,6 +121,9 @@ struct BookSourceService {
         }
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
+        }
+        if desktopUA, request.value(forHTTPHeaderField: "User-Agent") == nil {
+            request.setValue(ReaderNetwork.desktopUserAgent, forHTTPHeaderField: "User-Agent")
         }
         return request
     }

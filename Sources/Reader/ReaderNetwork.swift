@@ -39,6 +39,8 @@ enum URLSanitizer {
 
 enum ReaderNetwork {
     static let defaultUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+    /// 不少书源的选择器是照桌面版页面写的，移动 UA 返回的结构完全不同，空结果时用它重试一次。
+    static let desktopUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
 
     static func fetch(_ url: URL, headers: [String: String], referer: URL? = nil, timeout: TimeInterval = 15) async throws -> (html: String, finalURL: URL) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
@@ -49,8 +51,25 @@ enum ReaderNetwork {
     }
 
     /// 直接发一条构造好的请求：书源里的搜索 POST、带 body 的规则都走这里。
+    ///
+    /// 书源里一大半站点写死 http://，在 iOS 上会直接撞 ATS。实测这些站大多同时支持 https，
+    /// 所以先把 http 换成 https 试一次，失败（证书错、404、403）再回落到原 http。
     static func fetch(_ request: URLRequest, referer: URL? = nil, timeout: TimeInterval = 15) async throws -> (html: String, finalURL: URL) {
-        var request = request
+        if let url = request.url, url.scheme == "http" {
+            let text = url.absoluteString
+            if text.hasPrefix("http://"), let httpsURL = URL(string: "https://" + text.dropFirst("http://".count)) {
+                var probe = request
+                probe.url = httpsURL
+                if let result = try? await perform(probe, referer: referer, timeout: min(timeout, 8)) {
+                    return result
+                }
+            }
+        }
+        return try await perform(request, referer: referer, timeout: timeout)
+    }
+
+    private static func perform(_ original: URLRequest, referer: URL?, timeout: TimeInterval) async throws -> (html: String, finalURL: URL) {
+        var request = original
         request.timeoutInterval = timeout
         request.cachePolicy = .reloadIgnoringLocalCacheData
         if request.value(forHTTPHeaderField: "User-Agent") == nil {
