@@ -332,12 +332,16 @@ struct OPDSBookPage: View {
                             if library.downloadingID == entry.id {
                                 ProgressView().controlSize(.small)
                             }
-                            Text(library.downloadingID == entry.id ? "下载中…" : "下载并阅读")
+                            Text(library.downloadingID == entry.id ? "正在打开…" : "在线阅读")
                         }
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(library.downloadingID == entry.id)
+
+                    Text("点一下就会打开阅读器；第一次要拉完整本（通常 1 MB 上下），之后从本地秒开。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 } else {
                     Text("这本没有可下载的 epub").font(.caption).foregroundStyle(.secondary)
                 }
