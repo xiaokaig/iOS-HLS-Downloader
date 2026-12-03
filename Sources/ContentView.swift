@@ -682,7 +682,7 @@ struct ContentView: View {
         // 两态是同一条栏改高度，不是两个控件切换，动画才能连续。
         .frame(height: browserController.isShowingStartPage ? 56 : 46)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
-        .overlay(Capsule().stroke(Color(uiColor: .separator).opacity(0.2)))
+        .overlay(Capsule().stroke(Color(uiColor: .separator).opacity(0.45)))
         // 动画挂在最外层：胶囊底和描边都在它内部，高度变化时三者一起走，不会边框先跳。
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: browserController.isShowingStartPage)
         .padding(.horizontal, 14).padding(.vertical, 8)
@@ -805,12 +805,51 @@ struct ContentView: View {
     }
     }
 
-    /// 起始页：搜索提示 + 快捷入口网格 + 编辑提示。
+    // MARK: - 起始页配色
+
+    /// 起始页底色。系统的 .systemGroupedBackground 在夜间是纯黑 #000，OLED 上显得太"陷"，
+    /// 这里按设计稿给 #0C0D10；日间仍是分组灰 #F2F2F7。
+    private static let startPageBackground = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.047, green: 0.051, blue: 0.063, alpha: 1)
+            : UIColor(red: 0.949, green: 0.953, blue: 0.961, alpha: 1)
+    }
+
+    /// 快捷入口的图标块：夜间 #16181D，比底色亮一档；日间纯白压在灰底上。
+    private static let shortcutTile = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.086, green: 0.094, blue: 0.114, alpha: 1)
+            : .white
+    }
+
+    /// 起始页：快捷入口网格。
+    private func activateHomeShortcut(_ shortcut: BrowserShortcut) {
+        if isEditingHomeShortcuts {
+            editingHomeShortcut = shortcut
+            return
+        }
+        if shortcut.isTVBox {
+            showingTVBox = true
+        } else if shortcut.isReader == true {
+            showingReader = true
+        } else if shortcut.url == "app://downloads" {
+            showingDownloads = true
+        } else if shortcut.url == "app://files" {
+            showingFiles = true
+        } else if shortcut.url == "app://bookmarks" {
+            showingBookmarks = true
+        } else if let url = URL(string: shortcut.url) {
+            browserAddress = url.absoluteString
+            // 和地址栏提交走同一条路：空标签页先亮占位，别一点就白屏。
+            openAddress(url)
+        }
+    }
+
     private var browserStartPage: some View {
         ScrollView {
             VStack(spacing: 22) {
                 HStack {
-                    Text("快捷入口").font(.headline)
+                    Text("快捷入口").font(.system(size: 16, weight: .semibold))
                     Spacer()
                     // 入口是长按图标，这里不再常驻一个「编辑」按钮；
                     // 编辑态才留一个明确的出口，否则用户只能靠猜怎么退出。
@@ -822,49 +861,36 @@ struct ContentView: View {
                 }
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 28), count: 4), spacing: 24) {
                     ForEach(homeShortcuts) { shortcut in
-                        Button {
-                            if isEditingHomeShortcuts {
-                                editingHomeShortcut = shortcut
-                            } else if shortcut.isTVBox {
-                                showingTVBox = true
-                            } else if shortcut.isReader == true {
-                                showingReader = true
-                            } else if shortcut.url == "app://downloads" {
-                                showingDownloads = true
-                            } else if shortcut.url == "app://files" {
-                                showingFiles = true
-                            } else if shortcut.url == "app://bookmarks" {
-                                showingBookmarks = true
-                            } else if let url = URL(string: shortcut.url) {
-                                browserAddress = url.absoluteString
-                                // 和地址栏提交走同一条路：空标签页先亮占位，别一点就白屏。
-                                openAddress(url)
-                            }
-                        } label: {
-                            VStack(spacing: 7) {
-                                Image(systemName: shortcut.icon)
-                                    .font(.system(size: 25))
-                                    .foregroundStyle(.primary)
-                                    // 图标块铺满整列，列宽就是格子：原来图标 54 而列宽 78，
-                                    // 两侧各空 17 看着像浮在留白里。
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 62)
-                                    .background(Color(uiColor: .secondarySystemGroupedBackground),
-                                                in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                                Text(shortcut.title)
-                                    .font(.system(size: 11.5))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity)
+                        VStack(spacing: 7) {
+                            Image(systemName: shortcut.icon)
+                                .font(.system(size: 25))
+                                .foregroundStyle(.primary)
+                                // 图标块铺满整列，列宽就是格子：原来图标 54 而列宽 78，
+                                // 两侧各空 17 看着像浮在留白里。
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 62)
+                                .background(Color(uiColor: Self.shortcutTile),
+                                            in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                    .strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5))
+                            Text(shortcut.title)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
-                        .buttonStyle(.plain)
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                        // 原来外面套的是 Button：Button 自带按压手势会吞掉长按，
+                        // onLongPressGesture 挂在 Button 上基本不会触发。这里换成普通视图，
+                        // 轻点走原动作、按住 0.45s 进编辑。
+                        .onTapGesture { activateHomeShortcut(shortcut) }
                         .onLongPressGesture(minimumDuration: 0.45) {
                             guard !isEditingHomeShortcuts else { return }
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             withAnimation(.easeInOut(duration: 0.2)) { isEditingHomeShortcuts = true }
                         }
-                        .draggable(shortcut.id.uuidString)
+                        // 拖拽只在编辑态注册，否则它自己的长按会和上面抢手势。
+                        .draggableWhen(isEditingHomeShortcuts, shortcut.id.uuidString)
                         .dropDestination(for: String.self) { values, _ in
                             guard isEditingHomeShortcuts, let raw = values.first,
                                   let sourceID = UUID(uuidString: raw) else { return false }
@@ -882,8 +908,10 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 62)
-                                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                    .background(Color(uiColor: Self.shortcutTile),
                                                 in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5))
                                 Text("添加")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
@@ -901,8 +929,10 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 62)
-                                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                    .background(Color(uiColor: Self.shortcutTile),
                                                 in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .strokeBorder(Color(uiColor: .separator).opacity(0.45), lineWidth: 0.5))
                                 Text("添加")
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
@@ -927,7 +957,8 @@ struct ContentView: View {
                 withAnimation(.easeInOut(duration: 0.2)) { isEditingHomeShortcuts = false }
             }
         }
-        .background(Color(uiColor: .systemBackground))
+        // 两套底色都由 startPageBackground 给：夜间不再是纯黑，日间是分组灰。
+        .background(Color(uiColor: Self.startPageBackground))
     }
 
     private var browserBottomBar: some View {
@@ -4282,6 +4313,18 @@ private struct ColdStartDot: View {
                           : .easeOut(duration: 1.6).repeatForever(autoreverses: false)) {
                 animating = true
             }
+        }
+    }
+}
+
+private extension View {
+    /// 只在需要时注册拖拽，避免拖拽自身的长按识别和业务长按抢手势。
+    @ViewBuilder
+    func draggableWhen<T: Transferable>(_ enabled: Bool, _ payload: T) -> some View {
+        if enabled {
+            draggable(payload)
+        } else {
+            self
         }
     }
 }
