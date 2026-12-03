@@ -228,8 +228,8 @@ struct ComicReaderView: View {
     }
 
     private func authToken() -> String? {
-        guard let username, !username.isEmpty else { return nil }
-        return Data("\(username):\(password ?? "")".utf8).base64EncodedString()
+        guard let username = entry.username, !username.isEmpty else { return nil }
+        return Data("\(username):\(entry.password ?? "")".utf8).base64EncodedString()
     }
 
     // MARK: 横竖屏
