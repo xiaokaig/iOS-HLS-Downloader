@@ -85,6 +85,16 @@ struct ReaderHomeView: View {
                         Text("还没有书源。点右上角的书源按钮，粘贴阅读 3.0 的书源 JSON 或订阅地址。")
                     }
                 }
+
+                Section {
+                    NavigationLink {
+                        OPDSBrowserView()
+                    } label: {
+                        Label("在线书库（Kavita / OPDS）", systemImage: "globe")
+                    }
+                } footer: {
+                    Text("接自己那台 Kavita，两万多本 epub，可搜索、下载后离线读。")
+                }
             }
             .navigationTitle("阅读")
             .toolbar {
