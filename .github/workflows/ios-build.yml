@@ -207,6 +207,7 @@ jobs:
           security cms -D -i "$APP/embedded.mobileprovision" > "$RUNNER_TEMP/ipa-check/embedded-profile.plist"
           /usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "$RUNNER_TEMP/ipa-check/embedded-profile.plist" | grep -qx "$TEAM_ID"
           /usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$RUNNER_TEMP/ipa-check/embedded-profile.plist" | grep -qx "$TEAM_ID.$APP_BUNDLE_ID"
+          echo "== ATS =="; /usr/libexec/PlistBuddy -c 'Print :NSAppTransportSecurity' "$APP/Info.plist" || echo "ATS 段缺失"
           echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_ENV"
           echo "IPA_PATH=$IPA_PATH" >> "$GITHUB_OUTPUT"
 

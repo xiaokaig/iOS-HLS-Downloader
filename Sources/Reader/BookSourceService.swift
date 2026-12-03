@@ -17,7 +17,7 @@ struct BookSourceService {
             let name = BookRuleEngine.first(source.ruleSearch.name, node: node, baseURL: pageURL)
             let rawURL = BookRuleEngine.first(source.ruleSearch.bookUrl, node: node, baseURL: pageURL)
             let bookURL = absolute(rawURL, base: pageURL)
-            guard !name.isEmpty, !bookURL.isEmpty, URL(string: bookURL) != nil else { return nil }
+            guard !name.isEmpty, !bookURL.isEmpty, URLSanitizer.make(bookURL) != nil else { return nil }
             return BookCandidate(
                 name: name,
                 author: BookRuleEngine.first(source.ruleSearch.author, node: node, baseURL: pageURL),
@@ -37,7 +37,7 @@ struct BookSourceService {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         if trimmed.hasPrefix("//") { return "https:" + trimmed }
-        if let url = URL(string: trimmed), url.scheme != nil { return trimmed }
+        if let url = URLSanitizer.make(trimmed), url.scheme != nil { return trimmed }
         guard let base else { return trimmed }
         return URL(string: trimmed, relativeTo: base)?.absoluteURL.absoluteString ?? trimmed
     }
@@ -79,7 +79,7 @@ struct BookSourceService {
         if path.hasPrefix("/") {
             path = source.url.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + path
         }
-        guard let url = URL(string: path) else { throw BookSourceError.invalidURL }
+        guard let url = URLSanitizer.make(path) else { throw BookSourceError.invalidURL }
 
         var request = URLRequest(url: url)
         let method = ((options["method"] as? String) ?? "GET").uppercased()
@@ -106,7 +106,7 @@ struct BookSourceService {
     // MARK: 详情 + 目录
 
     static func detail(candidate: BookCandidate, source: BookSource) async throws -> BookDetail {
-        guard let bookURL = URL(string: candidate.bookURL) else { throw BookSourceError.invalidURL }
+        guard let bookURL = URLSanitizer.make(candidate.bookURL) else { throw BookSourceError.invalidURL }
         let (html, finalURL) = try await ReaderNetwork.fetch(bookURL, headers: source.header, referer: URL(string: source.url))
         let info = source.ruleBookInfo
         let name = BookRuleEngine.first(info.name, html: html, baseURL: finalURL)
@@ -132,7 +132,7 @@ struct BookSourceService {
         var html = fallbackHTML ?? ""
         var baseURL = fallbackURL
         if fallbackHTML == nil || tocURL != fallbackURL?.absoluteString {
-            if let url = URL(string: tocURL) {
+            if let url = URLSanitizer.make(tocURL) {
                 let result = try await ReaderNetwork.fetch(url, headers: source.header, referer: URL(string: source.url))
                 html = result.html
                 baseURL = result.finalURL
@@ -155,7 +155,7 @@ struct BookSourceService {
             let title = BookRuleEngine.first(source.ruleToc.chapterName, node: node, baseURL: baseURL)
             let rawLink = BookRuleEngine.first(source.ruleToc.chapterUrl, node: node, baseURL: baseURL)
             let link = absolute(rawLink, base: baseURL)
-            guard !title.isEmpty, !link.isEmpty, URL(string: link) != nil else { return nil }
+            guard !title.isEmpty, !link.isEmpty, URLSanitizer.make(link) != nil else { return nil }
             return BookChapter(title: title, url: link)
         }
     }
@@ -163,7 +163,7 @@ struct BookSourceService {
     // MARK: 正文
 
     static func content(chapter: BookChapter, source: BookSource) async throws -> [String] {
-        guard let url = URL(string: chapter.url) else { throw BookSourceError.invalidURL }
+        guard let url = URLSanitizer.make(chapter.url) else { throw BookSourceError.invalidURL }
         guard !source.ruleContent.content.isEmpty else { throw BookSourceError.emptyRule("ruleContent.content") }
         let (html, finalURL) = try await ReaderNetwork.fetch(url, headers: source.header, referer: URL(string: source.url))
         let fragment = BookRuleEngine.htmlFragment(source.ruleContent.content, html: html)
