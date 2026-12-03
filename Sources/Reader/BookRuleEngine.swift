@@ -313,11 +313,24 @@ enum BookRuleEngine {
     }
 
     /// Legado 的选择器方言：`class.x` → `.x`，`id.x` → `#x`，`tag.x` → `x`。
+    ///
+    /// `class.a b c` 在 Legado 里表示"同时具备 a、b、c 三个 class"，必须翻成 CSS 的
+    /// 交集写法 `.a.b.c`；照字面当后代选择器用会一条都选不到，这也是大量源"无结果"的原因。
     private static func normalizePrefix(_ raw: String) -> String {
         var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if value.hasPrefix("class.") { value = "." + String(value.dropFirst(6)) }
-        else if value.hasPrefix("id.") { value = "#" + String(value.dropFirst(3)) }
-        else if value.hasPrefix("tag.") { value = String(value.dropFirst(4)) }
+        if value.hasPrefix("class.") {
+            let names = String(value.dropFirst(6))
+                .split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .map(String.init)
+                .filter { !$0.isEmpty }
+            if !names.isEmpty {
+                value = names.map { "." + $0 }.joined()
+            }
+        } else if value.hasPrefix("id.") {
+            value = "#" + String(value.dropFirst(3))
+        } else if value.hasPrefix("tag.") {
+            value = String(value.dropFirst(4))
+        }
         return value
     }
 
