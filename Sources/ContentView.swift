@@ -45,9 +45,14 @@ private struct BrowserShortcut: Identifiable, Codable, Equatable {
     var icon: String
     var url: String
     var isTVBox: Bool
+    /// 内置阅读入口。用可选类型是为了让旧版本存下来的 JSON 还能解码。
+    var isReader: Bool?
+
+    var isBuiltin: Bool { isTVBox || isReader == true }
 
     static let defaults: [BrowserShortcut] = [
         BrowserShortcut(title: "TVBox", icon: "play.tv", url: "", isTVBox: true),
+        BrowserShortcut(title: "阅读", icon: "book", url: "app://reader", isTVBox: false, isReader: true),
         BrowserShortcut(title: "百度", icon: "magnifyingglass", url: "https://www.baidu.com", isTVBox: false),
         BrowserShortcut(title: "必应", icon: "sparkle.magnifyingglass", url: "https://www.bing.com", isTVBox: false),
         BrowserShortcut(title: "GitHub", icon: "chevron.left.forwardslash.chevron.right", url: "https://github.com", isTVBox: false),
@@ -74,7 +79,14 @@ private struct BrowserShortcutEditor: View {
         _title = State(initialValue: shortcut.title)
         _url = State(initialValue: shortcut.url)
         _icon = State(initialValue: shortcut.icon)
-        let initialType = shortcut.isTVBox ? "tvbox" : (shortcut.url.hasPrefix("app://") ? String(shortcut.url.dropFirst(6)) : "web")
+        let initialType: String
+        if shortcut.isTVBox {
+            initialType = "tvbox"
+        } else if shortcut.isReader == true {
+            initialType = "reader"
+        } else {
+            initialType = shortcut.url.hasPrefix("app://") ? String(shortcut.url.dropFirst(6)) : "web"
+        }
         _shortcutType = State(initialValue: initialType)
     }
 
@@ -90,7 +102,7 @@ private struct BrowserShortcutEditor: View {
                                     title = suggestion.title
                                     url = suggestion.url
                                     icon = suggestion.icon
-                                    shortcutType = suggestion.isTVBox ? "tvbox" : (suggestion.url.hasPrefix("app://") ? String(suggestion.url.dropFirst(6)) : "web")
+                                    shortcutType = suggestion.isTVBox ? "tvbox" : (suggestion.isReader == true ? "reader" : (suggestion.url.hasPrefix("app://") ? String(suggestion.url.dropFirst(6)) : "web"))
                                 }
                             }
                         }
@@ -99,13 +111,14 @@ private struct BrowserShortcutEditor: View {
                 Picker("入口类型", selection: $shortcutType) {
                     Text("网页").tag("web")
                     Text("TVBox").tag("tvbox")
+                    Text("阅读").tag("reader")
                     Text("下载管理").tag("downloads")
                     Text("已下载文件").tag("files")
                     Text("书签").tag("bookmarks")
                 }
-                .disabled(shortcut.isTVBox)
-                if shortcut.isTVBox {
-                    Text("TVBox 是内置入口：可以改名，但类型不能改，也不能删除。")
+                .disabled(shortcut.isBuiltin)
+                if shortcut.isBuiltin {
+                    Text("\(shortcut.isTVBox ? "TVBox" : "阅读") 是内置入口：可以改名、可以拖动排序，但类型不能改，也不能删除。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 if shortcutType == "web" {
@@ -135,17 +148,18 @@ private struct BrowserShortcutEditor: View {
                         guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, validURL else { return }
                         var updated = shortcut
                         updated.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let specialIcons = ["downloads": "arrow.down.circle", "files": "folder", "bookmarks": "bookmark"]
+                        let specialIcons = ["downloads": "arrow.down.circle", "files": "folder", "bookmarks": "bookmark", "reader": "book"]
                         updated.icon = shortcutType == "tvbox" ? "play.tv" : (shortcutType == "web" ? (icon.isEmpty ? "globe" : icon) : (specialIcons[shortcutType] ?? "square.grid.2x2"))
                         updated.url = shortcutType == "tvbox" ? "" : (shortcutType == "web" ? normalized : "app://\(shortcutType)")
                         updated.isTVBox = shortcutType == "tvbox"
+                        updated.isReader = shortcutType == "reader"
                         onSave(updated)
                         dismiss()
                     }
                     .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (shortcutType == "web" && url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
                 }
                 ToolbarItem(placement: .bottomBar) {
-                    if !shortcut.isTVBox {
+                    if !shortcut.isBuiltin {
                         Button("删除此入口", role: .destructive) {
                             onDelete(shortcut.id)
                             dismiss()
@@ -259,6 +273,7 @@ struct ContentView: View {
     @State private var isEditingHomeShortcuts = false
     @State private var editingHomeShortcut: BrowserShortcut?
     @State private var showingTVBox = false
+    @State private var showingReader = false
 
     // Browser
     @State private var browserAddress = ""
@@ -518,6 +533,9 @@ struct ContentView: View {
             .navigationDestination(isPresented: $showingTVBox) {
                 TVBoxSourceView(downloadQueue: downloadQueue, onOpenDownloads: { showingDownloads = true }, onOpenFiles: { showingFiles = true })
             }
+            .fullScreenCover(isPresented: $showingReader) {
+                ReaderHomeView()
+            }
             .sheet(item: $editingHomeShortcut) { shortcut in
                 BrowserShortcutEditor(shortcut: shortcut, suggestions: shortcutSuggestions) { updated in
                     var items = homeShortcuts
@@ -528,9 +546,10 @@ struct ContentView: View {
                     }
                     saveHomeShortcuts(items)
                 } onDelete: { id in
-                    // 内置 TVBox 入口不给删：删掉之后 App 里就再没有别的路进去了。
+                    // 内置入口不给删：TVBox 和阅读删掉后 App 里就再没有别的路进去了。
                     let remaining = homeShortcuts.filter { $0.id != id }
-                    guard remaining.contains(where: { $0.isTVBox }) else { return }
+                    guard remaining.contains(where: { $0.isTVBox }),
+                          remaining.contains(where: { $0.isReader == true }) else { return }
                     saveHomeShortcuts(remaining)
                 }
             }
@@ -788,6 +807,8 @@ struct ContentView: View {
                                 editingHomeShortcut = shortcut
                             } else if shortcut.isTVBox {
                                 showingTVBox = true
+                            } else if shortcut.isReader == true {
+                                showingReader = true
                             } else if shortcut.url == "app://downloads" {
                                 showingDownloads = true
                             } else if shortcut.url == "app://files" {
@@ -1921,6 +1942,12 @@ struct ContentView: View {
         // 旧版本允许把 TVBox 格删掉，删完就没有任何入口了；这里补回一格。
         if !items.contains(where: { $0.isTVBox }) {
             items.insert(BrowserShortcut.defaults[0], at: 0)
+        }
+        // 阅读是后加的内置入口：老用户存的列表里没有，补在 TVBox 后面，位置仍然可以自己拖。
+        if !items.contains(where: { $0.isReader == true }) {
+            let readerEntry = BrowserShortcut.defaults.first { $0.isReader == true }!
+            let anchor = items.firstIndex(where: { $0.isTVBox }) ?? -1
+            items.insert(readerEntry, at: min(anchor + 1, items.count))
         }
         return items
     }
