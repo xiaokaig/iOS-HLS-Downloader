@@ -57,11 +57,26 @@ enum OPDSClient {
             let token = Data("\(username):\(password ?? "")".utf8).base64EncodedString()
             request.setValue("Basic \(token)", forHTTPHeaderField: "Authorization")
         }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else { throw OPDSError.parse("没有响应") }
-        guard (200..<300).contains(http.statusCode) else { throw OPDSError.http(http.statusCode) }
+        await log("请求 \(describe(url)) auth=\(username?.isEmpty == false ? "basic" : "无")")
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await URLSession.shared.data(for: request)
+        } catch {
+            await log("请求失败 \(describe(url)) 原因=\(error.localizedDescription)")
+            throw error
+        }
+        guard let http = response as? HTTPURLResponse else {
+            await log("没有 HTTP 响应 \(describe(url))")
+            throw OPDSError.parse("没有响应")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            await log("HTTP \(http.statusCode) \(describe(url)) 字节=\(data.count) 认证=\(http.value(forHTTPHeaderField: "WWW-Authenticate") ?? "无")")
+            throw OPDSError.http(http.statusCode)
+        }
         let xml = String(data: data, encoding: .utf8) ?? String(decoding: data, as: UTF8.self)
-        return parse(xml, base: url)
+        let feed = parse(xml, base: url)
+        await log("解析 \(describe(url)) 状态=\(http.statusCode) 字节=\(data.count) 条目=\(feed.entries.count) 标题=\(feed.title.prefix(20))")
+        return feed
     }
 
     static func parse(_ xml: String, base: URL) -> OPDSFeed {
@@ -144,6 +159,18 @@ enum OPDSClient {
         while base.hasSuffix("/") { base.removeLast() }
         let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? keyword
         return "\(base)/series?query=\(encoded)"
+    }
+
+    private static func describe(_ url: URL) -> String {
+        let host = url.host ?? "?"
+        let parts = url.path.split(separator: "/").prefix(2).map(String.init).joined(separator: "/")
+        return host + "/" + parts
+    }
+
+    private static func log(_ text: String) async {
+        await MainActor.run {
+            AppDiagnostics.shared.log("OPDS", text)
+        }
     }
 
     static func absolute(_ href: String, base: URL) -> String {

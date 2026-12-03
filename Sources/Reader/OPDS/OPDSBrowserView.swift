@@ -64,8 +64,6 @@ struct OPDSCatalogListView: View {
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .navigationDestination(for: OPDSRoute.self) { OPDSFeedPage(route: $0) }
-        .navigationDestination(for: OPDSEntry.self) { OPDSBookPage(entry: $0) }
         .sheet(isPresented: $showingAdd) {
             OPDSCatalogEditor(kind: kind) { name, url, user, password in
                 catalogs.add(name: name, url: url, kind: kind, username: user, password: password)
