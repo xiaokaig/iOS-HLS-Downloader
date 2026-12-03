@@ -678,9 +678,13 @@ struct ContentView: View {
         }
         .font(.system(size: 16))
         .padding(.horizontal, 14)
-        .frame(height: 46)
+        // 起始页这条栏是唯一的输入入口，所以它高一点；进入网页后收回普通地址栏。
+        // 两态是同一条栏改高度，不是两个控件切换，动画才能连续。
+        .frame(height: browserController.isShowingStartPage ? 56 : 46)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
         .overlay(Capsule().stroke(Color(uiColor: .separator).opacity(0.2)))
+        // 动画挂在最外层：胶囊底和描边都在它内部，高度变化时三者一起走，不会边框先跳。
+        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: browserController.isShowingStartPage)
         .padding(.horizontal, 14).padding(.vertical, 8)
     }
 
@@ -804,20 +808,19 @@ struct ContentView: View {
     /// 起始页：搜索提示 + 快捷入口网格 + 编辑提示。
     private var browserStartPage: some View {
         ScrollView {
-            VStack(spacing: 24) {
-                VStack(spacing: 8) {
-                    Image(systemName: "safari").font(.system(size: 44, weight: .light)).foregroundStyle(.blue)
-                    Text("轻装上网").font(.title3.weight(.semibold))
-                    Text("搜索，或输入网址开始浏览").font(.caption).foregroundStyle(.secondary)
-                }
+            VStack(spacing: 22) {
                 HStack {
                     Text("快捷入口").font(.headline)
                     Spacer()
-                    Button(isEditingHomeShortcuts ? "完成" : "编辑") {
-                        isEditingHomeShortcuts.toggle()
-                    }.font(.subheadline.weight(.medium))
+                    // 入口是长按图标，这里不再常驻一个「编辑」按钮；
+                    // 编辑态才留一个明确的出口，否则用户只能靠猜怎么退出。
+                    if isEditingHomeShortcuts {
+                        Button("完成") {
+                            withAnimation(.easeInOut(duration: 0.2)) { isEditingHomeShortcuts = false }
+                        }.font(.subheadline.weight(.medium))
+                    }
                 }
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 14), count: 4), spacing: 20) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 28), count: 4), spacing: 24) {
                     ForEach(homeShortcuts) { shortcut in
                         Button {
                             if isEditingHomeShortcuts {
@@ -838,17 +841,29 @@ struct ContentView: View {
                                 openAddress(url)
                             }
                         } label: {
-                            VStack(spacing: 8) {
+                            VStack(spacing: 7) {
                                 Image(systemName: shortcut.icon)
-                                    .font(.system(size: 21))
+                                    .font(.system(size: 25))
                                     .foregroundStyle(.primary)
-                                    .frame(width: 54, height: 54)
-                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 17))
-                                Text(shortcut.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            }.frame(maxWidth: .infinity)
+                                    // 图标块铺满整列，列宽就是格子：原来图标 54 而列宽 78，
+                                    // 两侧各空 17 看着像浮在留白里。
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 62)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                                in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                Text(shortcut.title)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.plain)
-                        .onLongPressGesture { isEditingHomeShortcuts = true }
+                        .onLongPressGesture(minimumDuration: 0.45) {
+                            guard !isEditingHomeShortcuts else { return }
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.easeInOut(duration: 0.2)) { isEditingHomeShortcuts = true }
+                        }
                         .draggable(shortcut.id.uuidString)
                         .dropDestination(for: String.self) { values, _ in
                             guard isEditingHomeShortcuts, let raw = values.first,
@@ -861,39 +876,56 @@ struct ContentView: View {
                         Button {
                             editingHomeShortcut = BrowserShortcut(title: "", icon: "globe", url: "", isTVBox: false)
                         } label: {
-                            VStack(spacing: 8) {
+                            VStack(spacing: 7) {
                                 Image(systemName: "plus")
-                                    .font(.system(size: 21))
+                                    .font(.system(size: 25))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 54, height: 54)
-                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 17))
-                                Text("添加").font(.caption).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 62)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                                in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                Text("添加")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
                         }.buttonStyle(.plain)
                     }
                     if homeShortcuts.count >= 8 && isEditingHomeShortcuts {
                         Button {
                             editingHomeShortcut = BrowserShortcut(title: "", icon: "globe", url: "", isTVBox: false)
                         } label: {
-                            VStack(spacing: 8) {
+                            VStack(spacing: 7) {
                                 Image(systemName: "plus")
-                                    .font(.system(size: 21))
+                                    .font(.system(size: 25))
                                     .foregroundStyle(.secondary)
-                                    .frame(width: 54, height: 54)
-                                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 17))
-                                Text("添加").font(.caption).foregroundStyle(.secondary)
-                            }.frame(maxWidth: .infinity)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 62)
+                                    .background(Color(uiColor: .secondarySystemGroupedBackground),
+                                                in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                Text("添加")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
                         }.buttonStyle(.plain)
                     }
                 }
                 if isEditingHomeShortcuts {
-                    Text("编辑模式：长按后拖动排序；点击入口修改或删除，也可从已有标签和收藏中添加。")
+                    Text("拖动可排序；点图标修改或删除；点空白处退出。")
                         .font(.caption).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(.horizontal, 20)
-            .padding(.top, 38)
+            .padding(.top, 60)
             .padding(.bottom, 28)
+            // 编辑态点空白退出：入口是长按，出口得留一个不用找的地方。
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard isEditingHomeShortcuts else { return }
+                withAnimation(.easeInOut(duration: 0.2)) { isEditingHomeShortcuts = false }
+            }
         }
         .background(Color(uiColor: .systemBackground))
     }
