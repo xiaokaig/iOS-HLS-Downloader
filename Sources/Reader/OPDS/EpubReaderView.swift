@@ -233,6 +233,8 @@ struct EpubReaderView: View {
     @State private var showTOC = false
     @State private var showFontPanel = false
     @State private var typesetSeq = 0
+    @State private var pagerStore = ChapterPagerStore()
+    @State private var prefetchTask: Task<Void, Never>?
 
     @AppStorage("reader.fontSize") private var fontSize: Double = 19
     @AppStorage("reader.theme") private var themeRaw: Int = 0
@@ -318,7 +320,8 @@ struct EpubReaderView: View {
             }
         }
         .statusBarHidden(!controlsVisible)
-        .onChange(of: layoutSignature) { _ in
+        .onChange(of: layoutSignature) { newValue in
+            pagerStore.updateSignature(newValue)
             guard !chapters.isEmpty else { return }
             Task { await typeset(target: chapterIndex, keepPage: true) }
         }
@@ -605,9 +608,15 @@ struct EpubReaderView: View {
 
     private func openChapter(_ index: Int, toLastPage: Bool) {
         guard index >= 0, index < chapters.count else { return }
-        chapterIndex = index
-        page = 0
-        pager = nil
+        // 预取命中就直接换，翻章没有等待；只有跳很远或第一次才现排。
+        if let cached = pagerStore.pager(for: index) {
+            chapterIndex = index
+            pager = cached
+            page = toLastPage ? max(cached.pageCount - 1, 0) : 0
+            prefetch(around: index)
+            return
+        }
+        // 未命中：让旧章留在屏幕上，新章排好再整体替换，避免中途白屏或闪旧页。
         Task { await typeset(target: index, keepPage: false, toLastPage: toLastPage) }
     }
 
@@ -625,6 +634,7 @@ struct EpubReaderView: View {
 
     @MainActor
     private func load() async {
+        pagerStore.updateSignature(layoutSignature)
         let fileURL = library.localURL(for: book)
         let result = await Task.detached(priority: .userInitiated) { () -> Result<EPUBBook, Error> in
             do {
@@ -649,21 +659,56 @@ struct EpubReaderView: View {
         )
     }
 
-    /// 只排目标这一章：几十毫秒，翻到章末再排下一章。
+    /// 打开一个章节：缓存命中就立刻换上，否则只排这一章，排完顺手预取前后两章。
     @MainActor
     private func typeset(target: Int?, keepPage: Bool, toLastPage: Bool = false) async {
         guard !chapters.isEmpty, pageSize.width > 100, pageSize.height > 100 else { return }
         let index = min(max(target ?? chapterIndex, 0), chapters.count - 1)
+        let previousPage = page
+
+        if let cached = pagerStore.pager(for: index) {
+            typesetting = false
+            apply(cached, index: index, keepPage: keepPage, toLastPage: toLastPage, previousPage: previousPage)
+            prefetch(around: index)
+            return
+        }
+
         typesetSeq += 1
         let seq = typesetSeq
         let chapter = chapters[index]
-        let size = pageSize
-        let pointSize = CGFloat(fontSize)
-        let color = UIColor(hex: isDark ? 0xE8E3D8 : 0x191712)
-        let previousPage = page
+        let signature = layoutSignature
 
         typesetting = true
-        let built = await Task.detached(priority: .userInitiated) { () -> ChapterPager in
+        let built = await buildPager(
+            chapter: chapter,
+            size: pageSize,
+            pointSize: CGFloat(fontSize),
+            color: UIColor(hex: isDark ? 0xE8E3D8 : 0x191712)
+        )
+
+        guard seq == typesetSeq else { return }
+        pagerStore.store(built, for: index, signature: signature)
+        apply(built, index: index, keepPage: keepPage, toLastPage: toLastPage, previousPage: previousPage)
+        typesetting = false
+        prefetch(around: index)
+    }
+
+    @MainActor
+    private func apply(_ built: ChapterPager, index: Int, keepPage: Bool, toLastPage: Bool, previousPage: Int) {
+        chapterIndex = index
+        pager = built
+        if toLastPage {
+            page = max(built.pageCount - 1, 0)
+        } else if keepPage {
+            page = min(previousPage, max(built.pageCount - 1, 0))
+        } else {
+            page = 0
+        }
+    }
+
+    @MainActor
+    private func buildPager(chapter: EPUBChapter, size: CGSize, pointSize: CGFloat, color: UIColor) async -> ChapterPager {
+        await Task.detached(priority: .userInitiated) { () -> ChapterPager in
             let instance = ChapterPager()
             instance.build(
                 title: chapter.title,
@@ -674,17 +719,77 @@ struct EpubReaderView: View {
             )
             return instance
         }.value
+    }
 
-        guard seq == typesetSeq else { return }
-        chapterIndex = index
-        pager = built
-        if toLastPage {
-            page = max(built.pageCount - 1, 0)
-        } else if keepPage {
-            page = min(previousPage, max(built.pageCount - 1, 0))
-        } else {
-            page = 0
+    /// 后台把后一章、后两章、前一章先排好，翻过去时直接取。
+    /// 低优先级串行跑，不抢当前章的排版。
+    private func prefetch(around index: Int) {
+        prefetchTask?.cancel()
+        let targets = [index + 1, index + 2, index - 1]
+            .filter { $0 >= 0 && $0 < chapters.count && pagerStore.pager(for: $0) == nil }
+        guard !targets.isEmpty else { return }
+
+        let store = pagerStore
+        let signature = layoutSignature
+        let snapshot = chapters
+        let size = pageSize
+        let pointSize = CGFloat(fontSize)
+        let color = UIColor(hex: isDark ? 0xE8E3D8 : 0x191712)
+
+        prefetchTask = Task { @MainActor in
+            for target in targets {
+                if Task.isCancelled { return }
+                let chapter = snapshot[target]
+                let built = await Task.detached(priority: .utility) { () -> ChapterPager in
+                    let instance = ChapterPager()
+                    instance.build(
+                        title: chapter.title,
+                        text: chapter.text,
+                        fontSize: pointSize,
+                        pageSize: size,
+                        textColor: color
+                    )
+                    return instance
+                }.value
+                if Task.isCancelled { return }
+                store.store(built, for: target, signature: signature)
+            }
         }
-        typesetting = false
+    }
+}
+
+/// 已排好版的分页器缓存：切章直接取，不用等重新排版。
+/// 字号、底色、屏幕尺寸一变，签名就不匹配，缓存整体作废。
+/// 只在主线程读写（阅读器视图与它的预取任务都在主 actor 上）。
+final class ChapterPagerStore {
+    private var cache: [Int: ChapterPager] = [:]
+    private var order: [Int] = []
+    private let limit = 6
+    private(set) var signature: String = ""
+
+    func updateSignature(_ value: String) {
+        guard value != signature else { return }
+        signature = value
+        cache.removeAll()
+        order.removeAll()
+    }
+
+    func pager(for index: Int) -> ChapterPager? {
+        guard let value = cache[index] else { return nil }
+        if let position = order.firstIndex(of: index) {
+            order.remove(at: position)
+            order.append(index)
+        }
+        return value
+    }
+
+    func store(_ pager: ChapterPager, for index: Int, signature value: String) {
+        guard value == signature else { return }
+        cache[index] = pager
+        order.removeAll { $0 == index }
+        order.append(index)
+        while order.count > limit {
+            cache.removeValue(forKey: order.removeFirst())
+        }
     }
 }
