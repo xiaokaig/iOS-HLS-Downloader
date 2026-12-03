@@ -3007,10 +3007,10 @@ struct BrowserView: UIViewRepresentable {
             }
         }
 
-        /// 播放器"黑屏、控件点不到"多半不是加载失败，而是控件被某个祖先容器裁掉、或被透明层盖住。
-        /// 页面比视口宽时整页等比收束（以当前页面缩放为基准）兜底；同时做一次命中测试：
-        /// 取最大的 video，在它矩形内采样几个点，记录 elementFromPoint 实际砸到的元素，
-        /// 并把 iframe 的 src / 尺寸一并写进日志，用来判断播放器是否在子框架里。
+        /// 播放器"黑屏、控件点不到"：站点普遍把播放器塞进同源 iframe（static/player/dplayer.html），
+        /// 主文档既看不到 video，也管不到 iframe 内的布局。这里对主文档和每个同源 iframe 各做一次体检：
+        /// 回读宽高与 scroll 尺寸、按比例收束超出的框架、并在 video 矩形内采样 elementFromPoint，
+        /// 看点击究竟砸在哪个元素上。跨域框架只记 src 与尺寸。
         private func scheduleOverflowInspection(_ webView: WKWebView) {
             guard !effectiveDesktopLayout else { return }
             let baseZoom = zoomLevel
@@ -3028,12 +3028,6 @@ struct BrowserView: UIViewRepresentable {
             let js = """
             (function () {
               try {
-                var doc = document.documentElement;
-                var body = document.body;
-                var width = window.innerWidth || (doc ? doc.clientWidth : 0) || 0;
-                var height = window.innerHeight || 0;
-                var scrollWidth = Math.max(doc ? (doc.scrollWidth || 0) : 0, body ? (body.scrollWidth || 0) : 0);
-
                 function describe(el) {
                   if (!el) return 'null';
                   var cls = (typeof el.className === 'string' && el.className.trim())
@@ -3042,38 +3036,55 @@ struct BrowserView: UIViewRepresentable {
                   return el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + cls;
                 }
 
-                var ratio = (width > 0 && scrollWidth > width + 2) ? width / scrollWidth : 1;
-                var applied = null;
-                if (ratio > 0 && ratio < 1 && ratio >= 0.6) {
-                  applied = Math.round(BASE_ZOOM * ratio * 1000) / 1000;
-                  if (doc) doc.style.zoom = String(applied);
-                }
-
-                var videos = document.querySelectorAll('video');
-                var picked = null;
-                var bestArea = 0;
-                for (var i = 0; i < videos.length; i++) {
-                  var r = videos[i].getBoundingClientRect();
-                  if (r.width * r.height > bestArea) { bestArea = r.width * r.height; picked = videos[i]; }
-                }
-
-                var hits = [];
-                var videoBox = null;
-                if (picked) {
-                  var rect = picked.getBoundingClientRect();
-                  videoBox = Math.round(rect.width) + 'x' + Math.round(rect.height)
-                    + ' right=' + Math.round(rect.right) + ' bottom=' + Math.round(rect.bottom);
-                  var pts = [[0.5, 0.5], [0.25, 0.8], [0.5, 0.9], [0.8, 0.8], [0.5, 0.2]];
-                  for (var k = 0; k < pts.length; k++) {
-                    var x = rect.left + rect.width * pts[k][0];
-                    var y = rect.top + rect.height * pts[k][1];
-                    if (x < 0 || y < 0 || x > width || y > height) continue;
-                    var hit = document.elementFromPoint(x, y);
-                    hits.push(Math.round(x) + ',' + Math.round(y) + '=' + describe(hit));
+                function probe(win, doc, label, base) {
+                  if (!doc || !doc.documentElement) return { label: label, error: 'no-doc' };
+                  var width = win.innerWidth || doc.documentElement.clientWidth || 0;
+                  var height = win.innerHeight || 0;
+                  var body = doc.body;
+                  var scrollWidth = Math.max(doc.documentElement.scrollWidth || 0, body ? body.scrollWidth || 0 : 0);
+                  var scrollHeight = Math.max(doc.documentElement.scrollHeight || 0, body ? body.scrollHeight || 0 : 0);
+                  var ratioW = (width > 0 && scrollWidth > width + 2) ? width / scrollWidth : 1;
+                  var applied = null;
+                  if (ratioW > 0 && ratioW < 1 && ratioW >= 0.6) {
+                    applied = Math.round(base * ratioW * 1000) / 1000;
+                    doc.documentElement.style.zoom = String(applied);
                   }
+                  var videos = doc.querySelectorAll('video');
+                  var picked = null;
+                  var bestArea = 0;
+                  for (var i = 0; i < videos.length; i++) {
+                    var r = videos[i].getBoundingClientRect();
+                    if (r.width * r.height > bestArea) { bestArea = r.width * r.height; picked = videos[i]; }
+                  }
+                  var box = null;
+                  var hits = [];
+                  if (picked) {
+                    var rect = picked.getBoundingClientRect();
+                    box = Math.round(rect.width) + 'x' + Math.round(rect.height)
+                      + ' right=' + Math.round(rect.right) + ' bottom=' + Math.round(rect.bottom);
+                    var pts = [[0.5, 0.5], [0.25, 0.8], [0.5, 0.9], [0.8, 0.8], [0.5, 0.2]];
+                    for (var k = 0; k < pts.length; k++) {
+                      var x = rect.left + rect.width * pts[k][0];
+                      var y = rect.top + rect.height * pts[k][1];
+                      if (x < 0 || y < 0 || x > width || y > height) continue;
+                      hits.push(Math.round(x) + ',' + Math.round(y) + '=' + describe(doc.elementFromPoint(x, y)));
+                    }
+                  }
+                  return {
+                    label: label,
+                    innerWidth: width,
+                    innerHeight: height,
+                    scrollWidth: scrollWidth,
+                    scrollHeight: scrollHeight,
+                    ratioW: Math.round(ratioW * 1000) / 1000,
+                    appliedZoom: applied,
+                    videoCount: videos.length,
+                    videoBox: box,
+                    hits: hits
+                  };
                 }
 
-                var frames = [];
+                var out = { main: probe(window, document, 'main', BASE_ZOOM), frames: [] };
                 var list = document.querySelectorAll('iframe');
                 for (var f = 0; f < list.length && f < 4; f++) {
                   var fr = list[f];
@@ -3083,26 +3094,15 @@ struct BrowserView: UIViewRepresentable {
                     size: Math.round(rr.width) + 'x' + Math.round(rr.height)
                   };
                   try {
-                    entry.innerVideos = fr.contentDocument
-                      ? fr.contentDocument.querySelectorAll('video').length
-                      : -1;
+                    if (fr.contentWindow && fr.contentDocument) {
+                      entry.probe = probe(fr.contentWindow, fr.contentDocument, 'iframe' + f, 1);
+                    }
                   } catch (e) {
                     entry.crossOrigin = true;
                   }
-                  frames.push(entry);
+                  out.frames.push(entry);
                 }
-
-                return JSON.stringify({
-                  innerWidth: width,
-                  innerHeight: height,
-                  scrollWidth: scrollWidth,
-                  ratio: Math.round(ratio * 1000) / 1000,
-                  appliedZoom: applied,
-                  videoCount: videos.length,
-                  videoBox: videoBox,
-                  hits: hits,
-                  frames: frames
-                });
+                return JSON.stringify(out);
               } catch (e) {
                 return 'error:' + String(e);
               }
