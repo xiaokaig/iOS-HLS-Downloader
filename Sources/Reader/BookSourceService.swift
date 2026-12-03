@@ -58,13 +58,24 @@ struct BookSourceService {
             }
         }
 
+        // 书源里除 key/page 外还常用 source.key（就是书源地址本身）、source.name。
+        // 以前这些变量原样留在 URL 里，导致 URL(string:) 直接失败、整条源被判"地址不合法"。
         func expand(_ value: String) -> String {
-            value.replacingOccurrences(of: "{{key}}", with: encoded)
-                .replacingOccurrences(of: "{{page}}", with: "\(page)")
-                .replacingOccurrences(of: "{{baseUrl}}", with: source.url)
+            var text = value
+            text = text.replacingOccurrences(of: "{{source.key}}", with: source.url)
+            text = text.replacingOccurrences(of: "{{source.bookSourceUrl}}", with: source.url)
+            text = text.replacingOccurrences(of: "{{source.name}}", with: source.name)
+            text = text.replacingOccurrences(of: "{{baseUrl}}", with: source.url)
+            text = text.replacingOccurrences(of: "{{key}}", with: encoded)
+            text = text.replacingOccurrences(of: "{{page}}", with: "\(page)")
+            return text
         }
 
         path = expand(path)
+        if let range = path.range(of: "{{") {
+            let fragment = String(path[range.lowerBound...].prefix(24))
+            throw BookSourceError.network("搜索地址含不支持的变量 \(fragment)")
+        }
         if path.hasPrefix("/") {
             path = source.url.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + path
         }
@@ -128,6 +139,11 @@ struct BookSourceService {
             }
         }
         let containers = try BookRuleEngine.nodes(source.ruleToc.chapterList, html: html)
+        AppDiagnostics.shared.log(
+            "READER",
+            "目录 源=\(source.name) toc=\(AppDiagnostics.safeURL(baseURL)) 规则=\(source.ruleToc.chapterList.prefix(80)) 容器=\(containers.count) html长度=\(html.count)",
+            deduplicateFor: 0
+        )
         return containers.compactMap { node in
             let title = BookRuleEngine.first(source.ruleToc.chapterName, node: node, baseURL: baseURL)
             let rawLink = BookRuleEngine.first(source.ruleToc.chapterUrl, node: node, baseURL: baseURL)

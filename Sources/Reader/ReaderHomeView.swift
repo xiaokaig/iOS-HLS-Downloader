@@ -172,6 +172,7 @@ struct ReaderHomeView: View {
         searchTask = Task {
             var collected: [BookCandidate] = []
             var failureCount = 0
+            var failureKinds: [String: Int] = [:]
             var failureSamples: [String] = []
             await withTaskGroup(of: (String, [BookCandidate], String?).self) { group in
                 for source in sources {
@@ -187,10 +188,11 @@ struct ReaderHomeView: View {
                 for await (name, batch, failure) in group {
                     if Task.isCancelled { break }
                     collected.append(contentsOf: batch)
-                    if failure != nil {
+                    if let failure {
                         failureCount += 1
+                        failureKinds[failure, default: 0] += 1
                         if failureSamples.count < 3 {
-                            failureSamples.append("\(name)：\(failure ?? "")")
+                            failureSamples.append("\(name)：\(failure)")
                         }
                     }
                 }
@@ -199,9 +201,14 @@ struct ReaderHomeView: View {
             results = collected
             isSearching = false
             message = collected.isEmpty ? "没有搜到结果，换个关键词或换书源试试。" : nil
+            let kinds = failureKinds.sorted { $0.value > $1.value }
+                .prefix(4)
+                .map { "\($0.key)×\($0.value)" }
+                .joined(separator: "；")
             AppDiagnostics.shared.log(
                 "READER",
-                "搜索 \(key) 共\(collected.count)条 源\(sources.count)个 失败\(failureCount)个 \(failureSamples.joined(separator: "；"))"
+                "搜索 \(key) 共\(collected.count)条 源\(sources.count)个 失败\(failureCount)个 原因[\(kinds)] 举例[\(failureSamples.joined(separator: "；"))]",
+                deduplicateFor: 0
             )
         }
     }
