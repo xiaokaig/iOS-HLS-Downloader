@@ -1635,6 +1635,73 @@ struct BrowserView: UIViewRepresentable {
     })();
     """;
 
+    /// 网页播放器按下播放后，很多站点会给页面套一层半透明黑底再进沉浸模式，
+    /// 尺寸算错时就成了「整页变暗、播放器控件不见」。这里在 playing / 全屏切换 /
+    /// 回到前台这几个时机拍快照，把覆盖大半视口的固定定位图层连同背景色、层级、
+    /// pointer-events 一起报上来，用来判断是哪一层在压着页面。
+    private static let playingProbeScript = """
+    (() => {
+      if (window.__dsPlayingProbeInstalled) return;
+      window.__dsPlayingProbeInstalled = true;
+
+      const describe = el => {
+        if (!el) return 'null';
+        const cls = (typeof el.className === 'string' && el.className.trim())
+          ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+          : '';
+        return el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + cls;
+      };
+
+      const sample = reason => {
+        try {
+          const w = window.innerWidth || 0;
+          const h = window.innerHeight || 0;
+          const overlays = [];
+          const nodes = document.querySelectorAll('body *');
+          for (let i = 0; i < nodes.length && overlays.length < 8; i++) {
+            const el = nodes[i];
+            const cs = getComputedStyle(el);
+            if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+            if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width < w * 0.8 || rect.height < h * 0.5) continue;
+            overlays.push(describe(el) + ' ' + cs.position + ' z=' + cs.zIndex
+              + ' bg=' + cs.backgroundColor + ' op=' + cs.opacity + ' pe=' + cs.pointerEvents);
+          }
+          const video = document.querySelector('video');
+          let box = null;
+          const hits = [];
+          if (video) {
+            const r = video.getBoundingClientRect();
+            box = Math.round(r.width) + 'x' + Math.round(r.height)
+              + ' top=' + Math.round(r.top) + ' left=' + Math.round(r.left);
+            [[0.5, 0.5], [0.5, 0.9]].forEach(p => {
+              const x = r.left + r.width * p[0];
+              const y = r.top + r.height * p[1];
+              if (x < 0 || y < 0 || x > w || y > h) return;
+              hits.push(describe(document.elementFromPoint(x, y)));
+            });
+          }
+          const payload = JSON.stringify({
+            reason: reason,
+            w: w,
+            h: h,
+            scrollY: Math.round(window.scrollY),
+            bodyOverflow: document.body ? getComputedStyle(document.body).overflow : null,
+            video: box,
+            hits: hits,
+            overlays: overlays
+          });
+          window.webkit.messageHandlers.pageProbe.postMessage(payload);
+        } catch (_) {}
+      };
+
+      document.addEventListener('playing', () => setTimeout(() => sample('playing'), 2000), true);
+      document.addEventListener('fullscreenchange', () => setTimeout(() => sample('fullscreen'), 800), true);
+      document.addEventListener('webkitfullscreenchange', () => setTimeout(() => sample('webkitfullscreen'), 800), true);
+    })();
+    """
+
     /// 桌面模式只改写页面自己声明的 width=device-width viewport，不创建或删除 meta。
     /// 脚本仅注入主框架；模式切换时由 Coordinator 通过 __dsViewport.setEnabled 同步。
     private static func desktopViewportScript(enabled: Bool) -> String {
@@ -2086,6 +2153,7 @@ struct BrowserView: UIViewRepresentable {
         contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         contentController.addUserScript(WKUserScript(source: Self.dplayerLayoutScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        contentController.addUserScript(WKUserScript(source: Self.playingProbeScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         if isSniffingEnabled {
             contentController.addUserScript(WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         }
@@ -2332,6 +2400,7 @@ struct BrowserView: UIViewRepresentable {
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "video")
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "newTab")
         contentController.add(WeakScriptMessageHandler(context.coordinator), name: "adPicker")
+        contentController.add(WeakScriptMessageHandler(context.coordinator), name: "pageProbe")
         installContentRules(in: contentController, coordinator: context.coordinator, force: true)
 
         let configuration = WKWebViewConfiguration()
@@ -2655,6 +2724,14 @@ struct BrowserView: UIViewRepresentable {
                let body = message.body as? [String: Any],
                let action = body["action"] as? String {
                 onAdPicker(action, body["selector"] as? String, body["count"] as? Int ?? 0)
+                return
+            }
+            if message.name == "pageProbe" {
+                AppDiagnostics.shared.log(
+                    "PLAYING",
+                    "网页播放快照 \(message.body as? String ?? "<nil>")",
+                    deduplicateFor: 0
+                )
                 return
             }
             if message.name == "newTab" {
