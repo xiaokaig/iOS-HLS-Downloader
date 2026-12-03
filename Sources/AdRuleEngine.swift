@@ -228,6 +228,16 @@ final class AdRuleEngine: ObservableObject {
         let target = ruleVersion
         // 白名单必须在这里也生效：导航层 isBlocked 有判断，但内容拦截器是按域名表
         // 直接编的，订阅里一条 ||github.com^ 就能把整站拦死。
+        // 顺带把「哪些白名单站被订阅规则命中过」记下来：白名单是兜底，但命中说明
+        // 订阅里有整域封杀，界面上要能看见，不然只能猜规则从哪来。
+        let excluded = domains.intersection(adNeverBlock)
+        if !excluded.isEmpty {
+            AppDiagnostics.shared.log(
+                "ADBLOCK",
+                "订阅规则命中白名单，已排除：\(excluded.sorted().joined(separator: ","))",
+                deduplicateFor: 0
+            )
+        }
         let list = domains.filter { !adNeverBlock.contains($0) }.sorted()
         guard !list.isEmpty else {
             compiledLists = []
