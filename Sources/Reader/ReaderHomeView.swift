@@ -66,6 +66,7 @@ struct ReaderHomeView: View {
             }
         }
         .readerPaperBackground()
+        .onAppear { library.ensureCovers() }
     }
 
     // MARK: 书架
@@ -122,13 +123,36 @@ struct ReaderHomeView: View {
         .scrollIndicators(.hidden)
     }
 
+    // MARK: 阅读进度
+
+    private func readingProgress(_ id: String) -> (chapter: Int, ratio: Double, total: Int)? {
+        guard let raw = UserDefaults.standard.dictionary(forKey: "reader.position.\(id)"),
+              let chapter = raw["chapter"] as? Int,
+              let ratio = raw["ratio"] as? Double,
+              let total = raw["total"] as? Int, total > 0 else { return nil }
+        return (chapter, ratio, total)
+    }
+
+    private func resumeProgress(_ book: LocalEPUBBook) -> Double {
+        guard let p = readingProgress(book.id) else { return 0 }
+        return min(max((Double(p.chapter) + p.ratio) / Double(p.total), 0), 1)
+    }
+
+    private func resumeDetail(_ book: LocalEPUBBook) -> String {
+        guard let p = readingProgress(book.id) else {
+            return book.author.isEmpty ? "还没开始读" : book.author
+        }
+        let pct = Int((resumeProgress(book) * 100).rounded())
+        return "读到第 \(p.chapter + 1)/\(p.total) 章 · \(pct)%"
+    }
+
     private func resumeCard(_ book: LocalEPUBBook) -> some View {
         Button {
             lastBookID = book.id
             openedBook = book
         } label: {
             HStack(spacing: 14) {
-                ReaderCover(url: nil, width: 76, height: 106)
+                ReaderCover(url: library.coverURL(for: book)?.absoluteString, width: 76, height: 106)
                 VStack(alignment: .leading, spacing: 0) {
                     Text("继续阅读")
                         .font(.system(size: 10, weight: .semibold))
@@ -139,15 +163,19 @@ struct ReaderHomeView: View {
                         .foregroundStyle(ReaderTheme.ink)
                         .lineLimit(1)
                         .padding(.top, 5)
-                    Text(book.author.isEmpty ? "上次读到的地方" : book.author)
+                    Text(resumeDetail(book))
                         .font(.system(size: 11.5))
                         .foregroundStyle(ReaderTheme.dim)
                         .lineLimit(1)
                         .padding(.top, 3)
-                    ZStack(alignment: .leading) {
-                        Rectangle().fill(ReaderTheme.hairline).frame(height: 2)
-                        Rectangle().fill(ReaderTheme.accent).frame(width: 120, height: 2)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Rectangle().fill(ReaderTheme.hairline).frame(height: 2)
+                            Rectangle().fill(ReaderTheme.accent)
+                                .frame(width: max(2, geo.size.width * resumeProgress(book)), height: 2)
+                        }
                     }
+                    .frame(height: 2)
                     .padding(.top, 12)
                 }
                 Spacer(minLength: 0)
@@ -165,7 +193,7 @@ struct ReaderHomeView: View {
 
     private func bookRow(_ book: LocalEPUBBook) -> some View {
         HStack(spacing: 14) {
-            ReaderCover(url: nil, width: 42, height: 60)
+            ReaderCover(url: library.coverURL(for: book)?.absoluteString, width: 42, height: 60)
                 .shadow(color: ReaderTheme.shadow, radius: 4, x: 0, y: 2)
             VStack(alignment: .leading, spacing: 3) {
                 Text(book.title)

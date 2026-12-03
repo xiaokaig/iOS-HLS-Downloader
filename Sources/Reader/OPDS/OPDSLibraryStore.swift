@@ -69,12 +69,70 @@ final class OPDSLibraryStore: ObservableObject {
         books.removeAll { $0.id == book.id }
         books.insert(book, at: 0)
         save()
+        extractCover(for: book)
         AppDiagnostics.shared.log("OPDS", "下载完成 \(entry.title) → \(fileName)")
         return book
     }
 
+    // MARK: 封面
+
+    private var coverFolder: URL {
+        folder.deletingLastPathComponent().appendingPathComponent("covers", isDirectory: true)
+    }
+
+    private func coverStem(_ id: String) -> String {
+        id.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+    }
+
+    /// 封面按书的 id 存成独立文件：文件不在就说明这本还没抽出来。
+    func coverURL(for book: LocalEPUBBook) -> URL? {
+        let stem = coverStem(book.id)
+        for ext in ["jpg", "jpeg", "png", "webp", "gif"] {
+            let candidate = coverFolder.appendingPathComponent(stem).appendingPathExtension(ext)
+            if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return nil
+    }
+
+    /// 老书没封面时补一次。整本解析太贵，这里只解压取封面图。
+    @MainActor
+    func ensureCovers() {
+        for book in books where coverURL(for: book) == nil {
+            extractCover(for: book)
+        }
+    }
+
+    private func extractCover(for book: LocalEPUBBook) {
+        guard coverURL(for: book) == nil else { return }
+        let file = localURL(for: book)
+        let targetFolder = coverFolder
+        let stem = coverStem(book.id)
+        Task.detached(priority: .utility) {
+            guard let data = EPUBParser.coverDataOnly(fileURL: file), !data.isEmpty else { return }
+            let ext = Self.imageExtension(for: data)
+            try? FileManager.default.createDirectory(at: targetFolder, withIntermediateDirectories: true)
+            let target = targetFolder.appendingPathComponent(stem).appendingPathExtension(ext)
+            try? data.write(to: target, options: .atomic)
+            await MainActor.run {
+                OPDSLibraryStore.shared.objectWillChange.send()
+            }
+        }
+    }
+
+    nonisolated private static func imageExtension(for data: Data) -> String {
+        let head = [UInt8](data.prefix(12))
+        if head.starts(with: [0xFF, 0xD8, 0xFF]) { return "jpg" }
+        if head.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if head.starts(with: [0x47, 0x49, 0x46]) { return "gif" }
+        if head.count >= 12,
+           Array(head[0...3]) == [0x52, 0x49, 0x46, 0x46],
+           Array(head[8...11]) == [0x57, 0x45, 0x42, 0x50] { return "webp" }
+        return "jpg"
+    }
+
     func remove(_ book: LocalEPUBBook) {
         try? FileManager.default.removeItem(at: localURL(for: book))
+        if let cover = coverURL(for: book) { try? FileManager.default.removeItem(at: cover) }
         books.removeAll { $0.id == book.id }
         save()
     }

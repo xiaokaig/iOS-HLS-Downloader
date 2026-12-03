@@ -12,6 +12,8 @@ struct EPUBBook {
     let title: String
     let author: String
     let chapters: [EPUBChapter]
+    /// 封面图原始字节。epub 里没写封面就是 nil，书架会退回占位图标。
+    var coverData: Data? = nil
 }
 
 enum EPUBParseError: LocalizedError {
@@ -173,11 +175,81 @@ enum EPUBParser {
         let title = metadataValue(opfDoc, suffix: "title")
         let author = metadataValue(opfDoc, suffix: "creator")
         let fallbackName = fileURL.deletingPathExtension().lastPathComponent
+
+        var coverData: Data?
+        if let href = coverHref(doc: opfDoc, items: items, order: manifestOrder),
+           let coverURL = resolveResource(folder: folder, opfDir: opfDir, href: href) {
+            coverData = try? Data(contentsOf: coverURL)
+        }
         return EPUBBook(
             title: title.isEmpty ? fallbackName : title,
             author: author,
-            chapters: chapters
+            chapters: chapters,
+            coverData: coverData
         )
+    }
+
+    // MARK: 封面
+
+    /// 只取封面图，不排正文：书架补封面用，几千章的大书也不至于整本解析一遍。
+    static func coverDataOnly(fileURL: URL) -> Data? {
+        let fm = FileManager.default
+        let folder = fm.temporaryDirectory.appendingPathComponent("epubcover-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            try fm.unzipItem(at: fileURL, to: folder)
+        } catch {
+            return nil
+        }
+        defer { try? fm.removeItem(at: folder) }
+
+        guard let containerXML = readString(folder.appendingPathComponent("META-INF/container.xml")) else { return nil }
+        let opfPath = xmlAttribute(containerXML, tag: "rootfile", attribute: "full-path")
+        guard !opfPath.isEmpty else { return nil }
+        let opfURL = folder.appendingPathComponent(opfPath)
+        let opfDir = opfURL.deletingLastPathComponent()
+        guard let opfXML = readString(opfURL),
+              let opfDoc = try? SwiftSoup.parse(opfXML, "", Parser.xmlParser()) else { return nil }
+
+        var items: [String: ManifestItem] = [:]
+        var order: [(id: String, item: ManifestItem)] = []
+        if let nodes = try? opfDoc.select("item").array() {
+            for node in nodes {
+                let id = attribute(node, "id")
+                guard !id.isEmpty else { continue }
+                let entry = ManifestItem(
+                    href: attribute(node, "href"),
+                    properties: attribute(node, "properties").lowercased(),
+                    mediaType: attribute(node, "media-type").lowercased()
+                )
+                items[id] = entry
+                order.append((id, entry))
+            }
+        }
+
+        guard let href = coverHref(doc: opfDoc, items: items, order: order),
+              let url = resolveResource(folder: folder, opfDir: opfDir, href: href),
+              let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        return data
+    }
+
+    /// 封面在哪：EPUB3 看 `properties="cover-image"`，EPUB2 看 `<meta name="cover" content="id">`，
+    /// 都没有就退而抓文件名带 cover 的图片。
+    private static func coverHref(doc: Document,
+                                  items: [String: ManifestItem],
+                                  order: [(id: String, item: ManifestItem)]) -> String? {
+        if let hit = order.first(where: { $0.item.properties.split(separator: " ").contains("cover-image") }) {
+            return hit.item.href
+        }
+        if let metas = try? doc.select("meta").array() {
+            for meta in metas where attribute(meta, "name").lowercased() == "cover" {
+                let id = attribute(meta, "content")
+                if !id.isEmpty, let item = items[id] { return item.href }
+            }
+        }
+        return order.first {
+            $0.item.mediaType.hasPrefix("image/") && $0.item.href.lowercased().contains("cover")
+        }?.item.href
     }
 
     // MARK: 目录来源
