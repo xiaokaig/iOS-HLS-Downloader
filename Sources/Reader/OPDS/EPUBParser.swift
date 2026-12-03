@@ -129,8 +129,8 @@ enum EPUBParser {
         if paragraphs.isEmpty {
             let raw = (try? body.html()) ?? ""
             let pieces = raw
-                .replacingOccurrences(of: "(?i)<br\s*/?>", with: "\n", options: .regularExpression)
-                .replacingOccurrences(of: "(?i)</p\s*>", with: "\n", options: .regularExpression)
+                .replacingOccurrences(of: "(?i)<br\\s*/?>", with: "\n", options: .regularExpression)
+                .replacingOccurrences(of: "(?i)</p\\s*>", with: "\n", options: .regularExpression)
                 .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
                 .components(separatedBy: "\n")
             paragraphs = pieces
