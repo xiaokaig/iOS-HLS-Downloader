@@ -1,7 +1,7 @@
 import Foundation
 
-/// 书源里的搜索地址经常带中文、空格、花括号之类，`URL(string:)` 会直接返回 nil，
-/// 表现为「unsupported URL」。这里按 RFC 把非法字符补成百分号编码，已有的 %XX 原样保留。
+/// 外部书库地址、封面和图片路径里经常带中文、空格、花括号之类，`URL(string:)` 会直接
+/// 返回 nil。这里按 RFC 把非法字符补成百分号编码，已有的 %XX 原样保留。
 enum URLSanitizer {
     private static let allowed = CharacterSet(charactersIn:
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#[]@!$&'()*+,;=")
