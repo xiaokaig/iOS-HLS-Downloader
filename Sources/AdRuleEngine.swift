@@ -226,7 +226,9 @@ final class AdRuleEngine: ObservableObject {
 
     private func compile() {
         let target = ruleVersion
-        let list = domains.sorted()
+        // 白名单必须在这里也生效：导航层 isBlocked 有判断，但内容拦截器是按域名表
+        // 直接编的，订阅里一条 ||github.com^ 就能把整站拦死。
+        let list = domains.filter { !adNeverBlock.contains($0) }.sorted()
         guard !list.isEmpty else {
             compiledLists = []
             compiledVersion = target
