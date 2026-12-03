@@ -620,13 +620,12 @@ struct ContentView: View {
                 .buttonStyle(PressScaleStyle())
                 .disabled(currentPageURL == nil)
             }
-            // 书签图标：点按看书签列表（浏览目的地的高频动作），长按收藏/取消收藏当前页。
+            // 书签图标：点按看书签列表（起始页也要能进），长按收藏/取消收藏当前页。
+            // 起始页 currentPageURL 为 nil，之前这里把点按一起 guard 掉了，图标看着能点却毫无反应。
             Image(systemName: currentPageIsBookmarked ? "bookmark.fill" : "bookmark")
                 .frame(width: 34, height: 44)
                 .contentShape(Rectangle())
-                .opacity(currentPageURL == nil ? 0.35 : 1)
                 .onTapGesture {
-                    guard currentPageURL != nil else { return }
                     tapFeedback()
                     showingBookmarks = true
                 }
@@ -635,7 +634,9 @@ struct ContentView: View {
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     toggleCurrentBookmark()
                 }
-                .accessibilityLabel(currentPageIsBookmarked ? "已收藏，长按取消收藏" : "书签，长按收藏本页")
+                .accessibilityLabel(currentPageURL == nil
+                                    ? "书签"
+                                    : (currentPageIsBookmarked ? "已收藏，长按取消收藏" : "书签，长按收藏本页"))
                 .accessibilityAddTraits(.isButton)
         }
         .font(.system(size: 16))
