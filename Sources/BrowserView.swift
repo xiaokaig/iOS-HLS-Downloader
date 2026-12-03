@@ -2896,11 +2896,18 @@ struct BrowserView: UIViewRepresentable {
             windowFeatures: WKWindowFeatures
         ) -> WKWebView? {
             guard navigationAction.targetFrame == nil else { return nil }
-            if let url = navigationAction.request.url {
-                AppDiagnostics.shared.log("NAV", "拒绝创建独立网页窗口（已由导航策略转入当前标签） url=\(AppDiagnostics.safeURL(url))")
+            // 页面的 window.open / target=_blank 只有这一个入口。以前这里记一条日志就
+            // return nil，请求直接消失，表现为「点了卡片没反应」。
+            guard let url = navigationAction.request.url,
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                  url.host != nil else { return nil }
+            if isPopupBlockingEnabled {
+                AppDiagnostics.shared.log("NAV", "弹窗拦截：丢弃新窗口请求 url=\(AppDiagnostics.safeURL(url))")
+                return nil
             }
-            // Returning the existing webView here is invalid: WebKit expects a
-            // newly-created view using the supplied configuration, or nil.
+            AppDiagnostics.shared.log("TAB", "新窗口请求转新标签 url=\(AppDiagnostics.safeURL(url))")
+            onNewTab(url)
+            // 这里必须返回 nil：WebKit 只接受一个用传入配置新建的 view，或拒绝。
             return nil
         }
 

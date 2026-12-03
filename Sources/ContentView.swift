@@ -234,8 +234,7 @@ struct ContentView: View {
     @AppStorage("browserCustomHomeURL") private var browserCustomHomeURL = ""
     // 菜单分组内部的顺序可以自己拖（「开始排序」按钮），组与组之间固定。
     @AppStorage("browserMenuDownloadOrder") private var browserMenuDownloadOrder = "downloads,files"
-    @AppStorage("browserMenuPageOrder") private var browserMenuPageOrder = "sniff,tabs"
-    @AppStorage("browserMenuRecordOrder") private var browserMenuRecordOrder = "history,bookmarks"
+    @AppStorage("browserMenuRecordOrder") private var browserMenuRecordOrder = "history,bookmarks,sniff"
     @AppStorage("alistBaseURL") private var alistBaseURL = ""
     @AppStorage("alistUsername") private var alistUsername = ""
     @AppStorage("alistTargetDirectory") private var alistTargetDirectory = "/"
@@ -1070,6 +1069,14 @@ struct ContentView: View {
     private var hiddenRulesSection: some View {
         Section {
             if let host = currentPageURL?.host, !host.isEmpty {
+                Button {
+                    AppDiagnostics.shared.log("UI", "站点工具箱：点选隐藏元素")
+                    startAdPicking()
+                } label: {
+                    settingsRow("点选隐藏元素", "点一下要隐藏的整块，按本站保存", "eye.slash")
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
                 NavigationLink {
                     SiteHiddenRulesView(host: host,
                                         store: AdBlockStore.shared,
@@ -1240,6 +1247,7 @@ struct ContentView: View {
         adPickMatchCount = 0
         adPicking = true
         showingBrowserMenu = false
+        showingSiteToolbox = false
         browserController.startAdElementPicker()
     }
 
@@ -1388,29 +1396,6 @@ struct ContentView: View {
                     Text("下载")
                 }
                 Section {
-                    // 点选隐藏是对当前页的一次性动作，和查找/翻译同属「这一页」，不再单独占一段。
-                    Button {
-                        AppDiagnostics.shared.log("UI", "点击菜单：隐藏页面上这个元素")
-                        startAdPicking()
-                    } label: {
-                        settingsRow("隐藏页面上这个元素", "点选并隐藏，按本站保存", "eye.slash")
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(currentPageURL?.host == nil)
-                    .opacity(currentPageURL?.host == nil ? 0.4 : 1)
-                    ForEach(orderedMenuItems(browserMenuPageOrder, defaults: menuPageDefaults), id: \.self) { item in
-                        browserMenuRow(item)
-                    }
-                    .onMove { source, destination in
-                        moveMenuItems(source, to: destination, raw: browserMenuPageOrder, defaults: menuPageDefaults) {
-                            browserMenuPageOrder = $0
-                        }
-                    }
-                } header: {
-                    Text("这一页")
-                }
-                Section {
                     ForEach(orderedMenuItems(browserMenuRecordOrder, defaults: menuRecordDefaults), id: \.self) { item in
                         browserMenuRow(item)
                     }
@@ -1420,7 +1405,7 @@ struct ContentView: View {
                         }
                     }
                 } header: {
-                    Text("记录")
+                    Text("记录与嗅探")
                 }
                 Section {
                     NavigationLink {
@@ -1475,8 +1460,8 @@ struct ContentView: View {
     }
 
     private var menuDownloadDefaults: [String] { ["downloads", "files"] }
-    private var menuPageDefaults: [String] { ["sniff", "tabs"] }
-    private var menuRecordDefaults: [String] { ["history", "bookmarks"] }
+
+    private var menuRecordDefaults: [String] { ["history", "bookmarks", "sniff"] }
 
     @ViewBuilder
     private func browserMenuRow(_ item: String) -> some View {
@@ -1497,11 +1482,6 @@ struct ContentView: View {
             menuRow("视频嗅探", candidates.isEmpty ? "暂无候选地址" : "\(candidates.count) 个候选地址", "dot.radiowaves.left.and.right") {
                 showingBrowserMenu = false
                 showingBrowserCandidates = true
-            }
-        case "tabs":
-            menuRow("标签页", "\(tabManager.tabs.count) 个标签", "square.on.square") {
-                showingBrowserMenu = false
-                showingTabOverview = true
             }
         case "history":
             menuRow("历史记录", "\(library.browsingHistory.count) 条记录", "clock.arrow.circlepath") {
