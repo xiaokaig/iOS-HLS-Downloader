@@ -2041,7 +2041,11 @@ struct BrowserView: UIViewRepresentable {
     ) {
         contentController.removeAllUserScripts()
         contentController.addUserScript(WKUserScript(source: Self.nativeMediaScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
-        contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        // window.open 补丁只服务于「弹窗拦截」：没开拦截时不碰页面的 window.open，
+        // 否则站点拿到的是假窗口，播放器/跳转会被静默吞掉。
+        if isPopupBlockingEnabled {
+            contentController.addUserScript(WKUserScript(source: Self.newTabScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        }
         // dplayer 站点交给它自己的布局：强制改成底边通栏（column + order）会把控制条
         // 挤出视频区域，看起来就是「控件在、点不到」。这里只保留播放快照做验证。
         contentController.addUserScript(WKUserScript(source: Self.playingProbeScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
