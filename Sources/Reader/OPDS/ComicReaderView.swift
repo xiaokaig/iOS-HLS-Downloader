@@ -11,6 +11,7 @@ struct ComicReaderView: View {
     @State private var page = 0
     @State private var controlsVisible = true
     @State private var hideTask: Task<Void, Never>?
+    @State private var isLandscape = false
 
     private var pageCount: Int { max(entry.pageCount, 1) }
 
@@ -44,8 +45,18 @@ struct ComicReaderView: View {
             }
         }
         .statusBarHidden(!controlsVisible)
-        .onAppear { scheduleAutoHide() }
-        .onDisappear { hideTask?.cancel() }
+        .onAppear {
+            scheduleAutoHide()
+            prefetch(around: page)
+        }
+        .onChange(of: page) { value in
+            prefetch(around: value)
+        }
+        .onDisappear {
+            hideTask?.cancel()
+            // 只在这次真的转过方向时才复位，免得把别处的横屏也掰回来。
+            if isLandscape { applyOrientation(landscape: false) }
+        }
     }
 
     // MARK: 左右点击热区
@@ -103,6 +114,16 @@ struct ComicReaderView: View {
                     .foregroundStyle(.white.opacity(0.75))
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .center)
+
+                Button {
+                    toggleOrientation()
+                } label: {
+                    Image(systemName: isLandscape ? "rectangle.portrait" : "rectangle.landscape")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
 
                 Button {
                     if let onExitAll {
@@ -188,8 +209,94 @@ struct ComicReaderView: View {
     }
 
     private func pageURL(_ index: Int) -> URL? {
-        let text = entry.pageStreamURL.replacingOccurrences(of: "{pageNumber}", with: "\(index + 1)")
+        var text = entry.pageStreamURL.replacingOccurrences(of: "{pageNumber}", with: "\(index + 1)")
+        // Komga 的 PSE 模板支持按宽高裁图。原图动辄几 MB，不裁一张要等好几秒；
+        // 模板里没有这些占位符就替换不到，等于原样请求。
+        let width = Int((UIScreen.main.bounds.width * UIScreen.main.scale).rounded())
+        text = text
+            .replacingOccurrences(of: "{maxWidth}", with: "\(width)")
+            .replacingOccurrences(of: "{maxHeight}", with: "\(width * 2)")
         return URLSanitizer.make(text)
+    }
+
+    /// 往后预取两页、往前一页，翻过去直接命中缓存。
+    private func prefetch(around index: Int) {
+        let targets = [index + 1, index + 2, index - 1]
+            .filter { $0 >= 0 && $0 < pageCount }
+            .compactMap { pageURL($0) }
+        ComicPageCache.shared.prefetch(targets, auth: authToken())
+    }
+
+    private func authToken() -> String? {
+        guard let username, !username.isEmpty else { return nil }
+        return Data("\(username):\(password ?? "")".utf8).base64EncodedString()
+    }
+
+    // MARK: 横竖屏
+
+    private func toggleOrientation() {
+        let next = !isLandscape
+        isLandscape = next
+        applyOrientation(landscape: next)
+    }
+
+    private func applyOrientation(landscape: Bool) {
+        guard let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive })
+            ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: landscape ? .landscapeRight : .portrait))
+        scene.keyWindow?.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+    }
+}
+
+/// 漫画页图片缓存。TabView 只会为主角那一页起加载，相邻页不预热，翻过去就是白屏转圈。
+/// 这里把解好的图按页存住，翻页直接取；同一页的并发请求也合并成一次。
+@MainActor
+final class ComicPageCache {
+    static let shared = ComicPageCache()
+
+    private let cache = NSCache<NSURL, UIImage>()
+    private var inFlight: [URL: Task<UIImage?, Never>] = [:]
+
+    private init() {
+        // 一页几 MB，留十来页够来回翻，再多容易吃内存。
+        cache.countLimit = 12
+    }
+
+    func cached(_ url: URL) -> UIImage? {
+        cache.object(forKey: url as NSURL)
+    }
+
+    func image(_ url: URL, auth: String?) async -> UIImage? {
+        if let hit = cache.object(forKey: url as NSURL) { return hit }
+        if let running = inFlight[url] { return await running.value }
+
+        let task = Task<UIImage?, Never> {
+            var request = URLRequest(url: url, timeoutInterval: 30)
+            if let auth, !auth.isEmpty {
+                request.setValue("Basic \(auth)", forHTTPHeaderField: "Authorization")
+            }
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  let http = response as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let raw = UIImage(data: data) else { return nil }
+            // 先解好码，别等绘制时才解，翻页那一下就不会顿。
+            return raw.preparingForDisplay() ?? raw
+        }
+        inFlight[url] = task
+        let loaded = await task.value
+        inFlight[url] = nil
+        if let loaded { cache.setObject(loaded, forKey: url as NSURL) }
+        return loaded
+    }
+
+    func prefetch(_ urls: [URL], auth: String?) {
+        Task { @MainActor in
+            for url in urls where cache.object(forKey: url as NSURL) == nil {
+                _ = await image(url, auth: auth)
+            }
+        }
     }
 }
 
@@ -231,21 +338,18 @@ struct RemoteImage: View {
             return
         }
         if image != nil { return }
-        failed = false
-        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 30)
-        if let username, !username.isEmpty {
-            let token = Data("\(username):\(password ?? "")".utf8).base64EncodedString()
-            request.setValue("Basic \(token)", forHTTPHeaderField: "Authorization")
+        if let cached = ComicPageCache.shared.cached(url) {
+            image = cached
+            return
         }
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  let loaded = UIImage(data: data) else {
-                failed = true
-                return
-            }
+        failed = false
+        let auth: String? = {
+            guard let username, !username.isEmpty else { return nil }
+            return Data("\(username):\(password ?? "")".utf8).base64EncodedString()
+        }()
+        if let loaded = await ComicPageCache.shared.image(url, auth: auth) {
             image = loaded
-        } catch {
+        } else {
             failed = true
         }
     }

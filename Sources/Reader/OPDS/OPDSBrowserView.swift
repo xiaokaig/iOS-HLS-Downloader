@@ -231,7 +231,7 @@ struct OPDSFeedPage: View {
                     .foregroundStyle(ReaderTheme.ink)
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                ReaderIconButton(systemImage: "xmark", size: 32) { onClose?() }
+                // 这一层的 X 和首页 header 上的关闭是同一个动作，两个并排看着像重复了，去掉这里这个。
             } else {
                 ReaderIconButton(systemImage: "chevron.left", size: 32) { dismiss() }
                 Text(title.isEmpty ? "书库" : title)
