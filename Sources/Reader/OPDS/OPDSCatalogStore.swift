@@ -6,6 +6,13 @@ struct OPDSCatalog: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
     var name: String
     var url: String
+    /// "book" 书库（epub）/ "comic" 漫画（图片流）
+    var kind: String?
+    /// Komga 这类书库的 OPDS 走 Basic Auth，Kavita 用地址里的 key，留空即可。
+    var username: String?
+    var password: String?
+
+    var resolvedKind: String { kind ?? "book" }
 }
 
 @MainActor
@@ -20,19 +27,28 @@ final class OPDSCatalogStore: ObservableObject {
         load()
     }
 
-    func add(name: String, url: String) {
+    func catalogs(of kind: String) -> [OPDSCatalog] {
+        catalogs.filter { $0.resolvedKind == kind }
+    }
+
+    func add(name: String, url: String, kind: String, username: String, password: String) {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         var title = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if title.isEmpty {
             // 地址里带密钥，标题别把密钥露出来，只取域名。
-            title = URL(string: trimmed)?.host ?? "书库"
+            title = URL(string: trimmed)?.host ?? (kind == "comic" ? "漫画库" : "书库")
         }
-        // 同一个地址不重复添加。
+        let user = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        var catalog = OPDSCatalog(name: title, url: trimmed, kind: kind)
+        catalog.username = user.isEmpty ? nil : user
+        catalog.password = password.isEmpty ? nil : password
+
         if let index = catalogs.firstIndex(where: { $0.url == trimmed }) {
-            catalogs[index].name = title
+            catalog.id = catalogs[index].id
+            catalogs[index] = catalog
         } else {
-            catalogs.append(OPDSCatalog(name: title, url: trimmed))
+            catalogs.append(catalog)
         }
         save()
     }

@@ -14,9 +14,16 @@ struct OPDSEntry: Identifiable, Hashable {
     let downloadURL: String
     let format: String
     let sizeText: String
+    /// 漫画：OPDS-PSE 图片流地址，里面带 {pageNumber} 占位。
+    let pageStreamURL: String
+    let pageCount: Int
+    /// 漫画图片接口需要的认证（Komga 走 Basic Auth），解析时由页面层注入。
+    var username: String? = nil
+    var password: String? = nil
 
     var canDownload: Bool { !downloadURL.isEmpty }
     var canNavigate: Bool { !navURL.isEmpty }
+    var isComic: Bool { !pageStreamURL.isEmpty && pageCount > 0 }
 }
 
 struct OPDSFeed {
@@ -41,11 +48,15 @@ enum OPDSError: LocalizedError {
 }
 
 enum OPDSClient {
-    static func load(_ urlString: String) async throws -> OPDSFeed {
+    static func load(_ urlString: String, username: String? = nil, password: String? = nil) async throws -> OPDSFeed {
         guard let url = URLSanitizer.make(urlString) else { throw OPDSError.badURL }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 25)
         request.setValue("application/atom+xml, application/xml;q=0.9, */*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue("iOS-HLS-Downloader OPDS", forHTTPHeaderField: "User-Agent")
+        if let username, !username.isEmpty {
+            let token = Data("\(username):\(password ?? "")".utf8).base64EncodedString()
+            request.setValue("Basic \(token)", forHTTPHeaderField: "Authorization")
+        }
         let (data, response) = try await URLSession.shared.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw OPDSError.parse("没有响应") }
         guard (200..<300).contains(http.statusCode) else { throw OPDSError.http(http.statusCode) }
@@ -82,6 +93,8 @@ enum OPDSClient {
             var download = ""
             var format = ""
             var cover = ""
+            var pageStream = ""
+            var pageCount = 0
             if let links = try? node.select("link").array() {
                 for link in links {
                     let rel = attr(link, "rel")
@@ -96,6 +109,9 @@ enum OPDSClient {
                         }
                     } else if rel == "http://opds-spec.org/image/thumbnail" || rel == "http://opds-spec.org/image" {
                         if cover.isEmpty { cover = absolute(href, base: base) }
+                    } else if rel == "http://vaemendis.net/opds-pse/stream" {
+                        pageStream = absolute(href, base: base)
+                        pageCount = Int(attr(link, "p5:count")) ?? Int(attr(link, "count")) ?? 0
                     }
                 }
             }
@@ -113,7 +129,9 @@ enum OPDSClient {
                 navURL: nav,
                 downloadURL: download,
                 format: format,
-                sizeText: sizeText
+                sizeText: sizeText,
+                pageStreamURL: pageStream,
+                pageCount: pageCount
             ))
         }
 

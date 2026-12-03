@@ -1432,11 +1432,13 @@ struct ContentView: View {
                     Text("下载")
                 }
                 Section {
-                    NavigationLink {
-                        ReaderHomeView()
+                    Button {
+                        showingBrowserMenu = false
+                        showingReader = true
                     } label: {
-                        settingsRow("阅读", "书源与书架", "book")
+                        settingsRow("阅读", "书库与漫画", "book")
                     }
+                    .buttonStyle(.plain)
                     ForEach(orderedMenuItems(browserMenuRecordOrder, defaults: menuRecordDefaults), id: \.self) { item in
                         browserMenuRow(item)
                     }
