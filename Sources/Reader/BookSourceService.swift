@@ -139,10 +139,17 @@ struct BookSourceService {
             }
         }
         let containers = try BookRuleEngine.nodes(source.ruleToc.chapterList, html: html)
-        // 诊断日志挂在主线程上：AppDiagnostics 是 MainActor，这里在后台解析线程。
-        let summary = "目录 源=\(source.name) toc=\(AppDiagnostics.safeURL(baseURL)) 规则=\(source.ruleToc.chapterList.prefix(80)) 容器=\(containers.count) html长度=\(html.count)"
+        // 诊断日志整串放在主线程构造：AppDiagnostics 及其 safeURL 都是 MainActor 隔离。
+        let count = containers.count
+        let htmlLength = html.count
+        let rulePreview = String(source.ruleToc.chapterList.prefix(80))
+        let name = source.name
         await MainActor.run {
-            AppDiagnostics.shared.log("READER", summary, deduplicateFor: 0)
+            AppDiagnostics.shared.log(
+                "READER",
+                "目录 源=\(name) toc=\(AppDiagnostics.safeURL(baseURL)) 规则=\(rulePreview) 容器=\(count) html长度=\(htmlLength)",
+                deduplicateFor: 0
+            )
         }
         return containers.compactMap { node in
             let title = BookRuleEngine.first(source.ruleToc.chapterName, node: node, baseURL: baseURL)
