@@ -75,6 +75,45 @@ enum BookRuleEngine {
         return values(base + "@html", html: html, baseURL: nil).first ?? ""
     }
 
+    /// 列表容器可能是 HTML 节点，也可能是 JSON 数组里的对象，两者走不同的取值方式。
+    enum Node {
+        case element(Element)
+        case json(Any)
+    }
+
+    /// 选列表：`$` 开头按 JSONPath 切 JSON，其余按 CSS 选节点。
+    static func nodes(_ rule: String, html: String) throws -> [Node] {
+        guard !rule.isEmpty else { return [] }
+        let cleaned = cleanListRule(rule)
+        if cleaned.hasPrefix("$") {
+            guard let data = html.data(using: .utf8),
+                  let root = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+                return []
+            }
+            return JSONPath.query(cleaned, root: root).map { Node.json($0) }
+        }
+        let document = try SwiftSoup.parse(html)
+        return try document.select(cleaned).array().map { Node.element($0) }
+    }
+
+    /// 在一个列表节点上取字段。
+    static func first(_ rule: String, node: Node, baseURL: URL?) -> String {
+        switch node {
+        case .element(let element):
+            return first(rule, element: element, baseURL: baseURL)
+        case .json(let value):
+            let trimmed = rule.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return "" }
+            // 规则里允许简写：`title` / `.title` 都当 `$.title`。
+            var path = trimmed
+            if !path.hasPrefix("$") {
+                path = path.hasPrefix(".") ? "$" + path : "$." + path
+            }
+            guard let first = JSONPath.query(path, root: value).first else { return "" }
+            return JSONPath.string(first)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+    }
+
     /// 取列表容器：先按 `bookList` / `chapterList` 选中节点，再对每个节点套子规则。
     static func elements(_ rule: String, html: String) throws -> [Element] {
         guard !rule.isEmpty else { return [] }

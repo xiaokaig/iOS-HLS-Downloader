@@ -171,22 +171,38 @@ struct ReaderHomeView: View {
         isSearching = true
         searchTask = Task {
             var collected: [BookCandidate] = []
-            await withTaskGroup(of: [BookCandidate].self) { group in
+            var failureCount = 0
+            var failureSamples: [String] = []
+            await withTaskGroup(of: (String, [BookCandidate], String?).self) { group in
                 for source in sources {
                     group.addTask {
-                        (try? await BookSourceService.search(keyword: key, source: source)) ?? []
+                        do {
+                            let list = try await BookSourceService.search(keyword: key, source: source)
+                            return (source.name, list, list.isEmpty ? "无结果" : nil)
+                        } catch {
+                            return (source.name, [], error.localizedDescription)
+                        }
                     }
                 }
-                for await batch in group {
+                for await (name, batch, failure) in group {
                     if Task.isCancelled { break }
                     collected.append(contentsOf: batch)
+                    if failure != nil {
+                        failureCount += 1
+                        if failureSamples.count < 3 {
+                            failureSamples.append("\(name)：\(failure ?? "")")
+                        }
+                    }
                 }
             }
             guard !Task.isCancelled else { return }
             results = collected
             isSearching = false
             message = collected.isEmpty ? "没有搜到结果，换个关键词或换书源试试。" : nil
-            AppDiagnostics.shared.log("READER", "搜索 \(key) 共\(collected.count)条 源\(sources.count)个")
+            AppDiagnostics.shared.log(
+                "READER",
+                "搜索 \(key) 共\(collected.count)条 源\(sources.count)个 失败\(failureCount)个 \(failureSamples.joined(separator: "；"))"
+            )
         }
     }
 }

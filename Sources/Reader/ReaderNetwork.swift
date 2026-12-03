@@ -7,15 +7,22 @@ enum ReaderNetwork {
 
     static func fetch(_ url: URL, headers: [String: String], referer: URL? = nil, timeout: TimeInterval = 15) async throws -> (html: String, finalURL: URL) {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
-        var merged = headers
-        if merged.keys.first(where: { $0.lowercased() == "user-agent" }) == nil {
-            merged["User-Agent"] = defaultUserAgent
-        }
-        if merged.keys.first(where: { $0.lowercased() == "accept" }) == nil {
-            merged["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-        }
-        for (key, value) in merged {
+        for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
+        }
+        return try await fetch(request, referer: referer, timeout: timeout)
+    }
+
+    /// 直接发一条构造好的请求：书源里的搜索 POST、带 body 的规则都走这里。
+    static func fetch(_ request: URLRequest, referer: URL? = nil, timeout: TimeInterval = 15) async throws -> (html: String, finalURL: URL) {
+        var request = request
+        request.timeoutInterval = timeout
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        if request.value(forHTTPHeaderField: "User-Agent") == nil {
+            request.setValue(defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        }
+        if request.value(forHTTPHeaderField: "Accept") == nil {
+            request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         }
         if let referer {
             request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer")
@@ -29,7 +36,10 @@ enum ReaderNetwork {
         }
         let contentType = http.value(forHTTPHeaderField: "Content-Type")
         let html = decode(data, contentType: contentType)
-        return (html, http.url ?? url)
+        guard let finalURL = http.url ?? request.url else {
+            throw BookSourceError.network("响应地址缺失")
+        }
+        return (html, finalURL)
     }
 
     static func decode(_ data: Data, contentType: String?) -> String {

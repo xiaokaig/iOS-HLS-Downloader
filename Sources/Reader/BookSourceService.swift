@@ -9,39 +9,87 @@ struct BookSourceService {
     static func search(keyword: String, source: BookSource, page: Int = 1) async throws -> [BookCandidate] {
         guard !source.searchUrl.isEmpty else { throw BookSourceError.emptyRule("searchUrl") }
         guard !source.ruleSearch.bookList.isEmpty else { throw BookSourceError.emptyRule("ruleSearch.bookList") }
-        let url = try searchURL(keyword: keyword, source: source, page: page)
-        let (html, finalURL) = try await ReaderNetwork.fetch(url, headers: source.header, referer: URL(string: source.url))
-        let containers = try BookRuleEngine.elements(source.ruleSearch.bookList, html: html)
+        let request = try searchRequest(keyword: keyword, source: source, page: page)
+        let (html, finalURL) = try await ReaderNetwork.fetch(request, referer: URL(string: source.url))
+        let containers = try BookRuleEngine.nodes(source.ruleSearch.bookList, html: html)
         let pageURL = finalURL
-        return containers.compactMap { element in
-            let name = BookRuleEngine.first(source.ruleSearch.name, element: element, baseURL: pageURL)
-            let bookURL = BookRuleEngine.first(source.ruleSearch.bookUrl, element: element, baseURL: pageURL)
-            guard !name.isEmpty, !bookURL.isEmpty, let resolved = URL(string: bookURL) else { return nil }
+        return containers.compactMap { node in
+            let name = BookRuleEngine.first(source.ruleSearch.name, node: node, baseURL: pageURL)
+            let rawURL = BookRuleEngine.first(source.ruleSearch.bookUrl, node: node, baseURL: pageURL)
+            let bookURL = absolute(rawURL, base: pageURL)
+            guard !name.isEmpty, !bookURL.isEmpty, URL(string: bookURL) != nil else { return nil }
             return BookCandidate(
                 name: name,
-                author: BookRuleEngine.first(source.ruleSearch.author, element: element, baseURL: pageURL),
-                coverURL: BookRuleEngine.first(source.ruleSearch.coverUrl, element: element, baseURL: pageURL),
-                intro: BookRuleEngine.first(source.ruleSearch.intro, element: element, baseURL: pageURL),
-                kind: BookRuleEngine.first(source.ruleSearch.kind, element: element, baseURL: pageURL),
-                lastChapter: BookRuleEngine.first(source.ruleSearch.lastChapter, element: element, baseURL: pageURL),
-                bookURL: resolved.absoluteString,
+                author: BookRuleEngine.first(source.ruleSearch.author, node: node, baseURL: pageURL),
+                coverURL: absolute(BookRuleEngine.first(source.ruleSearch.coverUrl, node: node, baseURL: pageURL), base: pageURL),
+                intro: BookRuleEngine.first(source.ruleSearch.intro, node: node, baseURL: pageURL),
+                kind: BookRuleEngine.first(source.ruleSearch.kind, node: node, baseURL: pageURL),
+                lastChapter: BookRuleEngine.first(source.ruleSearch.lastChapter, node: node, baseURL: pageURL),
+                bookURL: bookURL,
                 sourceID: source.id,
                 sourceName: source.name
             )
         }
     }
 
-    private static func searchURL(keyword: String, source: BookSource, page: Int) throws -> URL {
+    /// 书源规则经常给相对路径，统一按当前页补成绝对地址。
+    private static func absolute(_ raw: String, base: URL?) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed.hasPrefix("//") { return "https:" + trimmed }
+        if let url = URL(string: trimmed), url.scheme != nil { return trimmed }
+        guard let base else { return trimmed }
+        return URL(string: trimmed, relativeTo: base)?.absoluteURL.absoluteString ?? trimmed
+    }
+
+    /// 书源地址后面可以跟一段 JSON 选项，最常见的写法是
+    /// `https://x/search,{"method":"POST","body":"key={{key}}"}`，不解析这段就只能发 GET，
+    /// 大量站在搜索上是 POST，会全部搜不到。
+    private static func searchRequest(keyword: String, source: BookSource, page: Int) throws -> URLRequest {
         let encoded = keyword.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? keyword
         var path = source.searchUrl
-            .replacingOccurrences(of: "{{key}}", with: encoded)
-            .replacingOccurrences(of: "{{page}}", with: "\(page)")
-            .replacingOccurrences(of: "{{baseUrl}}", with: source.url)
+        var options: [String: Any] = [:]
+        if let comma = path.range(of: ",{", options: .backwards) {
+            let jsonText = String(path[path.index(after: comma.lowerBound)...])
+            if let data = jsonText.data(using: .utf8),
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                options = object
+                path = String(path[..<comma.lowerBound])
+            }
+        }
+
+        func expand(_ value: String) -> String {
+            value.replacingOccurrences(of: "{{key}}", with: encoded)
+                .replacingOccurrences(of: "{{page}}", with: "\(page)")
+                .replacingOccurrences(of: "{{baseUrl}}", with: source.url)
+        }
+
+        path = expand(path)
         if path.hasPrefix("/") {
             path = source.url.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + path
         }
         guard let url = URL(string: path) else { throw BookSourceError.invalidURL }
-        return url
+
+        var request = URLRequest(url: url)
+        let method = ((options["method"] as? String) ?? "GET").uppercased()
+        request.httpMethod = method
+        if let body = options["body"] as? String {
+            let expanded = expand(body)
+            request.httpBody = expanded.data(using: .utf8)
+            if request.value(forHTTPHeaderField: "Content-Type") == nil {
+                request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            }
+        }
+        var headers = source.header
+        if let extra = options["headers"] as? [String: Any] {
+            for (key, value) in extra {
+                if let text = value as? String, !text.isEmpty { headers[key] = text }
+            }
+        }
+        for (key, value) in headers {
+            request.setValue(value, forHTTPHeaderField: key)
+        }
+        return request
     }
 
     // MARK: 详情 + 目录
@@ -52,8 +100,8 @@ struct BookSourceService {
         let info = source.ruleBookInfo
         let name = BookRuleEngine.first(info.name, html: html, baseURL: finalURL)
         let intro = BookRuleEngine.first(info.intro, html: html, baseURL: finalURL)
-        let cover = BookRuleEngine.first(info.coverUrl, html: html, baseURL: finalURL)
-        var tocURL = BookRuleEngine.first(info.tocUrl, html: html, baseURL: finalURL)
+        let cover = absolute(BookRuleEngine.first(info.coverUrl, html: html, baseURL: finalURL), base: finalURL)
+        var tocURL = absolute(BookRuleEngine.first(info.tocUrl, html: html, baseURL: finalURL), base: finalURL)
         if tocURL.isEmpty { tocURL = finalURL.absoluteString }
         let chapters = try await chapters(tocURL: tocURL, source: source, fallbackHTML: html, fallbackURL: finalURL)
         return BookDetail(
@@ -79,10 +127,11 @@ struct BookSourceService {
                 baseURL = result.finalURL
             }
         }
-        let containers = try BookRuleEngine.elements(source.ruleToc.chapterList, html: html)
-        return containers.compactMap { element in
-            let title = BookRuleEngine.first(source.ruleToc.chapterName, element: element, baseURL: baseURL)
-            let link = BookRuleEngine.first(source.ruleToc.chapterUrl, element: element, baseURL: baseURL)
+        let containers = try BookRuleEngine.nodes(source.ruleToc.chapterList, html: html)
+        return containers.compactMap { node in
+            let title = BookRuleEngine.first(source.ruleToc.chapterName, node: node, baseURL: baseURL)
+            let rawLink = BookRuleEngine.first(source.ruleToc.chapterUrl, node: node, baseURL: baseURL)
+            let link = absolute(rawLink, base: baseURL)
             guard !title.isEmpty, !link.isEmpty, URL(string: link) != nil else { return nil }
             return BookChapter(title: title, url: link)
         }
