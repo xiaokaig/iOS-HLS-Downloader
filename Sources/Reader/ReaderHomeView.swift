@@ -5,6 +5,7 @@ import SwiftUI
 struct ReaderHomeView: View {
     @ObservedObject private var library = OPDSLibraryStore.shared
     @ObservedObject private var catalogs = OPDSCatalogStore.shared
+    @ObservedObject private var comicHistory = ComicHistoryStore.shared
     @Environment(\.dismiss) private var dismiss
 
     @AppStorage("reader.tab") private var tab: Int = 0
@@ -13,6 +14,7 @@ struct ReaderHomeView: View {
 
     @State private var showingAdd = false
     @State private var openedBook: LocalEPUBBook?
+    @State private var openedComic: OPDSEntry?
     @State private var path: [OPDSCatalog] = []
 
     private var bookCatalogs: [OPDSCatalog] { catalogs.catalogs(of: "book") }
@@ -63,6 +65,9 @@ struct ReaderHomeView: View {
             }
             .fullScreenCover(item: $openedBook) { book in
                 EpubReaderView(book: book)
+            }
+            .fullScreenCover(item: $openedComic) { entry in
+                ComicReaderView(entry: entry)
             }
         }
         .readerPaperBackground()
@@ -191,6 +196,56 @@ struct ReaderHomeView: View {
         .buttonStyle(.plain)
     }
 
+    private func comicResumeCard(_ recent: ComicRecent) -> some View {
+        Button {
+            openedComic = recent.entry
+        } label: {
+            HStack(spacing: 14) {
+                ReaderCover(url: recent.entry.coverURL.isEmpty ? nil : recent.entry.coverURL,
+                            width: 76, height: 106)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("继续阅读")
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(1.6)
+                        .foregroundStyle(ReaderTheme.accent)
+                    Text(recent.entry.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(ReaderTheme.ink)
+                        .lineLimit(1)
+                        .padding(.top, 5)
+                    Text("第 \(recent.page + 1)/\(max(recent.entry.pageCount, 1)) 页")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(ReaderTheme.dim)
+                        .lineLimit(1)
+                        .padding(.top, 3)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Rectangle().fill(ReaderTheme.hairline).frame(height: 2)
+                            Rectangle().fill(ReaderTheme.accent)
+                                .frame(width: max(2, geo.size.width * comicProgress(recent)), height: 2)
+                        }
+                    }
+                    .frame(height: 2)
+                    .padding(.top, 12)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(14)
+            .background(ReaderTheme.shell, in: RoundedRectangle(cornerRadius: 2, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .strokeBorder(ReaderTheme.hairlineSoft, lineWidth: 1)
+            )
+            .padding(.horizontal, 22)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func comicProgress(_ recent: ComicRecent) -> Double {
+        let total = max(recent.entry.pageCount, 1)
+        return min(max(Double(recent.page + 1) / Double(total), 0), 1)
+    }
+
     private func bookRow(_ book: LocalEPUBBook) -> some View {
         HStack(spacing: 14) {
             ReaderCover(url: library.coverURL(for: book)?.absoluteString, width: 42, height: 60)
@@ -223,6 +278,12 @@ struct ReaderHomeView: View {
                 .padding(.horizontal, 22)
                 .padding(.top, 12)
                 .padding(.bottom, 8)
+
+            if let recent = comicHistory.recent {
+                comicResumeCard(recent)
+                    .padding(.top, 6)
+                    .padding(.bottom, 2)
+            }
 
             if let catalog = activeComic {
                 OPDSFeedPage(

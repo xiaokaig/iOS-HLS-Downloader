@@ -46,14 +46,21 @@ struct ComicReaderView: View {
         }
         .statusBarHidden(!controlsVisible)
         .onAppear {
+            // 接着上次那页看；书库点进来和首页卡片点进来走同一条路。
+            if page == 0, let saved = ComicHistoryStore.shared.page(for: entry.id), saved > 0 {
+                page = min(saved, pageCount - 1)
+            }
             scheduleAutoHide()
             prefetch(around: page)
+            ComicHistoryStore.shared.touch(entry, page: page)
         }
         .onChange(of: page) { value in
             prefetch(around: value)
+            ComicHistoryStore.shared.touch(entry, page: value)
         }
         .onDisappear {
             hideTask?.cancel()
+            ComicHistoryStore.shared.touch(entry, page: page)
             // 只在这次真的转过方向时才复位，免得把别处的横屏也掰回来。
             if isLandscape { applyOrientation(landscape: false) }
         }

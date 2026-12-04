@@ -2,7 +2,7 @@ import Foundation
 import SwiftSoup
 
 /// OPDS 1.2（Atom）条目。Kavita、Calibre-Web、Komga 都是这套。
-struct OPDSEntry: Identifiable, Hashable {
+struct OPDSEntry: Identifiable, Hashable, Codable {
     let id: String
     let title: String
     let author: String
