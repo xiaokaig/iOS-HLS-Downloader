@@ -152,8 +152,12 @@ struct PagedTextSurface: UIViewRepresentable {
 
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let view = gesture.view else { return }
-            let point = gesture.location(in: view)
-            onTap(point.x, view.bounds.width)
+            // 关键：不能用 location(in: collectionView)。滚动视图的坐标原点跟着 contentOffset 走，
+            // 翻到第 N 页后同一个屏幕位置算出来的 x 会大出 N 个页宽，于是点哪都落进右半边 → 一律往后翻。
+            // 改在父视图（固定不动）里取点，再减去容器自己的左边距。
+            let point = gesture.location(in: view.superview)
+            let x = point.x - view.frame.minX
+            onTap(x, max(view.bounds.width, 1))
         }
     }
 }
