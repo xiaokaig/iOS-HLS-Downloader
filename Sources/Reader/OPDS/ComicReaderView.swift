@@ -125,9 +125,13 @@ struct ComicReaderView: View {
                 Button {
                     toggleOrientation()
                 } label: {
-                    Image(systemName: isLandscape ? "rectangle.portrait" : "rectangle.landscape")
-                        .font(.system(size: 14, weight: .semibold))
+                    // 原来用 rectangle.portrait / rectangle.landscape 表示“切到哪个方向”，
+                    // 这两个符号本身是极细的空心矩形，压在黑底上几乎看不见，看着就像按钮没了。
+                    // 换成旋转箭头，语义更直接，粗细也和旁边的 X 一致。
+                    Image(systemName: "rotate.right")
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
+                        .rotationEffect(.degrees(isLandscape ? -90 : 0))
                         .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
                 }
