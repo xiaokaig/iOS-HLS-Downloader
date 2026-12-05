@@ -561,9 +561,11 @@ struct HLSPlayerScreen: View {
         switch dragAxis {
         case .seek:
             let span = max(windowWidth, 1)
-            // 横滑一整屏宽 ≈ ±180 秒，短距离拖动也能精确到 1-2 秒。
-            let offset = Double(dx / span) * 180
+            // 一整屏宽 ≈ 总时长的一半：几分钟的短剧不会被一滑跳掉半集，
+            // 一两小时的长片也不用反复滑十几次。区间卡在 3 分钟到 60 分钟。
             let total = max(lastKnownPlaybackDuration, 0)
+            let fullSpan: Double = total > 0 ? min(max(total * 0.5, 180), 3600) : 180
+            let offset = Double(dx / span) * fullSpan
             var target = seekStartPosition + offset
             target = max(target, 0)
             if total > 0 { target = min(target, total) }
