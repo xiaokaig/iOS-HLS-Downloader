@@ -202,26 +202,18 @@ struct HLSPlayerScreen: View {
             )
             .simultaneousGesture(
                 SpatialTapGesture(count: 2)
-                    .onEnded { value in
+                    .onEnded { _ in
                         guard !isLocked else { return }
                         pendingTapTask?.cancel()
                         pendingTapTask = nil
                         lastDoubleTapDate = Date()
                         withAnimation(.easeInOut(duration: 0.18)) { controlsVisible = true }
-                        // 三区：左右三分之一还是快退/快进 10 秒，中间三分之一双击暂停或继续。
-                        // 原来只有左右两半，中间双击也被当成 seek，想暂停只能去按控制栏。
-                        let third = max(windowWidth / 3, 1)
-                        let tapX = value.location.x
-                        if tapX < third {
-                            jump(by: -10)
-                        } else if tapX > windowWidth - third {
-                            jump(by: 10)
-                        } else {
-                            let willPause = usesVLC ? vlcIsPlaying : avIsPlaying
-                            togglePlayback()
-                            // 暂停后别让控制栏自己淡出，用户多半还要按播放或拖进度。
-                            if willPause { hideControlsTask?.cancel() }
-                        }
+                        // 双击就是暂停/继续，不分区域：原来左右半屏各自快退/快进 10 秒，
+                        // 想暂停只能去点控制栏，手势和主诉求反了。
+                        let willPause = usesVLC ? vlcIsPlaying : avIsPlaying
+                        togglePlayback()
+                        // 暂停后别让控制栏自己淡出，用户多半还要按播放或拖进度。
+                        if willPause { hideControlsTask?.cancel() }
                     }
             )
             .simultaneousGesture(
