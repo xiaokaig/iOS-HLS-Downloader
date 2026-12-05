@@ -945,15 +945,43 @@ struct HLSPlayerScreen: View {
            filteredPlaylistSourceURL == activePlayback.url,
            filteredPlaylistURL != nil {
             filteredPlaybackWatchdog = Task { @MainActor in
-                // 原来 12 秒：这类站的广告是明文挂另一台 CDN，正片要单独拉 AES key，
-                // 首次起播本来就慢，12 秒常常还没 ready 就被判失败、退回带广告的原始列表。
-                try? await Task.sleep(nanoseconds: 25_000_000_000)
-                guard !Task.isCancelled else { return }
+                // 这类站首片 2~3MB、key 单独一次请求，起播本来就慢。
+                // 固定超时两头不讨好：短了把能播的判死，长了让真失败的黑屏干等。
+                // 改成看缓冲有没有进展：连续 5 秒一点没涨就判定卡死并回退，有进展就继续等（上限 25 秒）。
+                var lastLoaded = 0.0
+                var stagnantSeconds = 0
+                let deadline = Date().addingTimeInterval(25)
+                while Date() < deadline {
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    if Task.isCancelled { return }
+                    let current = activePlayback.url
+                    guard filteredPlaylistSourceURL == current,
+                          playerItemStatus != .readyToPlay else { return }
+                    let loaded = player?.currentItem?.loadedTimeRanges.last?.timeRangeValue.end.seconds ?? 0
+                    if loaded > lastLoaded + 0.01 {
+                        lastLoaded = loaded
+                        stagnantSeconds = 0
+                    } else {
+                        stagnantSeconds += 1
+                    }
+                    // 缓冲已经涨到能起播还没 ready，说明不是卡在网络上，再多给几秒。
+                    if stagnantSeconds >= 5, lastLoaded <= 0.01 {
+                        let reason = player?.currentItem?.error?.localizedDescription ?? "无 error"
+                        AppDiagnostics.shared.log("TVBOX", "过滤后播放列表 5 秒无任何缓冲进展（status=\(playerItemStatus.rawValue)，error=\(reason)），回退原始列表")
+                        adFilterFailedSourceURL = current
+                        if let stale = filteredPlaylistURL { try? FileManager.default.removeItem(at: stale) }
+                        filteredPlaylistURL = nil
+                        filteredPlaylistSourceURL = nil
+                        playerErrorMessage = nil
+                        configureAVPlayer()
+                        return
+                    }
+                }
                 let current = activePlayback.url
                 guard filteredPlaylistSourceURL == current,
                       playerItemStatus != .readyToPlay else { return }
                 let reason = player?.currentItem?.error?.localizedDescription ?? "无 error"
-                AppDiagnostics.shared.log("TVBOX", "过滤后播放列表 25 秒未就绪（status=\(playerItemStatus.rawValue)，error=\(reason)），回退原始列表")
+                AppDiagnostics.shared.log("TVBOX", "过滤后播放列表 25 秒未就绪（status=\(playerItemStatus.rawValue)，缓冲=\(String(format: "%.1f", lastLoaded)) 秒，error=\(reason)），回退原始列表")
                 adFilterFailedSourceURL = current
                 if let stale = filteredPlaylistURL { try? FileManager.default.removeItem(at: stale) }
                 filteredPlaylistURL = nil

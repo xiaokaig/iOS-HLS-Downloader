@@ -985,6 +985,11 @@ final class HLSDownloadManager: ObservableObject {
         let group = DispatchGroup()
         var failure: Error?
         let lock = NSLock()
+        // 混入广告的源很常见：片头广告是 862x480 横屏，正片是 720x1282 竖屏。
+        // 直通时容器按第一段轨道定型，两种尺寸一起搬进去，成品就变成横向宽条。
+        // 这里把尺寸和首段不一样的样本丢掉，宁可少几秒，也不让整片变形。
+        let firstDimensions = videoHint.map { CMVideoFormatDescriptionGetDimensions($0) }
+        var droppedMismatched = 0
 
         func startPump(_ output: AVAssetReaderTrackOutput, _ input: AVAssetWriterInput) {
             group.enter()
@@ -1003,6 +1008,14 @@ final class HLSDownloadManager: ObservableObject {
                         input.markAsFinished()
                         group.leave()
                         return
+                    }
+                    if let firstDimensions,
+                       let format = CMSampleBufferGetFormatDescription(sample) {
+                        let dims = CMVideoFormatDescriptionGetDimensions(format)
+                        if dims.width != firstDimensions.width || dims.height != firstDimensions.height {
+                            droppedMismatched += 1
+                            continue
+                        }
                     }
                     if !input.append(sample) {
                         lock.lock()
@@ -1045,6 +1058,17 @@ final class HLSDownloadManager: ObservableObject {
         done.wait()
         guard writer.status == .completed else {
             throw remuxError("MP4 写盘未完成（status=\(writer.status.rawValue)）：\(writer.error?.localizedDescription ?? "未知原因")")
+        }
+        let outputDims = videoHint.map { CMVideoFormatDescriptionGetDimensions($0) }
+        let dimsText = outputDims.map { "\($0.width)x\($0.height)" } ?? "未知"
+        if droppedMismatched > 0 {
+            Task {
+                await AppDiagnostics.shared.log("HLSRemux", "丢弃 \(droppedMismatched) 个尺寸不一致的样本（成品按 \(dimsText) 定型），源里可能混入了广告分片")
+            }
+        } else {
+            Task {
+                await AppDiagnostics.shared.log("HLSRemux", "直通封装完成，画面 \(dimsText)，未发现尺寸不一致样本")
+            }
         }
     }
 
