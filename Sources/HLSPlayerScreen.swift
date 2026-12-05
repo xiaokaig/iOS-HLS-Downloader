@@ -20,6 +20,7 @@ private struct AVPlayerSurface: UIViewRepresentable {
         let view = AVPlayerLayerContainer()
         view.playerLayer.videoGravity = .resizeAspect
         view.playerLayer.player = player
+        PlayerPictureInPicture.shared.attach(layer: view.playerLayer)
         return view
     }
 
@@ -49,6 +50,7 @@ struct HLSPlayerScreen: View {
     let onClose: () -> Void
 
     @State private var activePlayback: TVBoxPlayback?
+    @StateObject private var pip = PlayerPictureInPicture.shared
     private enum PlayerPanel { case more, orientation }
 
     @State private var showingEpisodePicker = false
@@ -429,6 +431,7 @@ struct HLSPlayerScreen: View {
             }
         }
         .onDisappear {
+            PlayerPictureInPicture.shared.detach()
             requestOrientation(.automatic)
             itemObservation = nil
             timeControlObservation = nil
@@ -468,6 +471,18 @@ struct HLSPlayerScreen: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭播放器")
+
+                if pip.isSupported {
+                    Button(action: { pip.toggle() }) {
+                        Image(systemName: pip.isActive ? "pip.exit" : "pip.enter")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(pip.isActive ? "退出画中画" : "画中画")
+                }
 
                 Spacer(minLength: 8)
 

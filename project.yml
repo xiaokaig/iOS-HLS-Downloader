@@ -47,6 +47,9 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        # 画中画：App 退到后台后要继续解码播放，必须声明 audio 后台模式。
+        UIBackgroundModes:
+          - audio
         # 浏览器要能打开只有 http 的站点。只放开 WKWebView 里的明文加载，
         # App 自身的 URLSession 仍然强制 HTTPS（-1022 就是这里默认策略拦掉的）。
         NSAppTransportSecurity:
