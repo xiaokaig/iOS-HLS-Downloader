@@ -916,9 +916,18 @@ struct HLSPlayerScreen: View {
         }
     }
 
+    /// 默认音频会话是 ambient，会被手机侧边的静音开关一并静音。
+    /// 视频播放要显式声明成 playback，静音时也能出声（VLC 那条路径早就这么设了）。
+    private static func activatePlaybackAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
+        try? session.setActive(true)
+    }
+
     @MainActor
     private func configureAVPlayer() {
         guard !usesVLC else { return }
+        Self.activatePlaybackAudioSession()
         itemObservation = nil
         timeControlObservation = nil
         player?.pause()
