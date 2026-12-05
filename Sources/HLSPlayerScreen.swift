@@ -945,12 +945,15 @@ struct HLSPlayerScreen: View {
            filteredPlaylistSourceURL == activePlayback.url,
            filteredPlaylistURL != nil {
             filteredPlaybackWatchdog = Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 12_000_000_000)
+                // 原来 12 秒：这类站的广告是明文挂另一台 CDN，正片要单独拉 AES key，
+                // 首次起播本来就慢，12 秒常常还没 ready 就被判失败、退回带广告的原始列表。
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
                 guard !Task.isCancelled else { return }
                 let current = activePlayback.url
                 guard filteredPlaylistSourceURL == current,
                       playerItemStatus != .readyToPlay else { return }
-                AppDiagnostics.shared.log("TVBOX", "过滤后播放列表 12 秒未就绪（status=\(playerItemStatus.rawValue)），回退原始列表")
+                let reason = player?.currentItem?.error?.localizedDescription ?? "无 error"
+                AppDiagnostics.shared.log("TVBOX", "过滤后播放列表 25 秒未就绪（status=\(playerItemStatus.rawValue)，error=\(reason)），回退原始列表")
                 adFilterFailedSourceURL = current
                 if let stale = filteredPlaylistURL { try? FileManager.default.removeItem(at: stale) }
                 filteredPlaylistURL = nil
