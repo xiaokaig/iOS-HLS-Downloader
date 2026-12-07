@@ -107,10 +107,10 @@ enum HLSPlaybackAdFilter {
         // 优先用本地 HTTP 提供：AVPlayer 读 file:// 的列表时，远端 AES key 常常拉不动，
         // 表现是一直转圈然后判超时回退。走 127.0.0.1 就和在线播放完全一致了。
         if let served = LocalPlaylistServer.shared.url(forPlaylist: body, id: String(digest.prefix(16))) {
-            AppDiagnostics.shared.log("ADFILTER", "过滤列表改由本地 http 提供：\(served.absoluteString)")
+            await AppDiagnostics.shared.log("ADFILTER", "过滤列表改由本地 http 提供：\(served.absoluteString)")
             return Result(playlistURL: served, removedSegmentCount: removedCount)
         }
-        AppDiagnostics.shared.log("ADFILTER", "本地 http 未就绪，过滤列表仍用文件地址")
+        await AppDiagnostics.shared.log("ADFILTER", "本地 http 未就绪，过滤列表仍用文件地址")
         return Result(playlistURL: destination, removedSegmentCount: removedCount)
     }
 
