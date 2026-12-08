@@ -123,7 +123,7 @@ final class BrowserLibraryStore: ObservableObject {
     }
 
     /// 导入书签：按 URL 去重，文件夹按名字复用，没有就新建。
-    func importBookmarks(_ items: [(title: String, url: String, folder: String?)]) -> (added: Int, skipped: Int, folders: Int) {
+    func importBookmarks(_ items: [BookmarkTransfer.ImportedItem]) -> (added: Int, skipped: Int, folders: Int) {
         var existingURLs = Set(bookmarks.map { $0.url })
         var folderIDsByName: [String: UUID] = [:]
         for folder in bookmarkFolders { folderIDsByName[folder.name] = folder.id }
