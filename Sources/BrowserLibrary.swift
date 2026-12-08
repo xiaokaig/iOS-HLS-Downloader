@@ -6,6 +6,14 @@ struct BrowserBookmark: Identifiable, Codable, Equatable {
     var title: String
     var url: String
     var createdAt = Date()
+    /// 旧数据没有这个字段，解码时给 nil，自动归到「未分类」。
+    var folderID: UUID? = nil
+}
+
+struct BrowserBookmarkFolder: Identifiable, Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var createdAt = Date()
 }
 
 struct BrowsingHistoryEntry: Identifiable, Codable, Equatable {
@@ -26,15 +34,18 @@ struct DownloadHistoryEntry: Identifiable, Codable, Equatable {
 @MainActor
 final class BrowserLibraryStore: ObservableObject {
     @Published private(set) var bookmarks: [BrowserBookmark] = []
+    @Published private(set) var bookmarkFolders: [BrowserBookmarkFolder] = []
     @Published private(set) var browsingHistory: [BrowsingHistoryEntry] = []
     @Published private(set) var history: [DownloadHistoryEntry] = []
 
     private let bookmarksKey = "browserBookmarks.v1"
+    private let bookmarkFoldersKey = "browserBookmarkFolders.v1"
     private let browsingHistoryKey = "browsingHistory.v1"
     private let historyKey = "downloadHistory.v1"
 
     init() {
         bookmarks = Self.load([BrowserBookmark].self, key: bookmarksKey, defaultValue: [])
+        bookmarkFolders = Self.load([BrowserBookmarkFolder].self, key: bookmarkFoldersKey, defaultValue: [])
         browsingHistory = Self.load([BrowsingHistoryEntry].self, key: browsingHistoryKey, defaultValue: [])
         history = Self.load([DownloadHistoryEntry].self, key: historyKey, defaultValue: [])
     }
@@ -64,13 +75,94 @@ final class BrowserLibraryStore: ObservableObject {
         bookmarks.contains { $0.url == url.absoluteString }
     }
 
-    func addBookmark(url: URL, title: String) {
+    func addBookmark(url: URL, title: String, folderID: UUID? = nil) {
         if let index = bookmarks.firstIndex(where: { $0.url == url.absoluteString }) {
             bookmarks[index].title = title
+            if let folderID { bookmarks[index].folderID = folderID }
         } else {
-            bookmarks.insert(BrowserBookmark(title: title, url: url.absoluteString), at: 0)
+            bookmarks.insert(
+                BrowserBookmark(title: title, url: url.absoluteString, folderID: folderID),
+                at: 0
+            )
         }
         persist(bookmarks, key: bookmarksKey)
+    }
+
+    // MARK: - 文件夹
+
+    @discardableResult
+    func createFolder(name: String) -> BrowserBookmarkFolder {
+        let folder = BrowserBookmarkFolder(name: name)
+        bookmarkFolders.append(folder)
+        persist(bookmarkFolders, key: bookmarkFoldersKey)
+        return folder
+    }
+
+    func renameFolder(_ id: UUID, to name: String) {
+        guard let index = bookmarkFolders.firstIndex(where: { $0.id == id }) else { return }
+        bookmarkFolders[index].name = name
+        persist(bookmarkFolders, key: bookmarkFoldersKey)
+    }
+
+    /// 删文件夹不删书签，里面的书签退回「未分类」。
+    func deleteFolder(_ id: UUID) {
+        bookmarkFolders.removeAll { $0.id == id }
+        persist(bookmarkFolders, key: bookmarkFoldersKey)
+        var touched = false
+        for index in bookmarks.indices where bookmarks[index].folderID == id {
+            bookmarks[index].folderID = nil
+            touched = true
+        }
+        if touched { persist(bookmarks, key: bookmarksKey) }
+    }
+
+    func moveBookmark(_ id: UUID, to folderID: UUID?) {
+        guard let index = bookmarks.firstIndex(where: { $0.id == id }) else { return }
+        bookmarks[index].folderID = folderID
+        persist(bookmarks, key: bookmarksKey)
+    }
+
+    /// 导入书签：按 URL 去重，文件夹按名字复用，没有就新建。
+    func importBookmarks(_ items: [(title: String, url: String, folder: String?)]) -> (added: Int, skipped: Int, folders: Int) {
+        var existingURLs = Set(bookmarks.map { $0.url })
+        var folderIDsByName: [String: UUID] = [:]
+        for folder in bookmarkFolders { folderIDsByName[folder.name] = folder.id }
+        var added = 0
+        var skipped = 0
+        var createdFolders = 0
+        var imported: [BrowserBookmark] = []
+        for item in items {
+            let trimmedURL = item.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedURL.isEmpty, URL(string: trimmedURL) != nil else { skipped += 1; continue }
+            guard !existingURLs.contains(trimmedURL) else { skipped += 1; continue }
+            existingURLs.insert(trimmedURL)
+            var folderID: UUID?
+            if let name = item.folder?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                if let existing = folderIDsByName[name] {
+                    folderID = existing
+                } else {
+                    let folder = BrowserBookmarkFolder(name: name)
+                    bookmarkFolders.append(folder)
+                    folderIDsByName[name] = folder.id
+                    folderID = folder.id
+                    createdFolders += 1
+                }
+            }
+            imported.append(
+                BrowserBookmark(
+                    title: item.title.isEmpty ? trimmedURL : item.title,
+                    url: trimmedURL,
+                    folderID: folderID
+                )
+            )
+            added += 1
+        }
+        if !imported.isEmpty {
+            bookmarks.insert(contentsOf: imported, at: 0)
+            persist(bookmarks, key: bookmarksKey)
+        }
+        if createdFolders > 0 { persist(bookmarkFolders, key: bookmarkFoldersKey) }
+        return (added, skipped, createdFolders)
     }
 
     func removeBookmark(_ id: UUID) {

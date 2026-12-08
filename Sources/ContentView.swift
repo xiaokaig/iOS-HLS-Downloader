@@ -3,6 +3,7 @@ import AVKit
 import AVFoundation
 import WebKit
 import UIKit
+import UniformTypeIdentifiers
 import Combine
 
 struct LocalVideoThumbnail: View {
@@ -318,6 +319,15 @@ struct ContentView: View {
     @State private var backupStatus = "备份会打包快捷入口、书签、阅读进度、视频源等配置"
     @State private var pendingRestoreFile: AListFile?
     @State private var showingRestoreConfirm = false
+    @State private var showingNewBookmarkFolder = false
+    @State private var newBookmarkFolderName = ""
+    @State private var showingBookmarkImporter = false
+    @State private var showingBookmarkExporter = false
+    @State private var bookmarkExportText = ""
+    @State private var bookmarkTransferNote: String?
+    @State private var movingBookmarkID: UUID?
+    @State private var editingFolderID: UUID?
+    @State private var editingFolderName = ""
     @State private var isTestingAList = false
     @AppStorage("uploadedFileURLs.v1") private var uploadedFileURLsJSON = ""
     @State private var renameTarget: URL?
@@ -1876,28 +1886,46 @@ struct ContentView: View {
         NavigationStack {
             Group {
                 if library.bookmarks.isEmpty {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
                         Image(systemName: "bookmark").font(.system(size: 40)).foregroundStyle(.tertiary)
                         Text("还没有书签").font(.headline)
-                        Text("浏览网页时点击地址栏旁的书签图标即可收藏。").font(.subheadline).foregroundStyle(.secondary)
+                        Text("浏览网页时点地址栏旁的书签图标即可收藏，也可以从浏览器导入。")
+                            .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                        Button("从浏览器导入") { showingBookmarkImporter = true }
+                            .buttonStyle(.bordered)
                     }
+                    .padding(24)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
-                        ForEach(library.bookmarks) { bookmark in
-                            Button {
-                                openLibraryPage(bookmark.url)
-                                showingBookmarks = false
-                            } label: {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(bookmark.title).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                    Text(bookmark.url).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                }.padding(.vertical, 4)
-                            }.buttonStyle(.plain)
-                            .swipeActions {
-                                Button(role: .destructive) { library.removeBookmark(bookmark.id) } label: {
-                                    Label("删除", systemImage: "trash")
+                        ForEach(library.bookmarkFolders) { folder in
+                            let items = library.bookmarks.filter { $0.folderID == folder.id }
+                            if !items.isEmpty {
+                                Section {
+                                    ForEach(items) { bookmarkRow($0) }
+                                } header: {
+                                    HStack {
+                                        Text(folder.name)
+                                        Spacer()
+                                        Menu {
+                                            Button("重命名") {
+                                                editingFolderID = folder.id
+                                                editingFolderName = folder.name
+                                            }
+                                            Button("删除文件夹", role: .destructive) {
+                                                library.deleteFolder(folder.id)
+                                            }
+                                        } label: {
+                                            Image(systemName: "ellipsis").font(.caption)
+                                        }
+                                    }
                                 }
+                            }
+                        }
+                        let loose = library.bookmarks.filter { $0.folderID == nil }
+                        if !loose.isEmpty {
+                            Section(library.bookmarkFolders.isEmpty ? "全部书签" : "未分类") {
+                                ForEach(loose) { bookmarkRow($0) }
                             }
                         }
                     }.listStyle(.insetGrouped)
@@ -1910,14 +1938,153 @@ struct ContentView: View {
                     Button("关闭") { showingBookmarks = false }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(currentPageIsBookmarked ? "取消收藏" : "收藏本页") {
-                        toggleCurrentBookmark()
+                    Menu {
+                        Button(currentPageIsBookmarked ? "取消收藏" : "收藏本页") { toggleCurrentBookmark() }
+                            .disabled(currentPageURL == nil)
+                        Divider()
+                        Button("新建文件夹", systemImage: "folder.badge.plus") {
+                            newBookmarkFolderName = ""
+                            showingNewBookmarkFolder = true
+                        }
+                        Button("导入书签", systemImage: "square.and.arrow.down") {
+                            showingBookmarkImporter = true
+                        }
+                        Button("导出书签", systemImage: "square.and.arrow.up") {
+                            bookmarkExportText = BookmarkTransfer.exportHTML(
+                                bookmarks: library.bookmarks,
+                                folders: library.bookmarkFolders
+                            )
+                            showingBookmarkExporter = true
+                        }
+                        .disabled(library.bookmarks.isEmpty)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
                     }
-                    .disabled(currentPageURL == nil)
                 }
             }
         }
         .presentationDetents([.medium, .large]).presentationDragIndicator(.visible)
+        .alert(
+            "重命名文件夹",
+            isPresented: Binding(
+                get: { editingFolderID != nil },
+                set: { if !$0 { editingFolderID = nil } }
+            )
+        ) {
+            TextField("文件夹名称", text: $editingFolderName)
+            Button("保存") {
+                let name = editingFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let id = editingFolderID, !name.isEmpty { library.renameFolder(id, to: name) }
+                editingFolderID = nil
+            }
+            Button("取消", role: .cancel) { editingFolderID = nil }
+        }
+        .alert("新建文件夹", isPresented: $showingNewBookmarkFolder) {
+            TextField("文件夹名称", text: $newBookmarkFolderName)
+            Button("创建") {
+                let name = newBookmarkFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { library.createFolder(name: name) }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "移动到",
+            isPresented: Binding(
+                get: { movingBookmarkID != nil },
+                set: { if !$0 { movingBookmarkID = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            ForEach(library.bookmarkFolders) { folder in
+                Button(folder.name) {
+                    if let id = movingBookmarkID { library.moveBookmark(id, to: folder.id) }
+                    movingBookmarkID = nil
+                }
+            }
+            Button("未分类") {
+                if let id = movingBookmarkID { library.moveBookmark(id, to: nil) }
+                movingBookmarkID = nil
+            }
+            Button("取消", role: .cancel) { movingBookmarkID = nil }
+        }
+        .fileImporter(
+            isPresented: $showingBookmarkImporter,
+            allowedContentTypes: [.html, .json, .plainText],
+            allowsMultipleSelection: false
+        ) { result in
+            handleBookmarkImport(result)
+        }
+        .fileExporter(
+            isPresented: $showingBookmarkExporter,
+            document: BookmarkHTMLDocument(text: bookmarkExportText),
+            contentType: .html,
+            defaultFilename: "bookmarks"
+        ) { result in
+            if case .success = result {
+                bookmarkTransferNote = "书签已导出，可以导入到 Safari、Chrome 或 Edge。"
+            }
+        }
+        .alert(
+            bookmarkTransferNote ?? "",
+            isPresented: Binding(
+                get: { bookmarkTransferNote != nil },
+                set: { if !$0 { bookmarkTransferNote = nil } }
+            )
+        ) {
+            Button("好", role: .cancel) { bookmarkTransferNote = nil }
+        }
+    }
+
+    @ViewBuilder
+    private func bookmarkRow(_ bookmark: BrowserBookmark) -> some View {
+        Button {
+            openLibraryPage(bookmark.url)
+            showingBookmarks = false
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(bookmark.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+                Text(bookmark.url).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+            }.padding(.vertical, 4)
+        }
+        .buttonStyle(.plain)
+        .swipeActions {
+            Button(role: .destructive) { library.removeBookmark(bookmark.id) } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                movingBookmarkID = bookmark.id
+            } label: {
+                Label("移动", systemImage: "folder")
+            }
+            .tint(.blue)
+        }
+    }
+
+    private func handleBookmarkImport(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result, let url = urls.first else { return }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            bookmarkTransferNote = "读取文件失败"
+            return
+        }
+        let text = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .isoLatin1)
+            ?? ""
+        guard !text.isEmpty else {
+            bookmarkTransferNote = "文件编码无法识别"
+            return
+        }
+        let items = BookmarkTransfer.parseHTML(text)
+        guard !items.isEmpty else {
+            bookmarkTransferNote = "没有解析到书签，确认是浏览器导出的 HTML 书签文件"
+            return
+        }
+        let outcome = library.importBookmarks(items)
+        var note = "导入 \(outcome.added) 条"
+        if outcome.skipped > 0 { note += "，跳过 \(outcome.skipped) 条重复" }
+        if outcome.folders > 0 { note += "，新建 \(outcome.folders) 个文件夹" }
+        bookmarkTransferNote = note
     }
 
     private func openLibraryPage(_ value: String) {
