@@ -3037,6 +3037,7 @@ struct ContentView: View {
                 Text("起始页快捷入口与地址栏、书签、标签恢复开关、搜索引擎")
                 Text("视频源地址与历史、下载与播放开关")
                 Text("阅读进度、阅读主题与字号、漫画历史与书库")
+                Text("下载到本地的电子书文件与书库索引")
                 Text("广告拦截规则、嗅探黑名单、AList 连接信息")
             }
             .font(.callout)
@@ -3066,17 +3067,18 @@ struct ContentView: View {
         backupStatus = "正在打包…"
         Task {
             do {
-                let (url, count) = try BackupManager.makeBackupFile()
+                let summary = try BackupManager.makeBackupArchive()
                 try await alistUploader.upload(
-                    fileURL: url,
+                    fileURL: summary.url,
                     serverAddress: alistBaseURL,
                     username: alistUsername,
                     password: effectiveAListPassword,
                     otpCode: alistOTPCode,
                     targetDirectory: backupTargetDirectory
                 )
-                try? FileManager.default.removeItem(at: url)
-                backupStatus = "已备份 \(count) 项：\(url.lastPathComponent)"
+                let sizeText = ByteCountFormatter.string(fromByteCount: summary.bytes, countStyle: .file)
+                backupStatus = "已备份 \(summary.configCount) 项配置 + \(summary.bookCount) 本电子书（\(sizeText)）"
+                try? FileManager.default.removeItem(at: summary.url)
             } catch {
                 backupStatus = "备份失败：\(error.localizedDescription)"
             }
@@ -3097,14 +3099,14 @@ struct ContentView: View {
                     otpCode: alistOTPCode,
                     directory: "/" + backupTargetDirectory
                 )
-                guard let latest = files.first(where: { $0.name.hasSuffix(".plist") }) else {
+                guard let latest = files.first(where: { $0.name.hasSuffix(".zip") }) else {
                     backupStatus = "AList 上没有找到备份文件"
                     isRestoringBackup = false
                     return
                 }
                 pendingRestoreFile = latest
                 showingRestoreConfirm = true
-                backupStatus = "找到 \(files.filter { $0.name.hasSuffix(".plist") }.count) 份备份"
+                backupStatus = "找到 \(files.filter { $0.name.hasSuffix(".zip") }.count) 份备份"
             } catch {
                 backupStatus = "读取备份列表失败：\(error.localizedDescription)"
             }
@@ -3125,8 +3127,8 @@ struct ContentView: View {
                     password: effectiveAListPassword,
                     otpCode: alistOTPCode
                 )
-                let count = try BackupManager.restore(data: data)
-                backupStatus = "已恢复 \(count) 项，请完全退出 App 后重新打开"
+                let result = try BackupManager.restore(archive: data)
+                backupStatus = "已恢复 \(result.config) 项配置、\(result.books) 本电子书，请完全退出 App 后重新打开"
             } catch {
                 backupStatus = "恢复失败：\(error.localizedDescription)"
             }
