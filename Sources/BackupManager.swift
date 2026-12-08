@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import ZIPFoundation
+import CryptoKit
 
 /// 用户数据的备份与恢复：配置（UserDefaults 白名单）打成一个 plist，
 /// 连同本地电子书目录一起压成 zip，交给 AList 模块上传。
@@ -91,8 +92,15 @@ enum BackupManager {
         return try PropertyListSerialization.data(fromPropertyList: payload, format: .binary, options: 0)
     }
 
-    /// 生成备份包：config.plist + reader 目录（电子书、书库索引、封面）。
-    static func makeBackupArchive() throws -> Summary {
+    /// 配置内容的指纹，用来判断「这段配置和上次备份的是不是一样」。
+    static func configFingerprint() -> String {
+        let stored = collectedDefaults()
+        guard let data = try? configData(from: stored) else { return "" }
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// 生成备份包：config.plist + （可选）reader 目录（电子书、书库索引、封面）。
+    static func makeBackupArchive(includeBooks: Bool = true, name: String? = nil) throws -> Summary {
         let stored = collectedDefaults()
         let config = try configData(from: stored)
 
@@ -102,7 +110,7 @@ enum BackupManager {
         defer { try? FileManager.default.removeItem(at: staging) }
         try config.write(to: staging.appendingPathComponent("config.plist"), options: .atomic)
 
-        let zipURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName())
+        let zipURL = FileManager.default.temporaryDirectory.appendingPathComponent(name ?? fileName())
         try? FileManager.default.removeItem(at: zipURL)
         let archive = try Archive(url: zipURL, accessMode: .create)
         try archive.addEntry(with: "config.plist", relativeTo: staging, compressionMethod: .deflate)
@@ -110,7 +118,7 @@ enum BackupManager {
         var bookCount = 0
         let docs = documentsDirectory
         let reader = readerDirectory
-        if FileManager.default.fileExists(atPath: reader.path) {
+        if includeBooks, FileManager.default.fileExists(atPath: reader.path) {
             let enumerator = FileManager.default.enumerator(at: reader, includingPropertiesForKeys: [.isDirectoryKey])
             while let fileURL = enumerator?.nextObject() as? URL {
                 let isDirectory = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false

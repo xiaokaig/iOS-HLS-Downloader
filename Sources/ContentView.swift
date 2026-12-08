@@ -326,6 +326,9 @@ struct ContentView: View {
     @State private var bookmarkExportText = ""
     @State private var bookmarkTransferNote: String?
     @State private var movingBookmarkID: UUID?
+    @AppStorage("autoBackupConfig") private var autoBackupConfig = true
+    @AppStorage("autoBackupLastAt") private var autoBackupLastAt: Double = 0
+    @AppStorage("autoBackupLastHash") private var autoBackupLastHash = ""
     @State private var editingFolderID: UUID?
     @State private var editingFolderName = ""
     @State private var isTestingAList = false
@@ -395,6 +398,7 @@ struct ContentView: View {
             } else if phase == .background {
                 // 切后台先存一份缩略图：下次冷启动时标签页里还能看到上次的画面。
                 captureTabPreviews()
+                autoBackupConfigIfNeeded()
             }
         }
         .sheet(isPresented: $showingVariants) {
@@ -3158,6 +3162,13 @@ struct ContentView: View {
         return (base.isEmpty ? "" : base + "/") + BackupManager.folderName
     }
 
+    private var autoBackupTimeText: String {
+        guard autoBackupLastAt > 0 else { return "尚未备份" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "M月d日 HH:mm"
+        return formatter.string(from: Date(timeIntervalSince1970: autoBackupLastAt))
+    }
+
     private var alistReadyForBackup: Bool {
         !alistBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !alistUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -3190,6 +3201,18 @@ struct ContentView: View {
                 Text(backupStatus)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+
+            Section("自动备份") {
+                Toggle("自动备份配置", isOn: $autoBackupConfig)
+                if autoBackupConfig {
+                    Text("App 退到后台时检查一次，24 小时内最多一次；配置没变化就不上传。只备份配置，不包含电子书。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if autoBackupLastAt > 0 {
+                    Text("上次自动备份：\(autoBackupTimeText)")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
 
             Section("存放位置") {
@@ -3225,6 +3248,49 @@ struct ContentView: View {
                 if let file = pendingRestoreFile { restoreFromAList(file) }
             }
             Button("取消", role: .cancel) { pendingRestoreFile = nil }
+        }
+    }
+
+    /// 切后台时顺手备份配置：24 小时内最多一次，内容没变就不传。
+    /// 只传配置（几十 KB），电子书库体积大，留给手动备份。
+    private func autoBackupConfigIfNeeded() {
+        guard autoBackupConfig, alistReadyForBackup else { return }
+        let now = Date()
+        let elapsed = now.timeIntervalSince1970 - autoBackupLastAt
+        guard elapsed >= 24 * 3600 else { return }
+        let fingerprint = BackupManager.configFingerprint()
+        guard !fingerprint.isEmpty else { return }
+        if fingerprint == autoBackupLastHash {
+            autoBackupLastAt = now.timeIntervalSince1970
+            return
+        }
+        let baseURL = alistBaseURL
+        let username = alistUsername
+        let password = effectiveAListPassword
+        let otpCode = alistOTPCode
+        let target = backupTargetDirectory
+        let stamp = now.timeIntervalSince1970
+        Task {
+            do {
+                let summary = try BackupManager.makeBackupArchive(
+                    includeBooks: false,
+                    name: "hls-backup-auto.zip"
+                )
+                try await alistUploader.upload(
+                    fileURL: summary.url,
+                    serverAddress: baseURL,
+                    username: username,
+                    password: password,
+                    otpCode: otpCode,
+                    targetDirectory: target
+                )
+                try? FileManager.default.removeItem(at: summary.url)
+                autoBackupLastAt = stamp
+                autoBackupLastHash = fingerprint
+                AppDiagnostics.shared.log("BACKUP", "自动备份配置成功：\(summary.configCount) 项")
+            } catch {
+                AppDiagnostics.shared.log("BACKUP", "自动备份失败：\(error.localizedDescription)")
+            }
         }
     }
 
