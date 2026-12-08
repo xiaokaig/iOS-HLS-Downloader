@@ -313,6 +313,11 @@ struct ContentView: View {
     @State private var alistPassword = ""
     @State private var alistOTPCode = ""
     @State private var alistSettingsStatus = "尚未测试连接"
+    @State private var isBackingUp = false
+    @State private var isRestoringBackup = false
+    @State private var backupStatus = "备份会打包快捷入口、书签、阅读进度、视频源等配置"
+    @State private var pendingRestoreFile: AListFile?
+    @State private var showingRestoreConfirm = false
     @State private var isTestingAList = false
     @AppStorage("uploadedFileURLs.v1") private var uploadedFileURLsJSON = ""
     @State private var renameTarget: URL?
@@ -2436,6 +2441,11 @@ struct ContentView: View {
             } label: {
                 settingsRow("AList 连接", alistSummary, "icloud.and.arrow.up")
             }
+            NavigationLink {
+                backupSettingsPage
+            } label: {
+                settingsRow("备份与恢复", "打包配置到 AList，重装后导入", "externaldrive.badge.timemachine")
+            }
             Button {
                 downloadQueue.requestNotificationPermission()
             } label: {
@@ -2974,6 +2984,154 @@ struct ContentView: View {
         }
         .navigationTitle("AList 连接")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var backupTargetDirectory: String {
+        let base = alistTargetDirectory.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return (base.isEmpty ? "" : base + "/") + BackupManager.folderName
+    }
+
+    private var alistReadyForBackup: Bool {
+        !alistBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !alistUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !effectiveAListPassword.isEmpty
+    }
+
+    private var backupSettingsPage: some View {
+        List {
+            Section("备份到 AList") {
+                Button {
+                    backupToAList()
+                } label: {
+                    HStack(spacing: 10) {
+                        if isBackingUp { ProgressView() } else { Image(systemName: "arrow.up.doc.on.clipboard") }
+                        Text(isBackingUp ? "正在备份…" : "立即备份")
+                    }
+                }
+                .disabled(isBackingUp || isRestoringBackup || !alistReadyForBackup)
+
+                Button {
+                    prepareRestoreFromAList()
+                } label: {
+                    HStack(spacing: 10) {
+                        if isRestoringBackup { ProgressView() } else { Image(systemName: "arrow.down.doc.on.clipboard") }
+                        Text(isRestoringBackup ? "正在恢复…" : "从 AList 恢复最新备份")
+                    }
+                }
+                .disabled(isBackingUp || isRestoringBackup || !alistReadyForBackup)
+
+                Text(backupStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section("存放位置") {
+                Text(backupTargetDirectory)
+                    .font(.callout.monospaced())
+                    .lineLimit(2)
+                Text("相对 AList 的固定上传目录，可用「AList 连接」里改。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            Section("包含内容") {
+                Text("起始页快捷入口与地址栏、书签、标签恢复开关、搜索引擎")
+                Text("视频源地址与历史、下载与播放开关")
+                Text("阅读进度、阅读主题与字号、漫画历史与书库")
+                Text("广告拦截规则、嗅探黑名单、AList 连接信息")
+            }
+            .font(.callout)
+
+            Section {
+                Text("恢复后请完全退出 App 再打开，各页面才会读到新配置。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .navigationTitle("备份与恢复")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            pendingRestoreFile.map { "用 \($0.name) 覆盖当前配置？" } ?? "",
+            isPresented: $showingRestoreConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("恢复", role: .destructive) {
+                if let file = pendingRestoreFile { restoreFromAList(file) }
+            }
+            Button("取消", role: .cancel) { pendingRestoreFile = nil }
+        }
+    }
+
+    private func backupToAList() {
+        guard !isBackingUp, alistReadyForBackup else { return }
+        isBackingUp = true
+        backupStatus = "正在打包…"
+        Task {
+            do {
+                let (url, count) = try BackupManager.makeBackupFile()
+                try await alistUploader.upload(
+                    fileURL: url,
+                    serverAddress: alistBaseURL,
+                    username: alistUsername,
+                    password: effectiveAListPassword,
+                    otpCode: alistOTPCode,
+                    targetDirectory: backupTargetDirectory
+                )
+                try? FileManager.default.removeItem(at: url)
+                backupStatus = "已备份 \(count) 项：\(url.lastPathComponent)"
+            } catch {
+                backupStatus = "备份失败：\(error.localizedDescription)"
+            }
+            isBackingUp = false
+        }
+    }
+
+    private func prepareRestoreFromAList() {
+        guard !isRestoringBackup, alistReadyForBackup else { return }
+        isRestoringBackup = true
+        backupStatus = "正在读取备份列表…"
+        Task {
+            do {
+                let files = try await alistUploader.listFiles(
+                    serverAddress: alistBaseURL,
+                    username: alistUsername,
+                    password: effectiveAListPassword,
+                    otpCode: alistOTPCode,
+                    directory: "/" + backupTargetDirectory
+                )
+                guard let latest = files.first(where: { $0.name.hasSuffix(".plist") }) else {
+                    backupStatus = "AList 上没有找到备份文件"
+                    isRestoringBackup = false
+                    return
+                }
+                pendingRestoreFile = latest
+                showingRestoreConfirm = true
+                backupStatus = "找到 \(files.filter { $0.name.hasSuffix(".plist") }.count) 份备份"
+            } catch {
+                backupStatus = "读取备份列表失败：\(error.localizedDescription)"
+            }
+            isRestoringBackup = false
+        }
+    }
+
+    private func restoreFromAList(_ file: AListFile) {
+        pendingRestoreFile = nil
+        isRestoringBackup = true
+        backupStatus = "正在下载 \(file.name)…"
+        Task {
+            do {
+                let data = try await alistUploader.download(
+                    path: "/" + backupTargetDirectory + "/" + file.name,
+                    serverAddress: alistBaseURL,
+                    username: alistUsername,
+                    password: effectiveAListPassword,
+                    otpCode: alistOTPCode
+                )
+                let count = try BackupManager.restore(data: data)
+                backupStatus = "已恢复 \(count) 项，请完全退出 App 后重新打开"
+            } catch {
+                backupStatus = "恢复失败：\(error.localizedDescription)"
+            }
+            isRestoringBackup = false
+        }
     }
 
     private var diagnosticsSettingsPage: some View {

@@ -3,6 +3,13 @@ import Combine
 import Security
 
 
+struct AListFile: Identifiable, Hashable {
+    let name: String
+    let size: Int64
+    let modified: Date?
+    var id: String { name }
+}
+
 struct AListDirectory: Identifiable, Hashable {
     let name: String
     var id: String { name }
@@ -148,6 +155,111 @@ final class AListUploadManager: NSObject, ObservableObject, URLSessionTaskDelega
                   let name = entry["name"] as? String, !name.isEmpty else { return nil }
             return AListDirectory(name: name)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// 列目录里的文件（备份恢复要用，listDirectories 只回目录）。
+    func listFiles(
+        serverAddress: String,
+        username: String,
+        password: String,
+        otpCode: String,
+        directory: String
+    ) async throws -> [AListFile] {
+        let token = try await login(
+            serverAddress: serverAddress,
+            username: username,
+            password: password,
+            otpCode: otpCode
+        )
+        let endpoint = try makeEndpoint(serverAddress: serverAddress, path: "api/fs/list")
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(token, forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "path": directory.isEmpty ? "/" : directory,
+            "password": "",
+            "page": 1,
+            "per_page": 500,
+            "refresh": true
+        ])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AListUploadError.invalidResponse
+        }
+        let code = object["code"] as? Int ?? 0
+        guard code == 200 else {
+            throw AListUploadError.server(object["message"] as? String ?? "读取 AList 目录失败")
+        }
+        let payload = object["data"] as? [String: Any]
+        let entries = payload?["content"] as? [[String: Any]] ?? []
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let plainFormatter = ISO8601DateFormatter()
+        return entries.compactMap { entry in
+            guard (entry["is_dir"] as? Bool) == false,
+                  let name = entry["name"] as? String, !name.isEmpty else { return nil }
+            let size = (entry["size"] as? NSNumber)?.int64Value ?? 0
+            let modified = (entry["modified"] as? String).flatMap {
+                formatter.date(from: $0) ?? plainFormatter.date(from: $0)
+            }
+            return AListFile(name: name, size: size, modified: modified)
+        }.sorted { ($0.modified ?? .distantPast) > ($1.modified ?? .distantPast) }
+    }
+
+    /// 按 AList 路径下载文件内容。
+    func download(
+        path: String,
+        serverAddress: String,
+        username: String,
+        password: String,
+        otpCode: String
+    ) async throws -> Data {
+        let token = try await login(
+            serverAddress: serverAddress,
+            username: username,
+            password: password,
+            otpCode: otpCode
+        )
+        let normalized = path.hasPrefix("/") ? path : "/" + path
+        let endpoint = try makeEndpoint(serverAddress: serverAddress, path: "api/fs/get")
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(token, forHTTPHeaderField: "Authorization")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "path": normalized,
+            "password": ""
+        ])
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw AListUploadError.invalidResponse
+        }
+        let code = object["code"] as? Int ?? 0
+        guard code == 200, let payload = object["data"] as? [String: Any] else {
+            throw AListUploadError.server(object["message"] as? String ?? "读取备份文件失败")
+        }
+        var link = payload["raw_url"] as? String ?? ""
+        if link.isEmpty, let sign = payload["sign"] as? String {
+            link = "/d" + normalized + "?sign=" + sign
+        }
+        let base = try makeEndpoint(serverAddress: serverAddress, path: "")
+        guard !link.isEmpty, let url = URL(string: link, relativeTo: base) else {
+            throw AListUploadError.invalidResponse
+        }
+        let (fileData, fileResponse) = try await URLSession.shared.data(from: url)
+        guard let fileHTTP = fileResponse as? HTTPURLResponse,
+              (200..<300).contains(fileHTTP.statusCode),
+              !fileData.isEmpty else {
+            throw AListUploadError.server("下载备份文件失败")
+        }
+        return fileData
     }
 
     func upload(
