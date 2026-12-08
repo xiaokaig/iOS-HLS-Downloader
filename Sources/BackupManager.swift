@@ -13,15 +13,21 @@ enum BackupManager {
         "adBlockBuiltinEnabled", "adBlockFullRules", "adBlockResourceRulesEnabled", "adBlockSummary",
         "adRedirectBlockingEnabled", "adRulesAutoUpdate",
         "alistBaseURL", "alistChooseDirectoryOnUpload", "alistTargetDirectory", "alistUsername",
+        "browserBookmarks.v1", "browserTabs.v1", "browserActiveTab.v1", "browserZoomLevel",
         "browserCustomHomeURL", "browserHomePage", "browserHomeShortcuts",
         "browserMenuDownloadOrder", "browserMenuRecordOrder", "defaultSearchEngine",
         "hlsDeleteSourceAfterDownload", "hlsDownloadStripMarkedAds", "hlsSniffingEnabled", "hlsStripMarkedAds",
         "popupBlockingEnabled", "restoreTabsOnLaunch",
-        "reader.comic.catalog", "reader.fontSize", "reader.lastBookID", "reader.theme",
-        "tvboxAggregateSearch", "tvboxCurrentSourceAddress", "tvboxHideEmptyCategories", "tvboxSourceHistory",
+        "reader.comic.catalog", "reader.comic.recent", "reader.fontSize", "reader.lastBookID",
+        "reader.tab", "reader.theme",
+        "tvboxAggregateSearch", "tvboxCurrentSourceAddress", "tvboxHideEmptyCategories",
+        "tvboxSourceHistory", "tvboxPlaybackHistory",
         "updateManifestURLOverride", "uploadedFileURLs.v1",
         "videoSniffBlacklistedHosts", "videoSniffingEnabled"
     ]
+
+    /// 每本书一个键的进度存在 `reader.position.<bookID>`，按前缀收集。
+    static let userDefaultsPrefixes: [String] = ["reader.position."]
 
     enum BackupError: LocalizedError {
         case empty
@@ -51,6 +57,10 @@ enum BackupManager {
                 stored[key] = value
             }
         }
+        for (key, value) in defaults.dictionaryRepresentation()
+        where userDefaultsPrefixes.contains(where: { key.hasPrefix($0) }) {
+            stored[key] = value
+        }
         guard !stored.isEmpty else { throw BackupError.empty }
 
         let payload: [String: Any] = [
@@ -79,7 +89,9 @@ enum BackupManager {
         }
         let defaults = UserDefaults.standard
         var restored = 0
-        for (key, value) in stored where userDefaultsKeys.contains(key) {
+        for (key, value) in stored
+        where userDefaultsKeys.contains(key)
+            || userDefaultsPrefixes.contains(where: { key.hasPrefix($0) }) {
             defaults.set(value, forKey: key)
             restored += 1
         }
