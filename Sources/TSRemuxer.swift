@@ -1,0 +1,509 @@
+import AVFoundation
+import CoreMedia
+import Foundation
+
+/// 自己解 TS、自己喂 AVAssetWriter：不解码、不重编码，直接搬 H.264 和 AAC。
+/// AVFoundation 只认 HLS 上下文里的 TS，读本地 .ts 会报 -11828，所以这一步必须自己做。
+final class TSRemuxer {
+    struct Result {
+        var width: Int
+        var height: Int
+        var videoFrames: Int
+        var audioFrames: Int
+        var droppedFrames: Int
+        var duration: Double
+    }
+
+    private let source: URL
+    private let destination: URL
+
+    init(source: URL, destination: URL) {
+        self.source = source
+        self.destination = destination
+    }
+
+    func run(progress: ((Double) -> Void)? = nil) throws -> Result {
+        let probe = makeDemuxer()
+        var candidates: [String: (count: Int, sps: [UInt8], pps: [UInt8])] = [:]
+        var audioConfig: AudioConfig?
+        var totalBytes: Int64 = 1
+        if let values = try? source.resourceValues(forKeys: [.fileSizeKey]), let size = values.fileSize {
+            totalBytes = Int64(max(size, 1))
+        }
+        var scanned: Int64 = 0
+        // 尺寸按「帧数」统计，不看 SPS 出现次数：有些源只在片子开头插一次 SPS。
+        var currentSizeKey: String?
+        var lastPPS: [UInt8]?
+        // 尺寸切换的时间点；pass 1 结束后据此推出「广告段」在源时间轴上的区间。
+        var sizeEvents: [(pts: Int64, key: String)] = []
+
+        probe.onFrame = { frame in
+            scanned += Int64(frame.payload.count)
+            if let progress { progress(min(0.15, Double(scanned) / Double(totalBytes) * 0.15)) }
+            switch frame.kind {
+            case .video:
+                let units = H264Tools.splitNALUnits(frame.payload)
+                var sps: [UInt8]?
+                var pps: [UInt8]?
+                for unit in units {
+                    guard let header = unit.first else { continue }
+                    switch header & 0x1F {
+                    case 7: if sps == nil { sps = unit }
+                    case 8: if pps == nil { pps = unit }
+                    default: break
+                    }
+                }
+                if let pps, lastPPS == nil { lastPPS = pps }
+                if let sps, let info = H264Tools.parseSPS(sps) {
+                    let key = "\(info.width)x\(info.height)"
+                    currentSizeKey = key
+                    var entry = candidates[key] ?? (count: 0, sps: sps, pps: pps ?? lastPPS ?? [])
+                    entry.sps = sps
+                    if let pps { entry.pps = pps }
+                    candidates[key] = entry
+                }
+                if let key = currentSizeKey, var entry = candidates[key] {
+                    entry.count += 1
+                    candidates[key] = entry
+                    if sizeEvents.last?.key != key { sizeEvents.append((frame.pts, key)) }
+                }
+            case .audio:
+                if audioConfig == nil, !frame.payload.isEmpty {
+                    audioConfig = AudioConfig(firstFrame: frame.payload)
+                }
+            }
+        }
+        _ = try probe.demux()
+
+        guard let chosen = candidates.max(by: { $0.value.count < $1.value.count }) else {
+            throw TSDemuxError.noSamples
+        }
+        let targetWidth = Int(chosen.key.split(separator: "x").first ?? "0") ?? 0
+        let targetHeight = Int(chosen.key.split(separator: "x").last ?? "0") ?? 0
+        guard targetWidth > 0, targetHeight > 0 else { throw TSDemuxError.noSamples }
+
+        // 广告段（分辨率与主片不同）在源时间轴上的区间，视频和音频都按它跳过，
+        // 跳过的长度会从输出时间轴里扣掉，成品不会留一段黑场。
+        let targetKey = chosen.key
+        var plannedSkips: [(start: Int64, end: Int64)] = []
+        var openSkipStart: Int64?
+        for event in sizeEvents {
+            if event.key != targetKey {
+                if openSkipStart == nil { openSkipStart = event.pts }
+            } else if let start = openSkipStart {
+                plannedSkips.append((start, event.pts))
+                openSkipStart = nil
+            }
+        }
+        if let start = openSkipStart {
+            plannedSkips.append((start, Int64.max / 4))
+        }
+
+        guard let videoFormat = Self.makeVideoFormat(sps: chosen.value.sps, pps: chosen.value.pps) else {
+            throw TSDemuxError.writerFailed("无法用 SPS/PPS 建立 H.264 格式描述")
+        }
+        let audioFormat = audioConfig.flatMap { Self.makeAudioFormat($0) }
+
+        try? FileManager.default.removeItem(at: destination)
+        let writer: AVAssetWriter
+        do {
+            writer = try AVAssetWriter(outputURL: destination, fileType: .mp4)
+        } catch {
+            throw TSDemuxError.writerFailed(error.localizedDescription)
+        }
+
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: videoFormat)
+        videoInput.expectsMediaDataInRealTime = false
+        guard writer.canAdd(videoInput) else {
+            throw TSDemuxError.writerFailed("写入器不接受该 H.264 参数集")
+        }
+        writer.add(videoInput)
+
+        var audioInput: AVAssetWriterInput?
+        if let audioFormat {
+            let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: audioFormat)
+            input.expectsMediaDataInRealTime = false
+            if writer.canAdd(input) {
+                writer.add(input)
+                audioInput = input
+            }
+        }
+
+        guard writer.startWriting() else {
+            throw TSDemuxError.writerFailed(writer.error?.localizedDescription ?? "startWriting 失败")
+        }
+        writer.startSession(atSourceTime: .zero)
+
+        var origin: Int64 = -1
+        var lastVideoDTS: Int64 = -1
+        // 分片拼接处时间戳会回退或跳变，AVAssetWriter 只接受单调时间轴，这里补齐。
+        var videoCorrection: Int64 = 0
+        var videoLastRaw: Int64 = -1
+        var videoFrames = 0
+        var audioFrames = 0
+        var dropped = 0
+        var lastWrittenPTS: Int64 = 0
+        var firstWriteError: Error?
+        var audioBase: CMTime?
+        var emittedAudioFrames: Int64 = 0
+        let sampleRate = audioConfig?.sampleRate ?? 44100
+
+        func normalized(_ pts: Int64) -> Int64 {
+            if origin < 0 { origin = pts }
+            return max(0, pts - origin)
+        }
+
+        func shifted(_ time: Int64) -> Int64 {
+            var offset: Int64 = 0
+            for range in plannedSkips where time >= range.end {
+                offset += range.end - range.start
+            }
+            return max(0, time - offset)
+        }
+
+        func fallsInSkippedRange(_ pts: Int64) -> Bool {
+            for range in plannedSkips where pts >= range.start && pts < range.end { return true }
+            return false
+        }
+
+        func flush(_ input: AVAssetWriterInput, _ buffer: CMSampleBuffer) -> Bool {
+            var guardCount = 0
+            while !input.isReadyForMoreMediaData {
+                if writer.status == .failed || writer.status == .cancelled { return false }
+                usleep(2000)
+                guardCount += 1
+                if guardCount > 5000 { return false }
+            }
+            return input.append(buffer)
+        }
+
+        func monotonicVideo(_ pts: Int64) -> Int64 {
+            if videoLastRaw < 0 { videoLastRaw = pts; return pts }
+            var value = pts + videoCorrection
+            if value <= videoLastRaw {
+                videoCorrection += videoLastRaw - value + 1
+                value = videoLastRaw + 1
+            }
+            videoLastRaw = value
+            return value
+        }
+
+        let passTwo = makeDemuxer()
+        var processedPES: Int64 = 0
+        passTwo.onFrame = { frame in
+            guard firstWriteError == nil else { return }
+            processedPES += 1
+            if processedPES % 200 == 0, let progress {
+                progress(min(0.99, 0.15 + Double(scanned + processedPES * 20000) / Double(totalBytes) * 0.8))
+            }
+
+            switch frame.kind {
+            case .video:
+                let units = H264Tools.splitNALUnits(frame.payload)
+                var frameDimensions: (Int, Int)?
+                for unit in units {
+                    guard let header = unit.first, (header & 0x1F) == 7 else { continue }
+                    if let info = H264Tools.parseSPS(unit) {
+                        frameDimensions = (info.width, info.height)
+                    }
+                }
+
+                // 广告段分辨率不同：混进来容器会按第一段定型，整片被拉成宽条。
+                // 主尺寸之外的一律丢，时间轴按 plannedSkips 扣掉那一段。
+                if let dims = frameDimensions, dims.0 != targetWidth || dims.1 != targetHeight {
+                    dropped += 1
+                    return
+                }
+                if fallsInSkippedRange(frame.pts) {
+                    dropped += 1
+                    return
+                }
+
+                let payloadUnits = units.filter {
+                    guard let header = $0.first else { return false }
+                    let type = header & 0x1F
+                    return type != 7 && type != 8
+                }
+                guard !payloadUnits.isEmpty else { return }
+                let avcc = H264Tools.makeAVCC(from: payloadUnits)
+
+                let monotonicPTS = monotonicVideo(frame.pts)
+                let presentation = shifted(normalized(monotonicPTS))
+                let dtsOffset = (frame.dts ?? frame.pts) - frame.pts
+                var decode = shifted(normalized(monotonicPTS + dtsOffset))
+                if decode <= lastVideoDTS { decode = lastVideoDTS + 1 }
+                if decode > presentation { decode = presentation }
+                lastVideoDTS = decode
+
+                guard let buffer = Self.makeVideoSample(avcc: avcc, format: videoFormat, pts: presentation, dts: decode) else {
+                    dropped += 1
+                    return
+                }
+                guard flush(videoInput, buffer) else {
+                    firstWriteError = TSDemuxError.writerFailed(writer.error?.localizedDescription ?? "写入视频样本失败")
+                    return
+                }
+                videoFrames += 1
+                lastWrittenPTS = max(lastWrittenPTS, presentation)
+
+            case .audio:
+                guard let audioInput, let audioFormat else { return }
+                if fallsInSkippedRange(frame.pts) {
+                    dropped += 1
+                    return
+                }
+                let bytes = [UInt8](frame.payload)
+                var index = 0
+                let base = shifted(normalized(frame.pts))
+                if audioBase == nil {
+                    audioBase = CMTime(value: base, timescale: 90000)
+                }
+                while index + 7 <= bytes.count {
+                    guard bytes[index] == 0xFF, (bytes[index + 1] & 0xF0) == 0xF0 else {
+                        index += 1
+                        continue
+                    }
+                    let protectionAbsent = bytes[index + 1] & 0x01
+                    let frameLength = (Int(bytes[index + 3] & 0x03) << 11)
+                        | (Int(bytes[index + 4]) << 3)
+                        | (Int(bytes[index + 5] & 0xE0) >> 5)
+                    let headerLength = protectionAbsent == 1 ? 7 : 9
+                    guard frameLength >= headerLength, index + frameLength <= bytes.count else { break }
+                    let raw = Data(bytes[(index + headerLength)..<(index + frameLength)])
+                    index += frameLength
+                    if raw.isEmpty { continue }
+
+                    let stamp = CMTimeAdd(
+                        audioBase ?? .zero,
+                        CMTime(value: CMTimeValue(emittedAudioFrames) * 1024, timescale: CMTimeScale(sampleRate))
+                    )
+                    guard let buffer = Self.makeAudioSample(raw: raw, format: audioFormat, pts: stamp, sampleRate: sampleRate) else { continue }
+                    guard flush(audioInput, buffer) else {
+                        firstWriteError = TSDemuxError.writerFailed(writer.error?.localizedDescription ?? "写入音频样本失败")
+                        return
+                    }
+                    audioFrames += 1
+                    emittedAudioFrames += 1
+                }
+            }
+        }
+        do {
+            _ = try passTwo.demux()
+        } catch {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+
+        videoInput.markAsFinished()
+        audioInput?.markAsFinished()
+
+        if let firstWriteError {
+            writer.cancelWriting()
+            try? FileManager.default.removeItem(at: destination)
+            throw firstWriteError
+        }
+
+        let semaphore = DispatchSemaphore(value: 0)
+        writer.finishWriting { semaphore.signal() }
+        semaphore.wait()
+
+        guard writer.status == .completed else {
+            try? FileManager.default.removeItem(at: destination)
+            throw TSDemuxError.writerFailed(writer.error?.localizedDescription ?? "finishWriting status=\(writer.status.rawValue)")
+        }
+        guard videoFrames > 0 else {
+            try? FileManager.default.removeItem(at: destination)
+            throw TSDemuxError.noSamples
+        }
+        progress?(1)
+
+        let duration = Double(lastWrittenPTS) / 90000.0
+        return Result(
+            width: targetWidth,
+            height: targetHeight,
+            videoFrames: videoFrames,
+            audioFrames: audioFrames,
+            droppedFrames: dropped,
+            duration: duration
+        )
+    }
+
+    private func makeDemuxer() -> TSDemuxer {
+        TSDemuxer(url: source)
+    }
+
+    // MARK: - 格式描述
+
+    private static func makeVideoFormat(sps: [UInt8], pps: [UInt8]) -> CMFormatDescription? {
+        var format: CMFormatDescription?
+        let status = sps.withUnsafeBufferPointer { spsBuffer -> OSStatus in
+            guard let spsBase = spsBuffer.baseAddress else { return -1 }
+            return pps.withUnsafeBufferPointer { ppsBuffer -> OSStatus in
+                guard let ppsBase = ppsBuffer.baseAddress else { return -1 }
+                let pointers: [UnsafePointer<UInt8>] = [spsBase, ppsBase]
+                let sizes: [Int] = [sps.count, pps.count]
+                return pointers.withUnsafeBufferPointer { pointerBuffer in
+                    sizes.withUnsafeBufferPointer { sizeBuffer in
+                        CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                            allocator: kCFAllocatorDefault,
+                            parameterSetCount: 2,
+                            parameterSetPointers: pointerBuffer.baseAddress!,
+                            parameterSetSizes: sizeBuffer.baseAddress!,
+                            nalUnitHeaderLength: 4,
+                            formatDescriptionOut: &format
+                        )
+                    }
+                }
+            }
+        }
+        return status == noErr ? format : nil
+    }
+
+    private static func makeAudioFormat(_ config: AudioConfig) -> CMFormatDescription? {
+        var streamDescription = AudioStreamBasicDescription(
+            mSampleRate: Double(config.sampleRate),
+            mFormatID: kAudioFormatMPEG4AAC,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: 1024,
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: UInt32(config.channels),
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+        var cookie = config.audioSpecificConfig
+        var format: CMFormatDescription?
+        let status = cookie.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMAudioFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                asbd: &streamDescription,
+                layoutSize: 0,
+                layout: nil,
+                magicCookieSize: raw.count,
+                magicCookie: base,
+                extensions: nil,
+                formatDescriptionOut: &format
+            )
+        }
+        return status == noErr ? format : nil
+    }
+
+    private static func makeVideoSample(avcc: Data, format: CMFormatDescription, pts: Int64, dts: Int64) -> CMSampleBuffer? {
+        var blockBuffer: CMBlockBuffer?
+        let created = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: avcc.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: avcc.count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard created == kCMBlockBufferNoErr, let blockBuffer else { return nil }
+        let copied = avcc.withUnsafeBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: blockBuffer,
+                offsetIntoDestination: 0,
+                dataLength: avcc.count
+            )
+        }
+        guard copied == kCMBlockBufferNoErr else { return nil }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 90000),
+            presentationTimeStamp: CMTime(value: pts, timescale: 90000),
+            decodeTimeStamp: CMTime(value: dts, timescale: 90000)
+        )
+        var sampleSize = avcc.count
+        var sampleBuffer: CMSampleBuffer?
+        let status = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            formatDescription: format,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        return status == noErr ? sampleBuffer : nil
+    }
+
+    private static func makeAudioSample(raw: Data, format: CMFormatDescription, pts: CMTime, sampleRate: Int) -> CMSampleBuffer? {
+        var blockBuffer: CMBlockBuffer?
+        let created = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: raw.count,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: raw.count,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard created == kCMBlockBufferNoErr, let blockBuffer else { return nil }
+        let copied = raw.withUnsafeBytes { bytes -> OSStatus in
+            guard let base = bytes.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: blockBuffer,
+                offsetIntoDestination: 0,
+                dataLength: raw.count
+            )
+        }
+        guard copied == kCMBlockBufferNoErr else { return nil }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1024, timescale: CMTimeScale(sampleRate)),
+            presentationTimeStamp: pts,
+            decodeTimeStamp: .invalid
+        )
+        var size = raw.count
+        var sampleBuffer: CMSampleBuffer?
+        let status = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: blockBuffer,
+            formatDescription: format,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &size,
+            sampleBufferOut: &sampleBuffer
+        )
+        return status == noErr ? sampleBuffer : nil
+    }
+
+    /// ADTS 头里抠出 AAC 配置，audio 轨靠它建格式描述。
+    struct AudioConfig {
+        var objectType: Int = 2
+        var sampleRateIndex: Int = 4
+        var channels: Int = 2
+        var sampleRate: Int = 44100
+
+        var audioSpecificConfig: Data {
+            let byte0 = UInt8((objectType << 3) | (sampleRateIndex >> 1))
+            let byte1 = UInt8(((sampleRateIndex & 0x01) << 7) | (channels << 3))
+            return Data([byte0, byte1])
+        }
+
+        init?(firstFrame: Data) {
+            let bytes = [UInt8](firstFrame.prefix(9))
+            guard bytes.count >= 7, bytes[0] == 0xFF, (bytes[1] & 0xF0) == 0xF0 else { return nil }
+            objectType = Int((bytes[2] >> 6) & 0x03) + 1
+            sampleRateIndex = Int((bytes[2] >> 2) & 0x0F)
+            channels = Int(((bytes[2] & 0x01) << 2) | ((bytes[3] >> 6) & 0x03))
+            let rates = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+            sampleRate = sampleRateIndex < rates.count ? rates[sampleRateIndex] : 44100
+            if channels == 0 { channels = 2 }
+        }
+    }
+}

@@ -744,6 +744,24 @@ final class HLSDownloadManager: ObservableObject {
         if let progressKey { packageDestinations[progressKey] = destination }
         defer { if let progressKey { packageDestinations[progressKey] = nil } }
         do {
+            // 本地 .ts 交给 AVFoundation 一定报 -11828（它只认 HLS 上下文里的 TS），
+            // 先自己解复用再喂 AVAssetWriter，成了就不用碰那条死路。
+            if Self.looksLikeTransportStream(sourceURL) {
+                status = "正在解 TS 并封装 MP4…"
+                do {
+                    let result = try await Self.tsDemuxRemux(sourceURL: sourceURL, destination: destination)
+                    try await Self.validateRemuxedVideo(destination, sourceURL: sourceURL, expectedSeconds: expectedSeconds)
+                    let message = "自建解复用完成：\(result.width)x\(result.height)，视频 \(result.videoFrames) 帧 / 音频 \(result.audioFrames) 帧，丢弃 \(result.droppedFrames) 帧，时长 \(String(format: "%.1f", result.duration)) 秒"
+                    Task { await AppDiagnostics.shared.log("HLSRemux", message) }
+                    return destination
+                } catch {
+                    if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                    try? FileManager.default.removeItem(at: destination)
+                    let detail = Self.detail(of: error)
+                    Task { await AppDiagnostics.shared.log("HLSRemux", "自建解复用失败，回退 AVFoundation：\(detail)") }
+                }
+            }
+
             let boundaries = Array(Set(discontinuityOffsets)).sorted()
             if boundaries.isEmpty {
                 let asset = AVURLAsset(url: sourceURL)
@@ -792,6 +810,27 @@ final class HLSDownloadManager: ObservableObject {
                 throw NSError(domain: "HLSRemuxFallback", code: 1, userInfo: [
                     NSLocalizedDescriptionKey: "AVFoundation 无损 MP4 封装失败：\(Self.detail(of: remuxError))；AVFoundation 转码也失败：\(Self.detail(of: transcodeError))。源流：\(summary)。文件：\(audit)。原始 TS 已保留。"
                 ])
+            }
+        }
+    }
+
+    /// 只读一个包判断是不是 TS：0x47 开头 + 188 对齐。
+    nonisolated private static func looksLikeTransportStream(_ url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 188), head.count == 188 else { return false }
+        return head[head.startIndex] == 0x47
+    }
+
+    nonisolated private static func tsDemuxRemux(sourceURL: URL, destination: URL) async throws -> TSRemuxer.Result {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<TSRemuxer.Result, Error>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let result = try TSRemuxer(source: sourceURL, destination: destination).run()
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
             }
         }
     }
