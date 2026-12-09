@@ -743,6 +743,8 @@ final class HLSDownloadManager: ObservableObject {
         try? FileManager.default.removeItem(at: destination)
         if let progressKey { packageDestinations[progressKey] = destination }
         defer { if let progressKey { packageDestinations[progressKey] = nil } }
+        // 自建通道的失败原因要跟着最终报错一起抛出来，否则只能翻日志。
+        var selfDemuxFailure: String?
         do {
             // 本地 .ts 交给 AVFoundation 一定报 -11828（它只认 HLS 上下文里的 TS），
             // 先自己解复用再喂 AVAssetWriter，成了就不用碰那条死路。
@@ -758,6 +760,7 @@ final class HLSDownloadManager: ObservableObject {
                     if error is CancellationError || Task.isCancelled { throw CancellationError() }
                     try? FileManager.default.removeItem(at: destination)
                     let detail = Self.detail(of: error)
+                    selfDemuxFailure = detail
                     Task { await AppDiagnostics.shared.log("HLSRemux", "自建解复用失败，回退 AVFoundation：\(detail)") }
                 }
             }
@@ -807,8 +810,10 @@ final class HLSDownloadManager: ObservableObject {
                 try? FileManager.default.removeItem(at: destination)
                 let summary = await Self.describeSource(sourceURL)
                 let audit = Self.auditTransportStream(sourceURL)
+                let selfNote = selfDemuxFailure.map { "自建解复用: \($0) | " }
+                    ?? "自建解复用: 未尝试（首字节不是 0x47 或文件不足一个 TS 包） | "
                 throw NSError(domain: "HLSRemuxFallback", code: 1, userInfo: [
-                    NSLocalizedDescriptionKey: "AVFoundation 无损 MP4 封装失败：\(Self.detail(of: remuxError))；AVFoundation 转码也失败：\(Self.detail(of: transcodeError))。源流：\(summary)。文件：\(audit)。原始 TS 已保留。"
+                    NSLocalizedDescriptionKey: selfNote + "AVFoundation 无损 MP4 封装失败：\(Self.detail(of: remuxError))；AVFoundation 转码也失败：\(Self.detail(of: transcodeError))。源流：\(summary)。文件：\(audit)。原始 TS 已保留。"
                 ])
             }
         }

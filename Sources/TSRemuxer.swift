@@ -22,7 +22,23 @@ final class TSRemuxer {
         self.destination = destination
     }
 
+    /// 失败时把走过的阶段一起带出去，省得只能翻日志。
+    private var trace: [String] = []
+
     func run(progress: ((Double) -> Void)? = nil) throws -> Result {
+        trace.removeAll()
+        do {
+            return try execute(progress: progress)
+        } catch {
+            let ns = error as NSError
+            let prefix = trace.isEmpty ? "" : "[\(trace.joined(separator: " · "))] "
+            throw NSError(domain: "TSRemuxer", code: ns.code, userInfo: [
+                NSLocalizedDescriptionKey: prefix + ns.localizedDescription
+            ])
+        }
+    }
+
+    private func execute(progress: ((Double) -> Void)? = nil) throws -> Result {
         let probe = makeDemuxer()
         var candidates: [String: (count: Int, sps: [UInt8], pps: [UInt8])] = [:]
         var audioConfig: AudioConfig?
@@ -73,8 +89,19 @@ final class TSRemuxer {
                 }
             }
         }
-        _ = try probe.demux()
+        do {
+            _ = try probe.demux()
+        } catch {
+            let videoPIDText = probe.videoPID.map { String($0, radix: 16) } ?? "nil"
+            trace.append("第一遍扫描失败(包 \(probe.stats.packets)，视频PID \(videoPIDText))")
+            throw error
+        }
+        let videoPIDText = probe.videoPID.map { String($0, radix: 16) } ?? "nil"
+        let audioPIDText = probe.audioPID.map { String($0, radix: 16) } ?? "nil"
+        trace.append("扫描 包\(probe.stats.packets) v\(videoPIDText) a\(audioPIDText) 帧\(probe.stats.videoFrames)/\(probe.stats.audioFrames)")
 
+        let candidateText = candidates.map { "\($0.key)×\($0.value.count)" }.joined(separator: ",")
+        trace.append("候选[\(candidateText)] 音频\(audioConfig == nil ? "nil" : "有")")
         guard let chosen = candidates.max(by: { $0.value.count < $1.value.count }) else {
             throw TSDemuxError.noSamples
         }
@@ -115,7 +142,7 @@ final class TSRemuxer {
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: videoFormat)
         videoInput.expectsMediaDataInRealTime = false
         guard writer.canAdd(videoInput) else {
-            throw TSDemuxError.writerFailed("写入器不接受该 H.264 参数集")
+            throw TSDemuxError.writerFailed("写入器不接受该 H.264 参数集（\(targetWidth)x\(targetHeight)，SPS \(chosen.value.sps.count)B / PPS \(chosen.value.pps.count)B）")
         }
         writer.add(videoInput)
 
@@ -126,6 +153,8 @@ final class TSRemuxer {
             if writer.canAdd(input) {
                 writer.add(input)
                 audioInput = input
+            } else {
+                trace.append("AudioInput 被拒(\(audioConfig?.sampleRate ?? 0)Hz/\(audioConfig?.channels ?? 0)ch)")
             }
         }
 
@@ -133,6 +162,7 @@ final class TSRemuxer {
             throw TSDemuxError.writerFailed(writer.error?.localizedDescription ?? "startWriting 失败")
         }
         writer.startSession(atSourceTime: .zero)
+        trace.append("writer启动 \(targetWidth)x\(targetHeight) 跳过\(plannedSkips.count)段")
 
         var origin: Int64 = -1
         var lastVideoDTS: Int64 = -1
@@ -290,15 +320,18 @@ final class TSRemuxer {
         do {
             _ = try passTwo.demux()
         } catch {
+            trace.append("第二遍失败 已写v\(videoFrames)/a\(audioFrames)")
             writer.cancelWriting()
             try? FileManager.default.removeItem(at: destination)
             throw error
         }
+        trace.append("第二遍完成 v\(videoFrames) a\(audioFrames) drop\(dropped)")
 
         videoInput.markAsFinished()
         audioInput?.markAsFinished()
 
         if let firstWriteError {
+            trace.append("写入中断 v\(videoFrames)/a\(audioFrames) drop\(dropped) pts\(lastWrittenPTS)")
             writer.cancelWriting()
             try? FileManager.default.removeItem(at: destination)
             throw firstWriteError
@@ -310,7 +343,7 @@ final class TSRemuxer {
 
         guard writer.status == .completed else {
             try? FileManager.default.removeItem(at: destination)
-            throw TSDemuxError.writerFailed(writer.error?.localizedDescription ?? "finishWriting status=\(writer.status.rawValue)")
+            throw TSDemuxError.writerFailed("finish status=\(writer.status.rawValue) 已写v\(videoFrames)/a\(audioFrames)：" + (writer.error?.localizedDescription ?? "无 error"))
         }
         guard videoFrames > 0 else {
             try? FileManager.default.removeItem(at: destination)
