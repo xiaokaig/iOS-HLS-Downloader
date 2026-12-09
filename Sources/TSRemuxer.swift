@@ -164,11 +164,16 @@ final class TSRemuxer {
         writer.startSession(atSourceTime: .zero)
         trace.append("writer启动 \(targetWidth)x\(targetHeight) 跳过\(plannedSkips.count)段")
 
-        var origin: Int64 = -1
-        var lastVideoDTS: Int64 = -1
-        // 分片拼接处时间戳会回退或跳变，AVAssetWriter 只接受单调时间轴，这里补齐。
-        var videoCorrection: Int64 = 0
-        var videoLastRaw: Int64 = -1
+        // 输出时间轴用 DTS 增量累加重建：源 DTS 本身单调，跨分片/跨广告段的巨大跳变
+        // 按上一帧实际间隔补齐。这样不依赖 pts/dts 同一口径的区间比较，也不会把
+        // 广告段时长带进成品。PTS 保留源里的真实值（B 帧乱序），只在解码时间上加偏移。
+        var lastRawDTS: Int64 = -1
+        var outputDTS: Int64 = 0
+        var lastGap: Int64 = 3600          // 上一帧的实际间隔，跨段时按它补齐
+        let maxAcceptableGap: Int64 = 9000  // 超过 0.1s 视为跨段
+        var dtsFallbacks = 0
+        var idrWaits = 0
+        var videoStarted = false
         var videoFrames = 0
         var audioFrames = 0
         var dropped = 0
@@ -177,19 +182,6 @@ final class TSRemuxer {
         var audioBase: CMTime?
         var emittedAudioFrames: Int64 = 0
         let sampleRate = audioConfig?.sampleRate ?? 44100
-
-        func normalized(_ pts: Int64) -> Int64 {
-            if origin < 0 { origin = pts }
-            return max(0, pts - origin)
-        }
-
-        func shifted(_ time: Int64) -> Int64 {
-            var offset: Int64 = 0
-            for range in plannedSkips where time >= range.end {
-                offset += range.end - range.start
-            }
-            return max(0, time - offset)
-        }
 
         func fallsInSkippedRange(_ pts: Int64) -> Bool {
             for range in plannedSkips where pts >= range.start && pts < range.end { return true }
@@ -205,17 +197,6 @@ final class TSRemuxer {
                 if guardCount > 5000 { return false }
             }
             return input.append(buffer)
-        }
-
-        func monotonicVideo(_ pts: Int64) -> Int64 {
-            if videoLastRaw < 0 { videoLastRaw = pts; return pts }
-            var value = pts + videoCorrection
-            if value <= videoLastRaw {
-                videoCorrection += videoLastRaw - value + 1
-                value = videoLastRaw + 1
-            }
-            videoLastRaw = value
-            return value
         }
 
         let passTwo = makeDemuxer()
@@ -249,6 +230,20 @@ final class TSRemuxer {
                     return
                 }
 
+                // 第一帧必须是 IDR，否则 writer 会直接拒收整条轨。
+                if !videoStarted {
+                    let isIDR = units.contains { unit in
+                        guard let header = unit.first else { return false }
+                        return (header & 0x1F) == 5
+                    }
+                    if !isIDR {
+                        dropped += 1
+                        idrWaits += 1
+                        return
+                    }
+                    videoStarted = true
+                }
+
                 let payloadUnits = units.filter {
                     guard let header = $0.first else { return false }
                     let type = header & 0x1F
@@ -257,13 +252,28 @@ final class TSRemuxer {
                 guard !payloadUnits.isEmpty else { return }
                 let avcc = H264Tools.makeAVCC(from: payloadUnits)
 
-                let monotonicPTS = monotonicVideo(frame.pts)
-                let presentation = shifted(normalized(monotonicPTS))
-                let dtsOffset = (frame.dts ?? frame.pts) - frame.pts
-                var decode = shifted(normalized(monotonicPTS + dtsOffset))
-                if decode <= lastVideoDTS { decode = lastVideoDTS + 1 }
-                if decode > presentation { decode = presentation }
-                lastVideoDTS = decode
+                // 解码时间轴走 DTS：解复用输出本身就是 DTS 递增的，这里只兜底
+                // 缺失 DTS 的帧和极小回退，绝不拿 PTS 去「修正」解码顺序。
+                var rawDTS = frame.dts ?? -1
+                if rawDTS < 0 {
+                    rawDTS = lastRawDTS >= 0 ? lastRawDTS + lastGap : frame.pts
+                    dtsFallbacks += 1
+                }
+                if lastRawDTS >= 0 {
+                    let gap = rawDTS - lastRawDTS
+                    if gap > 0 && gap <= maxAcceptableGap {
+                        outputDTS += gap
+                        lastGap = gap
+                    } else if gap > maxAcceptableGap {
+                        // 分片/广告段边界，源时间轴有大跳变，按上一帧间隔补齐。
+                        outputDTS += lastGap
+                    }
+                }
+                lastRawDTS = rawDTS
+
+                let decode = outputDTS
+                // PTS 保留源里的真实值（B 帧本来就乱序），只保证不早于解码时间。
+                let presentation = max(decode, decode + (frame.pts - rawDTS))
 
                 guard let buffer = Self.makeVideoSample(avcc: avcc, format: videoFormat, pts: presentation, dts: decode) else {
                     dropped += 1
@@ -284,9 +294,8 @@ final class TSRemuxer {
                 }
                 let bytes = [UInt8](frame.payload)
                 var index = 0
-                let base = shifted(normalized(frame.pts))
                 if audioBase == nil {
-                    audioBase = CMTime(value: base, timescale: 90000)
+                    audioBase = CMTime(value: outputDTS, timescale: 90000)
                 }
                 while index + 7 <= bytes.count {
                     guard bytes[index] == 0xFF, (bytes[index + 1] & 0xF0) == 0xF0 else {
@@ -325,7 +334,7 @@ final class TSRemuxer {
             try? FileManager.default.removeItem(at: destination)
             throw error
         }
-        trace.append("第二遍完成 v\(videoFrames) a\(audioFrames) drop\(dropped)")
+        trace.append("第二遍完成 v\(videoFrames) a\(audioFrames) drop\(dropped) dtsFallback\(dtsFallbacks) idrWait\(idrWaits)")
 
         videoInput.markAsFinished()
         audioInput?.markAsFinished()
