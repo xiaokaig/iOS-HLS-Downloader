@@ -140,9 +140,10 @@ final class TSRemuxer {
         }
 
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: videoFormat)
+        // 379 能写完 9274 帧，380 加上 mediaTimeScale=90000 之后 49 帧就永久不 ready，
+        // writer 状态还停在 writing、也不给 error。这行先撤掉，时间戳仍是 90kHz，
+        // 由 writer 自己换算。
         videoInput.expectsMediaDataInRealTime = false
-        // 源时间戳是 90kHz，写成 600 会让 stts 舍入出空洞。
-        videoInput.mediaTimeScale = 90000
         guard writer.canAdd(videoInput) else {
             throw TSDemuxError.writerFailed("写入器不接受该 H.264 参数集（\(targetWidth)x\(targetHeight)，SPS \(chosen.value.sps.count)B / PPS \(chosen.value.pps.count)B）")
         }
