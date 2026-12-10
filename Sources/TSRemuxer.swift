@@ -168,11 +168,12 @@ final class TSRemuxer {
 
         // 输出时间轴用 DTS 增量累加重建：源 DTS 本身单调，跨分片/跨广告段的巨大跳变
         // 按上一帧实际间隔补齐。这样不依赖 pts/dts 同一口径的区间比较，也不会把
-        // 广告段时长带进成品。PTS 保留源里的真实值（B 帧乱序），只在解码时间上加偏移。
+        // 广告段时长带进成品。AVAssetWriter 对 PTS 倒退不宽容，显示时间做单调兜底。
         var lastRawDTS: Int64 = -1
         var outputDTS: Int64 = 0
         var lastGap: Int64 = 3600          // 上一帧的实际间隔，跨段时按它补齐
         let maxAcceptableGap: Int64 = 9000  // 超过 0.1s 视为跨段
+        var lastVideoPTS: Int64 = -1
         var dtsFallbacks = 0
         var idrWaits = 0
         var videoStarted = false
@@ -256,6 +257,8 @@ final class TSRemuxer {
 
                 // 解码时间轴走 DTS：解复用输出本身就是 DTS 递增的，这里只兜底
                 // 缺失 DTS 的帧和极小回退，绝不拿 PTS 去「修正」解码顺序。
+                // 有些帧的 PES 头只带 PTS 不带 DTS（B 帧流里很常见，约占两成），
+                // 用上一帧 DTS 加实际间隔推一个，不能丢。
                 var rawDTS = frame.dts ?? -1
                 if rawDTS < 0 {
                     rawDTS = lastRawDTS >= 0 ? lastRawDTS + lastGap : frame.pts
@@ -269,13 +272,19 @@ final class TSRemuxer {
                     } else if gap > maxAcceptableGap {
                         // 分片/广告段边界，源时间轴有大跳变，按上一帧间隔补齐。
                         outputDTS += lastGap
+                    } else {
+                        // DTS 重复或倒退：至少推进 1 tick，否则 writer 会收到相同时间戳。
+                        outputDTS += 1
                     }
                 }
                 lastRawDTS = rawDTS
 
                 let decode = outputDTS
-                // PTS 保留源里的真实值（B 帧本来就乱序），只保证不早于解码时间。
-                let presentation = max(decode, decode + (frame.pts - rawDTS))
+                // AVAssetWriter 不接受 PTS 倒退：B 帧的真实显示时间只在不回退时使用，
+                // 回退的帧顺延 1 tick，避免整条轨被拒。
+                var presentation = max(decode, decode + (frame.pts - rawDTS))
+                if presentation <= lastVideoPTS { presentation = lastVideoPTS + 1 }
+                lastVideoPTS = presentation
 
                 guard let buffer = Self.makeVideoSample(avcc: avcc, format: videoFormat, pts: presentation, dts: decode, duration: lastGap) else {
                     dropped += 1
