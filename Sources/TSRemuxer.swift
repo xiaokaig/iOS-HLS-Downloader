@@ -173,7 +173,8 @@ final class TSRemuxer {
         var outputDTS: Int64 = 0
         var lastGap: Int64 = 3600          // 上一帧的实际间隔，跨段时按它补齐
         let maxAcceptableGap: Int64 = 9000  // 超过 0.1s 视为跨段
-        var lastVideoPTS: Int64 = -1
+        var ptsOrigin: Int64 = -1
+        var skippedTicks: Int64 = 0
         var lastTimings: [String] = []
         var dtsFallbacks = 0
         var idrWaits = 0
@@ -286,7 +287,9 @@ final class TSRemuxer {
                         outputDTS += gap
                         lastGap = gap
                     } else if gap > maxAcceptableGap {
-                        // 分片/广告段边界，源时间轴有大跳变，按上一帧间隔补齐。
+                        // 分片/广告段边界：跳过量记下来，显示时间要跟着扣掉，
+                        // 否则 PTS 还停在原来的大时间轴上，和压缩后的 DTS 对不上。
+                        skippedTicks += gap - lastGap
                         outputDTS += lastGap
                     } else {
                         // DTS 重复或倒退：至少推进 1 tick，否则 writer 会收到相同时间戳。
@@ -294,13 +297,14 @@ final class TSRemuxer {
                     }
                 }
                 lastRawDTS = rawDTS
+                if ptsOrigin < 0 { ptsOrigin = rawDTS }
 
                 let decode = outputDTS
-                // AVAssetWriter 不接受 PTS 倒退：B 帧的真实显示时间只在不回退时使用，
-                // 回退的帧顺延 1 tick，避免整条轨被拒。
-                var presentation = max(decode, decode + (frame.pts - rawDTS))
-                if presentation <= lastVideoPTS { presentation = lastVideoPTS + 1 }
-                lastVideoPTS = presentation
+                // 显示时间直接用源 PTS 减基准，B 帧乱序原样保留——MP4 的 ctts 就是干这个的。
+                // 之前用 decode + (pts - dts) 推，遇到无 DTS 的帧会塌成一片，
+                // 再被 +1 兜底压实，四帧挤在同一 tick，writer 直接罢工。
+                var presentation = frame.pts - ptsOrigin - skippedTicks
+                if presentation < decode { presentation = decode }
 
                 guard let buffer = Self.makeVideoSample(avcc: avcc, format: videoFormat, pts: presentation, dts: decode, duration: lastGap) else {
                     dropped += 1
