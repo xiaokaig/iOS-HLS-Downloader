@@ -130,6 +130,10 @@ final class TSRemuxer {
             throw TSDemuxError.writerFailed("无法用 SPS/PPS 建立 H.264 格式描述")
         }
         let audioFormat = audioConfig.flatMap { Self.makeAudioFormat($0) }
+        if audioConfig != nil, audioFormat == nil { trace.append("音频格式描述创建失败") }
+        if let audioFormat, let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(audioFormat) {
+            trace.append("音频格式 \(Int(asbd.pointee.mSampleRate))Hz \(asbd.pointee.mChannelsPerFrame)ch")
+        }
 
         try? FileManager.default.removeItem(at: destination)
         let writer: AVAssetWriter
@@ -611,10 +615,11 @@ final class TSRemuxer {
             return Data([byte0, byte1])
         }
 
-        /// passthrough 写入时 magicCookie 会被原样当成 esds 的内容，
-        /// 只给裸 ASC 的话 esds 里没有 DecoderSpecificInfo 描述符，
-        /// AVFoundation 判定音频不可解码（能播画面、完全没声），
-        /// 只有第三方播放器容错才出声。这里补成完整的 ES 描述符链。
+        /// passthrough 写入时 writer 会自己补 4 字节 version+flags，再把 cookie 原样接上
+        /// （386 实测：给 2 字节 ASC，esds 出来是 6 字节 = 4 + 2）。
+        /// 只给裸 ASC 时 esds 里没有 DecoderSpecificInfo，AVFoundation 判定音频不可解码，
+        /// 表现就是有画面完全没声，只有第三方播放器容错才出声。
+        /// 这里给去掉 version 的完整描述符链，整体正好拼成标准 esds。
         var audioSpecificConfig: Data {
             let asc = [UInt8](rawAudioSpecificConfig)
             let dsi: [UInt8] = [0x05, UInt8(asc.count)] + asc
@@ -629,7 +634,7 @@ final class TSRemuxer {
             let es: [UInt8] = [0x03, UInt8(3 + dcd.count + sl.count),
                                0x00, 0x01,                          // ES_ID
                                0x00] + dcd + sl                      // flags
-            return Data([0x00, 0x00, 0x00, 0x00] + es)                // version + flags
+            return Data(es)                                            // version+flags 由 writer 补
         }
 
         init?(firstFrame: Data) {
