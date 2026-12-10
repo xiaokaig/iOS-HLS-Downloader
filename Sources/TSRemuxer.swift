@@ -174,6 +174,7 @@ final class TSRemuxer {
         var lastGap: Int64 = 3600          // 上一帧的实际间隔，跨段时按它补齐
         let maxAcceptableGap: Int64 = 9000  // 超过 0.1s 视为跨段
         var lastVideoPTS: Int64 = -1
+        var lastTimings: [String] = []
         var dtsFallbacks = 0
         var idrWaits = 0
         var videoStarted = false
@@ -194,12 +195,27 @@ final class TSRemuxer {
         func flush(_ input: AVAssetWriterInput, _ buffer: CMSampleBuffer) -> Bool {
             var guardCount = 0
             while !input.isReadyForMoreMediaData {
-                if writer.status == .failed || writer.status == .cancelled { return false }
-                usleep(2000)
+                if writer.status == .failed || writer.status == .cancelled {
+                    trace.append("flush 停 status=\(writer.status.rawValue) v\(videoFrames) a\(audioFrames)")
+                    return false
+                }
+                // 非实时模式下 writer 的封装队列要靠 runloop 推进，
+                // 纯 usleep 空转会让它永远不 ready。
+                RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.002))
                 guardCount += 1
-                if guardCount > 5000 { return false }
+                if guardCount == 2500 {
+                    trace.append("flush 5秒不ready v\(videoFrames) a\(audioFrames) status=\(writer.status.rawValue)")
+                }
+                if guardCount > 5000 {
+                    trace.append("flush 10秒超时 v\(videoFrames) a\(audioFrames) status=\(writer.status.rawValue)")
+                    return false
+                }
             }
-            return input.append(buffer)
+            let accepted = input.append(buffer)
+            if !accepted {
+                trace.append("append 被拒 v\(videoFrames) a\(audioFrames) err=\(writer.error?.localizedDescription ?? "nil")")
+            }
+            return accepted
         }
 
         let passTwo = makeDemuxer()
@@ -290,6 +306,8 @@ final class TSRemuxer {
                     dropped += 1
                     return
                 }
+                if lastTimings.count >= 6 { lastTimings.removeFirst() }
+                lastTimings.append("\(decode)/\(presentation)/\(lastGap)")
                 guard flush(videoInput, buffer) else {
                     firstWriteError = TSDemuxError.writerFailed(writer.error?.localizedDescription ?? "写入视频样本失败")
                     return
@@ -351,9 +369,18 @@ final class TSRemuxer {
         audioInput?.markAsFinished()
 
         if let firstWriteError {
-            trace.append("写入中断 v\(videoFrames)/a\(audioFrames) drop\(dropped) pts\(lastWrittenPTS)")
+            trace.append("写入中断 v\(videoFrames)/a\(audioFrames) drop\(dropped) pts\(lastWrittenPTS) 时序[\(lastTimings.joined(separator: " "))]")
             writer.cancelWriting()
-            try? FileManager.default.removeItem(at: destination)
+            // 诊断版：产物留着，方便拿真实文件分析，不再静默删掉。
+            let stamp = Int(Date().timeIntervalSince1970)
+            let kept = destination.deletingLastPathComponent()
+                .appendingPathComponent("remux-failed-\(stamp).mp4")
+            if (try? FileManager.default.moveItem(at: destination, to: kept)) != nil {
+                let size = (try? FileManager.default.attributesOfItem(atPath: kept.path)[.size] as? Int) ?? 0
+                trace.append("失败产物 \(kept.lastPathComponent) \(size)B")
+            } else {
+                try? FileManager.default.removeItem(at: destination)
+            }
             throw firstWriteError
         }
 
