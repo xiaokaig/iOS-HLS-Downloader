@@ -141,6 +141,8 @@ final class TSRemuxer {
 
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: videoFormat)
         videoInput.expectsMediaDataInRealTime = false
+        // 源时间戳是 90kHz，写成 600 会让 stts 舍入出空洞。
+        videoInput.mediaTimeScale = 90000
         guard writer.canAdd(videoInput) else {
             throw TSDemuxError.writerFailed("写入器不接受该 H.264 参数集（\(targetWidth)x\(targetHeight)，SPS \(chosen.value.sps.count)B / PPS \(chosen.value.pps.count)B）")
         }
@@ -275,7 +277,7 @@ final class TSRemuxer {
                 // PTS 保留源里的真实值（B 帧本来就乱序），只保证不早于解码时间。
                 let presentation = max(decode, decode + (frame.pts - rawDTS))
 
-                guard let buffer = Self.makeVideoSample(avcc: avcc, format: videoFormat, pts: presentation, dts: decode) else {
+                guard let buffer = Self.makeVideoSample(avcc: avcc, format: videoFormat, pts: presentation, dts: decode, duration: lastGap) else {
                     dropped += 1
                     return
                 }
@@ -358,6 +360,19 @@ final class TSRemuxer {
             try? FileManager.default.removeItem(at: destination)
             throw TSDemuxError.noSamples
         }
+
+        // writer 说完成不代表文件可读：先自己摸一遍轨道，别让坏文件流到外层
+        // 只留一个 -11821。这里用同步 API，避免在非隔离上下文里起 Task。
+        let checkAsset = AVURLAsset(url: destination)
+        let checkTracks = checkAsset.tracks
+        let checkVideoCount = checkTracks.filter { $0.mediaType == .video }.count
+        let checkAudioCount = checkTracks.filter { $0.mediaType == .audio }.count
+        let checkSeconds = CMTimeGetSeconds(checkAsset.duration)
+        guard checkVideoCount > 0 else {
+            try? FileManager.default.removeItem(at: destination)
+            throw TSDemuxError.writerFailed("写出后文件读不出视频轨（v\(videoFrames)/a\(audioFrames)，文件 \(((try? FileManager.default.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber)?.intValue ?? 0) B）")
+        }
+        trace.append("自检 v\(checkVideoCount) a\(checkAudioCount) 时长\(String(format: "%.1f", checkSeconds.isFinite ? checkSeconds : -1))秒")
         progress?(1)
 
         let duration = Double(lastWrittenPTS) / 90000.0
@@ -432,7 +447,7 @@ final class TSRemuxer {
         return status == noErr ? format : nil
     }
 
-    private static func makeVideoSample(avcc: Data, format: CMFormatDescription, pts: Int64, dts: Int64) -> CMSampleBuffer? {
+    private static func makeVideoSample(avcc: Data, format: CMFormatDescription, pts: Int64, dts: Int64, duration: Int64) -> CMSampleBuffer? {
         var blockBuffer: CMBlockBuffer?
         let created = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
@@ -458,7 +473,7 @@ final class TSRemuxer {
         guard copied == kCMBlockBufferNoErr else { return nil }
 
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 90000),
+            duration: CMTime(value: max(1, duration), timescale: 90000),
             presentationTimeStamp: CMTime(value: pts, timescale: 90000),
             decodeTimeStamp: CMTime(value: dts, timescale: 90000)
         )
