@@ -382,11 +382,12 @@ final class TSRemuxer {
             let stamp = Int(Date().timeIntervalSince1970)
             let kept = destination.deletingLastPathComponent()
                 .appendingPathComponent("remux-failed-\(stamp).mp4")
-            if (try? FileManager.default.moveItem(at: destination, to: kept)) != nil {
+            if (try? FileManager.default.copyItem(at: destination, to: kept)) != nil {
                 let size = (try? FileManager.default.attributesOfItem(atPath: kept.path)[.size] as? Int) ?? 0
                 trace.append("失败产物 \(kept.lastPathComponent) \(size)B")
             } else {
-                try? FileManager.default.removeItem(at: destination)
+                let exists = FileManager.default.fileExists(atPath: destination.path)
+                trace.append("产物保留失败 \(destination.lastPathComponent) 存在=\(exists)")
             }
             throw firstWriteError
         }
