@@ -143,7 +143,9 @@ final class TSRemuxer {
         // 379 能写完 9274 帧，380 加上 mediaTimeScale=90000 之后 49 帧就永久不 ready，
         // writer 状态还停在 writing、也不给 error。这行先撤掉，时间戳仍是 90kHz，
         // 由 writer 自己换算。
-        videoInput.expectsMediaDataInRealTime = false
+        // 非实时模式下 writer 会做精细交错，同步 append 等到缓冲区满就永久卡住；
+        // 写本地文件不需要交错调度，交给 finishWriting 收尾即可。
+        videoInput.expectsMediaDataInRealTime = true
         guard writer.canAdd(videoInput) else {
             throw TSDemuxError.writerFailed("写入器不接受该 H.264 参数集（\(targetWidth)x\(targetHeight)，SPS \(chosen.value.sps.count)B / PPS \(chosen.value.pps.count)B）")
         }
@@ -152,7 +154,7 @@ final class TSRemuxer {
         var audioInput: AVAssetWriterInput?
         if let audioFormat {
             let input = AVAssetWriterInput(mediaType: .audio, outputSettings: nil, sourceFormatHint: audioFormat)
-            input.expectsMediaDataInRealTime = false
+            input.expectsMediaDataInRealTime = true
             if writer.canAdd(input) {
                 writer.add(input)
                 audioInput = input
@@ -251,13 +253,13 @@ final class TSRemuxer {
                     return
                 }
 
+                let isVideoIDR = units.contains { unit in
+                    guard let header = unit.first else { return false }
+                    return (header & 0x1F) == 5
+                }
                 // 第一帧必须是 IDR，否则 writer 会直接拒收整条轨。
                 if !videoStarted {
-                    let isIDR = units.contains { unit in
-                        guard let header = unit.first else { return false }
-                        return (header & 0x1F) == 5
-                    }
-                    if !isIDR {
+                    if !isVideoIDR {
                         dropped += 1
                         idrWaits += 1
                         return
@@ -307,7 +309,7 @@ final class TSRemuxer {
                 var presentation = frame.pts - ptsOrigin - skippedTicks
                 if presentation < decode { presentation = decode }
 
-                guard let buffer = Self.makeVideoSample(avcc: avcc, format: videoFormat, pts: presentation, dts: decode, duration: lastGap) else {
+                guard let buffer = Self.makeVideoSample(avcc: avcc, format: videoFormat, pts: presentation, dts: decode, duration: lastGap, isSync: isVideoIDR) else {
                     dropped += 1
                     return
                 }
@@ -488,7 +490,7 @@ final class TSRemuxer {
         return status == noErr ? format : nil
     }
 
-    private static func makeVideoSample(avcc: Data, format: CMFormatDescription, pts: Int64, dts: Int64, duration: Int64) -> CMSampleBuffer? {
+    private static func makeVideoSample(avcc: Data, format: CMFormatDescription, pts: Int64, dts: Int64, duration: Int64, isSync: Bool) -> CMSampleBuffer? {
         var blockBuffer: CMBlockBuffer?
         let created = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
@@ -531,7 +533,21 @@ final class TSRemuxer {
             sampleSizeArray: &sampleSize,
             sampleBufferOut: &sampleBuffer
         )
-        return status == noErr ? sampleBuffer : nil
+        guard status == noErr, let sampleBuffer else { return nil }
+        // passthrough 写 H.264 必须标出非关键帧：不标的话 stss 会把每帧都当 IDR，
+        // 解码器读到 P/B 帧报 -11821，writer 也会卡在依赖校验上。
+        if !isSync,
+           let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0,
+           let first = CFArrayGetValueAtIndex(attachments, 0) {
+            let dict = unsafeBitCast(first, to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
+            )
+        }
+        return sampleBuffer
     }
 
     private static func makeAudioSample(raw: Data, format: CMFormatDescription, pts: CMTime, sampleRate: Int) -> CMSampleBuffer? {
