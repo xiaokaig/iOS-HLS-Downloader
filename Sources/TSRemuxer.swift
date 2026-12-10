@@ -604,10 +604,32 @@ final class TSRemuxer {
         var channels: Int = 2
         var sampleRate: Int = 44100
 
-        var audioSpecificConfig: Data {
+        /// 裸 ASC（2 字节），给需要 AudioSpecificConfig 本身的地方用。
+        var rawAudioSpecificConfig: Data {
             let byte0 = UInt8((objectType << 3) | (sampleRateIndex >> 1))
             let byte1 = UInt8(((sampleRateIndex & 0x01) << 7) | (channels << 3))
             return Data([byte0, byte1])
+        }
+
+        /// passthrough 写入时 magicCookie 会被原样当成 esds 的内容，
+        /// 只给裸 ASC 的话 esds 里没有 DecoderSpecificInfo 描述符，
+        /// AVFoundation 判定音频不可解码（能播画面、完全没声），
+        /// 只有第三方播放器容错才出声。这里补成完整的 ES 描述符链。
+        var audioSpecificConfig: Data {
+            let asc = [UInt8](rawAudioSpecificConfig)
+            let dsi: [UInt8] = [0x05, UInt8(asc.count)] + asc
+            // 04: DecoderConfigDescriptor，内容 = 13 字节固定项 + DecoderSpecificInfo
+            let dcd: [UInt8] = [0x04, UInt8(13 + dsi.count),
+                                0x40,                                   // objectTypeIndication: MPEG-4 Audio
+                                0x15,                                   // streamType: audio
+                                0x00, 0x00, 0x00,                       // bufferSizeDB
+                                0x00, 0x02, 0x02, 0xC1,                 // maxBitrate
+                                0x00, 0x01, 0xF7, 0xBD] + dsi           // avgBitrate
+            let sl: [UInt8] = [0x06, 0x01, 0x02]                    // SLConfigDescriptor
+            let es: [UInt8] = [0x03, UInt8(3 + dcd.count + sl.count),
+                               0x00, 0x01,                          // ES_ID
+                               0x00] + dcd + sl                      // flags
+            return Data([0x00, 0x00, 0x00, 0x00] + es)                // version + flags
         }
 
         init?(firstFrame: Data) {
