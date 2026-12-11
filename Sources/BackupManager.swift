@@ -14,7 +14,7 @@ enum BackupManager {
     static let userDefaultsKeys: [String] = [
         "adBlockBuiltinEnabled", "adBlockFullRules", "adBlockResourceRulesEnabled", "adBlockSummary",
         "adRedirectBlockingEnabled", "adRulesAutoUpdate",
-        "alistBaseURL", "alistChooseDirectoryOnUpload", "alistTargetDirectory", "alistUsername",
+        "alistBaseURL", "alistChooseDirectoryOnUpload", "alistTargetDirectory", "alistTargetDirectoryByCategory", "alistUsername",
         "browserBookmarks.v1", "browserTabs.v1", "browserActiveTab.v1", "browserZoomLevel",
         "browserCustomHomeURL", "browserHomePage", "browserHomeShortcuts",
         "browserMenuDownloadOrder", "browserMenuRecordOrder", "defaultSearchEngine",

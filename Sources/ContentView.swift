@@ -40,6 +40,13 @@ struct LocalVideoThumbnail: View {
     }
 }
 
+/// 「按类型记忆的目录」页要用的一行数据。
+private struct RememberedAListDirectory: Identifiable {
+    let category: DownloadFileCategory
+    let path: String
+    var id: String { category.rawValue }
+}
+
 private struct BrowserShortcut: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var title: String
@@ -257,6 +264,9 @@ struct ContentView: View {
     @AppStorage("alistBaseURL") private var alistBaseURL = ""
     @AppStorage("alistUsername") private var alistUsername = ""
     @AppStorage("alistTargetDirectory") private var alistTargetDirectory = "/"
+    /// 按文件类型记住上次选过的上传目录。存成一个 JSON 字典，清除和备份都只当一个键处理，
+    /// 不用为每种类型各维护一个 AppStorage 键。
+    @AppStorage("alistTargetDirectoryByCategory") private var alistTargetDirectoryByCategoryJSON = ""
     @AppStorage("alistChooseDirectoryOnUpload") private var alistChooseDirectoryOnUpload = false
     @State private var showingAListDirectoryPicker = false
     @State private var returnToFilesAfterAListPicker = false
@@ -264,6 +274,8 @@ struct ContentView: View {
     @State private var alistDirectories: [AListDirectory] = []
     @State private var isLoadingAListDirectories = false
     @State private var pendingAListUploadURL: URL?
+    /// 上传流程里打开目录选择器时记下文件类型，选完只记到该类型名下。
+    @State private var pendingAListUploadCategory: DownloadFileCategory?
     @State private var menuEditMode: EditMode = .inactive
     /// 新标签打开时的动作：链接新窗口=由内到外放大（Edge 式），+ 号=从底部升起（Safari/Edge 式），普通切标签=淡入。
     @State private var tabTransitionStyle: TabTransitionStyle = .fade
@@ -2533,31 +2545,42 @@ struct ContentView: View {
             } else {
                 VStack(spacing: 0) {
                     FileCategoryChips(counts: fileCategoryCounts, selection: $selectedFileCategory)
-                    List {
-                        if fileGroups.isEmpty {
-                            Text("「\(selectedFileCategory.rawValue)」里还没有文件")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 30)
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                        }
-                        ForEach(fileGroups) { group in
-                            Section {
-                                ForEach(group.files, id: \.absoluteString) { url in
-                                    fileRow(url)
+                    ZStack {
+                        List {
+                            ForEach(fileGroups) { group in
+                                Section {
+                                    ForEach(group.files, id: \.absoluteString) { url in
+                                        fileRow(url)
+                                    }
+                                } header: {
+                                    Text(group.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.secondary)
                                 }
-                            } header: {
-                                Text(group.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.secondary)
                             }
                         }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                        .refreshable { refreshFiles() }
+                        // 切分类或排序时整表重建，不和旧的分组结构做 diff。
+                        // 之前分类胶囊带 withAnimation 改 selection，同时 section 结构也变，
+                        // UICollectionView 会报 Invalid Number of Items 直接 abort。
+                        .id("\(selectedFileCategory.rawValue)-\(fileSortOrder.rawValue)")
+                        // 空态放在 List 外面：以前它是一行 Text，分类切空时 section 行数
+                        // 从 N 掉到 1 再回到 N，diff 对不上同样会崩。
+                        if fileGroups.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "tray")
+                                    .font(.system(size: 34))
+                                    .foregroundStyle(.tertiary)
+                                Text("「\(selectedFileCategory.rawValue)」里还没有文件")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .allowsHitTesting(false)
+                        }
                     }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
-                    .refreshable { refreshFiles() }
                 }
                 .background(Color(uiColor: .systemGroupedBackground))
             }
@@ -3118,6 +3141,7 @@ struct ContentView: View {
                 Button {
                     returnToFilesAfterAListPicker = false
                     pendingAListUploadURL = nil
+                    pendingAListUploadCategory = nil
                     alistDirectoryPath = alistTargetDirectory.isEmpty ? "/" : alistTargetDirectory
                     showingAListDirectoryPicker = true
                 } label: {
@@ -3133,6 +3157,22 @@ struct ContentView: View {
                     }
                 }
                 .buttonStyle(.plain)
+                if !rememberedAListEntries.isEmpty {
+                    NavigationLink {
+                        alistRememberedDirectoriesPage
+                    } label: {
+                        HStack {
+                            Label("按类型记忆的目录", systemImage: "square.stack.3d.up")
+                            Spacer()
+                            Text("已记 \(rememberedAListEntries.count) 项")
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
                 HStack {
                     Button {
                         testAListConnection()
@@ -3154,6 +3194,40 @@ struct ContentView: View {
             }
         }
         .navigationTitle("AList 连接")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    /// 「按类型记忆的目录」二级页：列已记的项、单项删除、整体清除。
+    private var alistRememberedDirectoriesPage: some View {
+        List {
+            Section {
+                ForEach(rememberedAListEntries) { entry in
+                    HStack(spacing: 10) {
+                        Label(entry.category.rawValue, systemImage: entry.category.symbol)
+                        Spacer(minLength: 8)
+                        Text(entry.path)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                .onDelete { offsets in
+                    let entries = rememberedAListEntries
+                    for index in offsets where entries.indices.contains(index) {
+                        forgetAListDirectory(for: entries[index].category)
+                    }
+                }
+            } footer: {
+                Text("上传时按文件扩展名取这里的目录；左滑删掉一项，该类文件下次就落回「固定上传目录」。")
+            }
+            Section {
+                Button("清除全部记忆", role: .destructive) {
+                    clearRememberedAListDirectories()
+                }
+                .disabled(rememberedAListEntries.isEmpty)
+            }
+        }
+        .navigationTitle("按类型记忆的目录")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -3988,6 +4062,7 @@ struct ContentView: View {
                         returnToFilesAfterAListPicker = false
                         showingAListDirectoryPicker = false
                         pendingAListUploadURL = nil
+                        pendingAListUploadCategory = nil
                         if shouldReturnToFiles {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { showingFiles = true }
                         }
@@ -4029,14 +4104,79 @@ struct ContentView: View {
         }
     }
 
+    /// 已记住的类型目录，键是 DownloadFileCategory.rawValue。
+    private var rememberedAListDirectories: [String: String] {
+        guard let data = alistTargetDirectoryByCategoryJSON.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+        return decoded.filter { !$0.value.isEmpty }
+    }
+
+    private var rememberedAListEntries: [RememberedAListDirectory] {
+        let values = rememberedAListDirectories
+        return DownloadFileCategory.allCases
+            .filter { $0 != .all }
+            .compactMap { category in
+                guard let path = values[category.rawValue] else { return nil }
+                return RememberedAListDirectory(category: category, path: path)
+            }
+    }
+
+    private func rememberedAListDirectory(for category: DownloadFileCategory) -> String? {
+        // 「全部」只是筛选用的伪类型，不参与记忆。
+        guard category != .all else { return nil }
+        return rememberedAListDirectories[category.rawValue]
+    }
+
+    private func rememberAListDirectory(_ path: String, for category: DownloadFileCategory) {
+        guard category != .all else { return }
+        var values = rememberedAListDirectories
+        values[category.rawValue] = path.isEmpty ? "/" : path
+        saveRememberedAListDirectories(values)
+    }
+
+    private func forgetAListDirectory(for category: DownloadFileCategory) {
+        var values = rememberedAListDirectories
+        values[category.rawValue] = nil
+        saveRememberedAListDirectories(values)
+    }
+
+    private func clearRememberedAListDirectories() {
+        alistTargetDirectoryByCategoryJSON = ""
+    }
+
+    private func saveRememberedAListDirectories(_ values: [String: String]) {
+        guard !values.isEmpty,
+              let data = try? JSONEncoder().encode(values),
+              let text = String(data: data, encoding: .utf8) else {
+            alistTargetDirectoryByCategoryJSON = ""
+            return
+        }
+        alistTargetDirectoryByCategoryJSON = text
+    }
+
+    /// 上传该文件实际要用的目录：先看类型记忆，没有才落回「固定上传目录」。
+    private func aListUploadDirectory(for fileURL: URL) -> String {
+        let category = DownloadFileCategory.classify(fileURL)
+        let directory = rememberedAListDirectory(for: category) ?? alistTargetDirectory
+        return directory.isEmpty ? "/" : directory
+    }
+
     private func confirmAListDirectorySelection() {
-        alistTargetDirectory = alistDirectoryPath.isEmpty ? "/" : alistDirectoryPath
+        let path = alistDirectoryPath.isEmpty ? "/" : alistDirectoryPath
         showingAListDirectoryPicker = false
         let shouldReturnToFiles = returnToFilesAfterAListPicker
         returnToFilesAfterAListPicker = false
+        if let category = pendingAListUploadCategory {
+            // 上传流程里选的目录只记到该文件类型名下，不动「固定上传目录」，
+            // 两个入口各管各的，不会互相覆盖。
+            rememberAListDirectory(path, for: category)
+        } else {
+            alistTargetDirectory = path
+        }
+        pendingAListUploadCategory = nil
         guard let fileURL = pendingAListUploadURL else { return }
         pendingAListUploadURL = nil
-        performAListUpload(fileURL, targetDirectory: alistTargetDirectory)
+        performAListUpload(fileURL, targetDirectory: path)
         if shouldReturnToFiles {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                 showingFiles = true
@@ -4085,14 +4225,18 @@ struct ContentView: View {
             return
         }
 
+        let category = DownloadFileCategory.classify(fileURL)
+        let directory = aListUploadDirectory(for: fileURL)
+
         if alistChooseDirectoryOnUpload {
             returnToFilesAfterAListPicker = true
             pendingAListUploadURL = fileURL
-            alistDirectoryPath = alistTargetDirectory.isEmpty ? "/" : alistTargetDirectory
+            pendingAListUploadCategory = category
+            alistDirectoryPath = directory
             alistDirectories = []
             showingAListDirectoryPicker = true
         } else {
-            performAListUpload(fileURL, targetDirectory: alistTargetDirectory)
+            performAListUpload(fileURL, targetDirectory: directory)
         }
     }
 
@@ -4305,14 +4449,21 @@ struct ContentView: View {
         let next = urls.filter { !$0.hasDirectoryPath && $0.pathExtension.lowercased() != "log" }
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedDescending }
         let existing = Set(next.map(\.absoluteString))
-        library.reconcileDownloadHistory(existingFileURLs: existing)
-        let uploaded = uploadedFileURLs.intersection(existing)
-        if uploaded != uploadedFileURLs {
-            uploadedFileURLsJSON = uploaded.sorted().joined(separator: "\n")
+        // 这次刷新同时会改历史记录和文件列表。两个 @Published 各自带着动画进同一帧，
+        // List 的 diff 就会拿到前后不一致的行数（Invalid Number of Items）。
+        // 整段关掉动画、一次改到位，宁可少一段过渡也不能崩。
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            library.reconcileDownloadHistory(existingFileURLs: existing)
+            let uploaded = uploadedFileURLs.intersection(existing)
+            if uploaded != uploadedFileURLs {
+                uploadedFileURLsJSON = uploaded.sorted().joined(separator: "\n")
+            }
+            // 内容没变就不赋值：少一次无意义的 diff，就少一次 UICollectionView 对不上的机会。
+            guard next.map(\.absoluteString) != localFiles.map(\.absoluteString) else { return }
+            localFiles = next
         }
-        // 内容没变就不赋值：少一次无意义的 diff，就少一次 UICollectionView 对不上的机会。
-        guard next.map(\.absoluteString) != localFiles.map(\.absoluteString) else { return }
-        localFiles = next
     }
 
     private func packageExistingTS(_ url: URL) {
