@@ -4666,24 +4666,35 @@ struct ContentView: View {
     private func deleteFiles(at offsets: IndexSet) {
         let targets = offsets.compactMap { localFiles.indices.contains($0) ? localFiles[$0] : nil }
         guard !targets.isEmpty else { return }
-        // 先就地更新数据源，让 List 的删除动画和行数在同一次更新里对齐。
-        // 原来删完立刻重扫目录，等于同一帧改两次数据，UICollectionView 会报
-        // “Invalid Number Of Items In Section” 直接 abort。
-        localFiles.remove(atOffsets: offsets)
-        var uploaded = uploadedFileURLs
+        // 删除时只动列表本身，并且不做动画。
+        // 以前在同一个批量更新里顺带改了 library.history（@Published）、
+        // uploadedFileURLsJSON（@AppStorage）、packagingFiles（@State）三份状态，
+        // 任意一份都会在删除动画进行中再触发一次视图更新，UICollectionView
+        // 读到的行数就和这次删除对不上，报 Invalid Number of Items 直接 abort。
         for url in targets {
             try? FileManager.default.removeItem(at: url)
-            if let entry = library.history.first(where: { $0.fileURL == url.absoluteString }) {
-                library.removeHistory(entry.id)
-            }
-            uploaded.remove(url.absoluteString)
-            packagingFiles.remove(url.path)
-            packageStatus[url.path] = nil
-            packageCancellables[url.path]?.cancel()
-            packageCancellables[url.path] = nil
         }
-        if uploaded != uploadedFileURLs {
-            uploadedFileURLsJSON = uploaded.sorted().joined(separator: "\n")
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            localFiles.remove(atOffsets: offsets)
+        }
+        // 其余派生状态推到下一轮 runloop 再改，和 List 这次更新彻底错开。
+        DispatchQueue.main.async {
+            var uploaded = uploadedFileURLs
+            for url in targets {
+                if let entry = library.history.first(where: { $0.fileURL == url.absoluteString }) {
+                    library.removeHistory(entry.id)
+                }
+                uploaded.remove(url.absoluteString)
+                packagingFiles.remove(url.path)
+                packageStatus[url.path] = nil
+                packageCancellables[url.path]?.cancel()
+                packageCancellables[url.path] = nil
+            }
+            if uploaded != uploadedFileURLs {
+                uploadedFileURLsJSON = uploaded.sorted().joined(separator: "\n")
+            }
         }
     }
 }
