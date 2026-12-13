@@ -2161,7 +2161,7 @@ struct BrowserView: UIViewRepresentable {
         contentController.addUserScript(WKUserScript(
             source: WatchedEpisodeMarker.script(),
             injectionTime: .atDocumentEnd,
-            forMainFrameOnly: true
+            forMainFrameOnly: false
         ))
         if isSniffingEnabled {
             contentController.addUserScript(WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))

@@ -1010,6 +1010,13 @@ struct HLSPlayerScreen: View {
             configureAVPlayer()
             return
         }
+        // 缓存代理会在同一次拉取里顺手把广告分片摘掉，
+        // 这里就不再多拉一遍列表了——慢站第二遍经常超时，反而回退成带广告的原始列表。
+        if HLSSegmentCache.isEnabled {
+            isPreparingFilteredPlaylist = false
+            configureAVPlayer()
+            return
+        }
 
         adFilterTask?.cancel()
         isPreparingFilteredPlaylist = true
@@ -1095,7 +1102,7 @@ struct HLSPlayerScreen: View {
                 base = cacheSource
             }
             Task {
-                let result = try? await HLSPlaylistProxy.proxy(url: base, headers: headers)
+                let result = try? await HLSPlaylistProxy.proxy(url: base, headers: headers, stripAds: stripMarkedAds)
                 await MainActor.run {
                     isPreparingStreamCache = false
                     guard self.activePlayback?.url == cacheSource || (self.activePlayback == nil && self.currentURL == cacheSource) else { return }

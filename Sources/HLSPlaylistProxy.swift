@@ -14,7 +14,7 @@ enum HLSPlaylistProxy {
         let segmentCount: Int
     }
 
-    static func proxy(url: URL, headers: [String: String]) async throws -> Result? {
+    static func proxy(url: URL, headers: [String: String], stripAds: Bool = false) async throws -> Result? {
         var playlistURL = url
         var text = ""
 
@@ -34,13 +34,24 @@ enum HLSPlaylistProxy {
         guard !text.contains("skd://") else { return nil }
         guard let serverBase = LocalPlaylistServer.shared.baseURL else { return nil }
 
-        let rewritten = rewrite(text: text, baseURL: playlistURL, serverBase: serverBase, headers: headers)
+        // 去广告在这里一起做：列表只拉一次，避免为了过滤再请求一遍（慢站会超时回退成带广告）。
+        var lines = text
+        var removedAds = 0
+        if stripAds, let filtered = HLSPlaybackAdFilter.filtered(text: text, baseURL: playlistURL, parsed: parsed) {
+            lines = filtered.body
+            removedAds = filtered.removedSegmentCount
+        }
+
+        let rewritten = rewrite(text: lines, baseURL: playlistURL, serverBase: serverBase, headers: headers)
         guard rewritten.segmentCount > 0 else { return nil }
         guard let localURL = LocalPlaylistServer.shared.url(
             forPlaylist: rewritten.body,
             id: "cache-" + String(HLSSegmentCache.key(for: url).prefix(16))
         ) else { return nil }
 
+        if removedAds > 0 {
+            await AppDiagnostics.shared.log("CACHE", "代理时跳过广告分片 \(removedAds) 个")
+        }
         return Result(url: localURL, segmentCount: rewritten.segmentCount)
     }
 

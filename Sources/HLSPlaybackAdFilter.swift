@@ -53,7 +53,7 @@ enum HLSPlaybackAdFilter {
 
         for _ in 0..<3 {
             var request = URLRequest(url: playlistURL)
-            request.timeoutInterval = 12
+            request.timeoutInterval = 25
             request.setValue("application/vnd.apple.mpegurl, application/x-mpegURL, */*", forHTTPHeaderField: "Accept")
             for (name, value) in headers {
                 request.setValue(value, forHTTPHeaderField: name)
@@ -77,10 +77,39 @@ enum HLSPlaybackAdFilter {
         }
 
         guard let parsed, parsed.isEndList else { return nil }
+        guard let filtered = filtered(text: playlistText, baseURL: playlistURL, parsed: parsed) else { return nil }
+        let removedCount = filtered.removedSegmentCount
+        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("HLSFilteredPlaylists", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let digest = SHA256.hash(data: Data((url.absoluteString + filtered.body).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        let destination = directory.appendingPathComponent(digest + ".m3u8")
+        let body = filtered.body
+        try body.write(to: destination, atomically: true, encoding: .utf8)
+        // 优先用本地 HTTP 提供：AVPlayer 读 file:// 的列表时，远端 AES key 常常拉不动，
+        // 表现是一直转圈然后判超时回退。走 127.0.0.1 就和在线播放完全一致了。
+        if let served = LocalPlaylistServer.shared.url(forPlaylist: body, id: String(digest.prefix(16))) {
+            await AppDiagnostics.shared.log("ADFILTER", "过滤列表改由本地 http 提供：\(served.absoluteString)")
+            return Result(playlistURL: served, removedSegmentCount: removedCount)
+        }
+        await AppDiagnostics.shared.log("ADFILTER", "本地 http 未就绪，过滤列表仍用文件地址")
+        return Result(playlistURL: destination, removedSegmentCount: removedCount)
+    }
+
+    struct FilteredText {
+        let body: String
+        let removedSegmentCount: Int
+    }
+
+    /// 纯文本级过滤：把标记为广告的分片和它专属的标签从列表里摘掉。
+    /// 缓存代理拿到列表后直接调这里复用，不必为了去广告再拉一次 m3u8——
+    /// 那条重复请求正是之前「过滤超时 → 回退原始列表 → 广告照播」的来源。
+    static func filtered(text: String, baseURL: URL, parsed: HLSPlaylist) -> FilteredText? {
         let adURLs = Set(parsed.segments.filter(\.isAd).map { $0.url.absoluteString })
         guard !adURLs.isEmpty else { return nil }
 
-        let lines = playlistText
+        let lines = text
             .replacingOccurrences(of: "\u{FEFF}", with: "")
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -95,8 +124,8 @@ enum HLSPlaybackAdFilter {
             if line.hasPrefix("#EXTINF:") {
                 pendingSegmentTags.append(line)
             } else if !line.hasPrefix("#") {
-                guard let absoluteURL = URL(string: line, relativeTo: playlistURL)?.absoluteURL else {
-                    throw HLSParserError.invalidURL
+                guard let absoluteURL = URL(string: line, relativeTo: baseURL)?.absoluteURL else {
+                    return nil
                 }
                 if !adURLs.contains(absoluteURL.absoluteString) {
                     // 开头那段广告被删掉后，第一个保留分片前面不能挂 EXT-X-DISCONTINUITY：
@@ -109,7 +138,7 @@ enum HLSPlaybackAdFilter {
                     let emittedTags = hasEmittedSegment
                         ? pendingSegmentTags
                         : pendingSegmentTags.filter { $0 != "#EXT-X-DISCONTINUITY" }
-                    output.append(contentsOf: emittedTags.map { rewriteURIAttributes(in: $0, relativeTo: playlistURL) })
+                    output.append(contentsOf: emittedTags.map { rewriteURIAttributes(in: $0, relativeTo: baseURL) })
                     output.append(absoluteURL.absoluteString)
                     carryDiscontinuity = false
                     hasEmittedSegment = true
@@ -124,33 +153,16 @@ enum HLSPlaybackAdFilter {
             } else if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
                 output.append("#EXT-X-MEDIA-SEQUENCE:\(firstRetainedSequence)")
             } else {
-                output.append(rewriteURIAttributes(in: line, relativeTo: playlistURL))
+                output.append(rewriteURIAttributes(in: line, relativeTo: baseURL))
             }
         }
 
-        guard output.contains(where: { !$0.hasPrefix("#") }) else {
-            throw HLSParserError.emptyPlaylist
-        }
+        guard output.contains(where: { !$0.hasPrefix("#") }) else { return nil }
         let removedCount = parsed.segments.filter(\.isAd).count
         let keptCount = parsed.segments.count - removedCount
         let keyCount = output.filter { $0.hasPrefix("#EXT-X-KEY:") }.count
-        await AppDiagnostics.shared.log("ADFILTER", "过滤播放列表 保留 \(keptCount) 片 / 删除 \(removedCount) 片，KEY 行 \(keyCount) 条，headers \(headers.count) 项")
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("HLSFilteredPlaylists", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let digest = SHA256.hash(data: Data((url.absoluteString + output.joined(separator: "\n")).utf8))
-            .map { String(format: "%02x", $0) }.joined()
-        let destination = directory.appendingPathComponent(digest + ".m3u8")
-        let body = output.joined(separator: "\n") + "\n"
-        try body.write(to: destination, atomically: true, encoding: .utf8)
-        // 优先用本地 HTTP 提供：AVPlayer 读 file:// 的列表时，远端 AES key 常常拉不动，
-        // 表现是一直转圈然后判超时回退。走 127.0.0.1 就和在线播放完全一致了。
-        if let served = LocalPlaylistServer.shared.url(forPlaylist: body, id: String(digest.prefix(16))) {
-            await AppDiagnostics.shared.log("ADFILTER", "过滤列表改由本地 http 提供：\(served.absoluteString)")
-            return Result(playlistURL: served, removedSegmentCount: removedCount)
-        }
-        await AppDiagnostics.shared.log("ADFILTER", "本地 http 未就绪，过滤列表仍用文件地址")
-        return Result(playlistURL: destination, removedSegmentCount: removedCount)
+        Task { await AppDiagnostics.shared.log("ADFILTER", "过滤播放列表 保留 \(keptCount) 片 / 删除 \(removedCount) 片，KEY 行 \(keyCount) 条") }
+        return FilteredText(body: output.joined(separator: "\n") + "\n", removedSegmentCount: removedCount)
     }
 
     private static func isSegmentScopedTag(_ line: String) -> Bool {

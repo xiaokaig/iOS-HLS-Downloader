@@ -84,7 +84,18 @@ enum WatchedEpisodeMarker {
           }
           function apply(){
             var mark = pickMark();
-            if (!mark) return false;
+            if (!mark) {
+              // 页面标题和入库标题对不上时（站点改名、线路名不同），退一步：
+              // 只有页面上确实像一张选集网格（≥2 个「第 N 集」）才敢用最近播放的那条。
+              var episodeLabels = 0;
+              Array.prototype.forEach.call(document.querySelectorAll('a,button,span,div,li'), function(el){
+                if (episodeLabels >= 2) return;
+                if (el.children && el.children.length > 1) return;
+                if (/^第\d+集$/.test(norm(el.textContent))) episodeLabels += 1;
+              });
+              if (episodeLabels < 2) return false;
+              mark = marks[0];
+            }
             var target = norm(mark.episode);
             if (!target) return false;
             var numberMatch = target.match(/第(\d+)/);
