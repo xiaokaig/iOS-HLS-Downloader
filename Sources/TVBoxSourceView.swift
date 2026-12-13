@@ -22,6 +22,7 @@ struct TVBoxSourceView: View {
     @State private var isLoading = false
     @State private var statusMessage = "首次使用请粘贴 TVBox JSON 源地址。"
     @State private var sourceHost = ""
+    @ObservedObject private var playbackHistory = TVBoxPlaybackHistory.shared
 
     private var sourceHistory: [TVBoxSourceHistoryEntry] {
         guard let data = sourceHistoryJSON.data(using: .utf8) else { return [] }
@@ -182,7 +183,7 @@ struct TVBoxSourceView: View {
                             Text("继续上次观看的位置").font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Text("\(TVBoxPlaybackHistory.shared.entries.count)")
+                        Text("\(currentSourceHistoryCount)")
                             .font(.caption.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.secondary)
                         Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
@@ -228,7 +229,7 @@ struct TVBoxSourceView: View {
                                 TVBoxCatalogView(site: site, allSites: supportedSites, onPlay: { playback in
                                     activeResumePosition = 0
                                     activePlayback = playback
-                                    TVBoxPlaybackHistory.shared.record(playback, position: 0, duration: 0)
+                                    TVBoxPlaybackHistory.shared.record(playback, position: 0, duration: 0, sourceAddress: sourceAddress)
                                 })
                             } label: {
                                 siteRow(site, enabled: true)
@@ -297,13 +298,26 @@ struct TVBoxSourceView: View {
                     downloadQueue: downloadQueue,
                     resumePosition: activeResumePosition,
                     onPlaybackProgress: { item, position, duration in
-                        TVBoxPlaybackHistory.shared.record(item, position: position, duration: duration)
+                        TVBoxPlaybackHistory.shared.record(item, position: position, duration: duration, sourceAddress: sourceAddress)
                     },
                     onClose: { activePlayback = nil; activeResumePosition = 0 }
                 )
                 .background(.black)
             }
         }
+    }
+
+    /// 当前影视源下的历史条数：换源之后不再把上一个源的记录算进来。
+    private var currentSourceHistoryCount: Int {
+        var current = sourceAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        while current.hasSuffix("/") { current.removeLast() }
+        guard !current.isEmpty else { return playbackHistory.entries.count }
+        return playbackHistory.entries.filter { entry in
+            guard var address = entry.sourceAddress else { return false }
+            address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+            while address.hasSuffix("/") { address.removeLast() }
+            return address.caseInsensitiveCompare(current) == .orderedSame
+        }.count
     }
 
     private var pinnedSiteAPIs: [String] {
