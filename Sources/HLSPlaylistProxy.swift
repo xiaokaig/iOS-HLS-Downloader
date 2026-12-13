@@ -93,7 +93,7 @@ enum HLSPlaylistProxy {
             if line.hasPrefix("#") {
                 if line.hasPrefix("#EXTINF:") {
                     let value = line.dropFirst("#EXTINF:".count).split(separator: ",").first ?? ""
-                    pendingDuration = Double(value.trimmingCharacters(in: .whitespaces)) ?? 0
+                    pendingDuration = Double(String(value).trimmingCharacters(in: .whitespaces)) ?? 0
                 }
                 if line.hasPrefix("#EXT-X-KEY:"), let rewritten = rewriteURI(in: line, baseURL: baseURL, serverBase: serverBase, route: "key", headers: headers) {
                     output.append(rewritten)

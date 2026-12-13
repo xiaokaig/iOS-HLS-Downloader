@@ -307,7 +307,7 @@ struct HLSPlayerScreen: View {
                     .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.5))
                     Spacer()
                 }
-                .padding(.top, 54)
+                .padding(.top, 72)
                 .allowsHitTesting(false)
                 .transition(.opacity)
             }
