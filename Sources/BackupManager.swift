@@ -19,6 +19,7 @@ enum BackupManager {
         "browserCustomHomeURL", "browserHomePage", "browserHomeShortcuts",
         "browserMenuDownloadOrder", "browserMenuRecordOrder", "defaultSearchEngine",
         "hlsDeleteSourceAfterDownload", "hlsDownloadStripMarkedAds", "hlsSniffingEnabled", "hlsStripMarkedAds",
+        "hlsStreamCacheEnabled", "hlsStreamCacheLimitMB",
         "popupBlockingEnabled", "restoreTabsOnLaunch",
         "reader.comic.catalog", "reader.comic.recent", "reader.fontSize", "reader.lastBookID",
         "reader.tab", "reader.theme",

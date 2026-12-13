@@ -2157,6 +2157,12 @@ struct BrowserView: UIViewRepresentable {
         // dplayer 站点交给它自己的布局：强制改成底边通栏（column + order）会把控制条
         // 挤出视频区域，看起来就是「控件在、点不到」。这里只保留播放快照做验证。
         contentController.addUserScript(WKUserScript(source: Self.playingProbeScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
+        // 站点自己的选集网格上标出「上次看到哪集」，省得每次翻半天。
+        contentController.addUserScript(WKUserScript(
+            source: WatchedEpisodeMarker.script(),
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true
+        ))
         if isSniffingEnabled {
             contentController.addUserScript(WKUserScript(source: Self.sniffingScript, injectionTime: .atDocumentStart, forMainFrameOnly: false))
         }
@@ -3096,6 +3102,9 @@ struct BrowserView: UIViewRepresentable {
             scheduleOverflowInspection(webView)
             if let url = webView.url, ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
                 onAddressChange(url.absoluteString)
+                // 回到页面时用最新播放历史重画一次「上次看到哪集」，
+                // 站点是单页应用、返回时不一定重新加载，只在注入时跑一次会显示旧状态。
+                webView.evaluateJavaScript(WatchedEpisodeMarker.script(), completionHandler: nil)
             }
         }
 

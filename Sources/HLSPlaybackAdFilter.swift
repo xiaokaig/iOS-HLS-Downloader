@@ -7,6 +7,45 @@ enum HLSPlaybackAdFilter {
         let removedSegmentCount: Int
     }
 
+    /// 判断这个地址是不是 HLS 播放列表。
+    /// 不能只看扩展名：有些站的播放地址没有 .m3u8（甚至带查询串），内容却是 HLS。
+    static func looksLikeHLS(url: URL, headers: [String: String] = [:]) async -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ext == "m3u8" || ext == "m3u" { return true }
+        if ["mp4", "mov", "m4v", "ts", "mkv", "avi", "webm", "flv", "mpd",
+            "mp3", "m4a", "aac", "wav"].contains(ext) {
+            return false
+        }
+        var head = URLRequest(url: url)
+        head.httpMethod = "HEAD"
+        head.timeoutInterval = 8
+        head.setValue("application/vnd.apple.mpegurl, application/x-mpegURL, */*", forHTTPHeaderField: "Accept")
+        for (name, value) in headers { head.setValue(value, forHTTPHeaderField: name) }
+        if let (_, response) = try? await URLSession.shared.data(for: head),
+           let http = response as? HTTPURLResponse {
+            let mime = (http.mimeType ?? "").lowercased()
+            if mime.contains("mpegurl") { return true }
+            if mime.hasPrefix("video/") || mime.hasPrefix("audio/") { return false }
+        }
+        // Content-Type 不可靠时拉前 4KB 看魔数。用字节流读够就停，避免有的源无视 Range 直接吐整段。
+        var probe = URLRequest(url: url)
+        probe.timeoutInterval = 8
+        probe.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
+        for (name, value) in headers { probe.setValue(value, forHTTPHeaderField: name) }
+        guard let (bytes, _) = try? await URLSession.shared.bytes(for: probe) else { return false }
+        var buffer = Data()
+        do {
+            for try await byte in bytes {
+                buffer.append(byte)
+                if buffer.count >= 4096 { break }
+            }
+        } catch {
+            // 读到一半断开也拿前缀判断
+        }
+        let prefix = String(decoding: buffer, as: UTF8.self)
+        return prefix.contains("#EXTM3U") || prefix.contains("#EXT-X-")
+    }
+
     static func prepare(url: URL, headers: [String: String] = [:]) async throws -> Result? {
         var playlistURL = url
         var playlistText = ""

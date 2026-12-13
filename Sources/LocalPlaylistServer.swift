@@ -1,10 +1,13 @@
 import Foundation
 import Network
 
-/// 把过滤后的播放列表通过 127.0.0.1 的 HTTP 暴露出来。
-/// AVPlayer 直接吃 file:// 的 m3u8 时，子资源（尤其是远端 AES key）经常拉不动，
-/// 表现为一直卡在 unknown；换成 http 提供，就和在线播放走同一套请求路径了。
-final class LocalPlaylistServer {
+/// 把播放列表和分片通过 127.0.0.1 的 HTTP 暴露出来。
+///
+/// 两种用途：
+/// 1. 过滤后的播放列表 —— AVPlayer 直接吃 file:// 的 m3u8 时，子资源（尤其是远端 AES key）
+///    经常拉不动，表现为一直卡在 unknown；换成 http 提供就和在线播放走同一套请求路径了。
+/// 2. 分片缓存 —— `/seg/<key>` 命中磁盘直接发文件（支持 Range），未命中才回源下载。
+final class LocalPlaylistServer: @unchecked Sendable {
     static let shared = LocalPlaylistServer()
 
     private let queue = DispatchQueue(label: "app.hls.localplaylist")
@@ -12,11 +15,18 @@ final class LocalPlaylistServer {
     private var bodies: [String: String] = [:]
     private var currentPort: UInt16 = 0
 
+    /// 本地服务根地址，形如 http://127.0.0.1:53211；没起来时返回 nil。
+    var baseURL: URL? {
+        ensureStarted()
+        guard currentPort != 0 else { return nil }
+        return URL(string: "http://127.0.0.1:\(currentPort)")
+    }
+
     /// 返回可播放的本地地址；端口没起来时返回 nil，调用方回退到文件地址。
     func url(forPlaylist body: String, id: String) -> URL? {
         ensureStarted()
         guard currentPort != 0 else { return nil }
-        let path = "/" + id + ".m3u8"
+        let path = "/pl/" + id + ".m3u8"
         queue.sync { bodies[path] = body }
         return URL(string: "http://127.0.0.1:\(currentPort)\(path)")
     }
@@ -59,31 +69,203 @@ final class LocalPlaylistServer {
         _ = ready.wait(timeout: .now() + 3)
     }
 
+    // MARK: - 请求处理
+
     private func handle(_ connection: NWConnection) {
         connection.start(queue: queue)
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, _ in
-            guard let self,
-                  let data,
-                  let text = String(data: data, encoding: .utf8),
-                  let requestLine = text.split(separator: "\r\n").first else {
+        // 头部可能分几次到（尤其带多条请求头时），攒到空行为止，最多 32KB。
+        readRequestHead(on: connection, buffer: Data())
+    }
+
+    private func readRequestHead(on connection: NWConnection, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            var buffer = buffer
+            if let data { buffer.append(data) }
+            let hasHeadEnd = buffer.range(of: Data("\r\n\r\n".utf8)) != nil
+            let hasBody = buffer.range(of: Data("\n\n".utf8)) != nil && !hasHeadEnd
+            if error != nil || (buffer.isEmpty && isComplete) || buffer.count > 32768 {
+                connection.cancel()
+                return
+            }
+            if !hasHeadEnd && !hasBody && !isComplete {
+                self.readRequestHead(on: connection, buffer: buffer)
+                return
+            }
+            guard let text = String(data: buffer, encoding: .utf8) else {
+                connection.cancel()
+                return
+            }
+            let lines = text.components(separatedBy: "\r\n")
+            guard let requestLine = lines.first else {
                 connection.cancel()
                 return
             }
             let parts = requestLine.split(separator: " ")
-            let path = parts.count > 1 ? String(parts[1]) : "/"
-            guard let body = self.bodies[path] else {
-                let notFound = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                connection.send(content: Data(notFound.utf8), completion: .contentProcessed { _ in connection.cancel() })
+            guard parts.count >= 2 else {
+                connection.cancel()
                 return
             }
-            let payload = Data(body.utf8)
-            var head = "HTTP/1.1 200 OK\r\n"
-            head += "Content-Type: application/vnd.apple.mpegurl\r\n"
-            head += "Content-Length: \(payload.count)\r\n"
+            let method = String(parts[0])
+            let rawPath = String(parts[1])
+            let path = rawPath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? rawPath
+            var rangeHeader: String?
+            for line in lines.dropFirst() {
+                if line.isEmpty { break }
+                if line.lowercased().hasPrefix("range:") {
+                    rangeHeader = line.split(separator: ":", maxSplits: 1)
+                        .last
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                }
+            }
+            self.route(method: method, path: path, rangeHeader: rangeHeader, connection: connection)
+        }
+    }
+
+    private func route(method: String, path: String, rangeHeader: String?, connection: NWConnection) {
+        if path.hasPrefix("/pl/") {
+            guard let body = bodies[path] else {
+                send404(connection)
+                return
+            }
+            send(
+                data: Data(body.utf8),
+                contentType: "application/vnd.apple.mpegurl",
+                method: method,
+                rangeHeader: nil,
+                connection: connection
+            )
+            return
+        }
+
+        let cache = HLSSegmentCache.shared
+        let key: String
+        let isKey: Bool
+        if path.hasPrefix("/seg/") {
+            key = String(path.dropFirst(5))
+            isKey = false
+        } else if path.hasPrefix("/key/") {
+            key = String(path.dropFirst(5))
+            isKey = true
+        } else {
+            send404(connection)
+            return
+        }
+        guard !key.isEmpty else {
+            send404(connection)
+            return
+        }
+
+        if let file = cache.cachedFile(for: key) {
+            sendFile(file, key: key, isKey: isKey, method: method, rangeHeader: rangeHeader, connection: connection)
+            return
+        }
+
+        // 未命中：回源下载。下载完成后再回到 server 队列上发响应。
+        cache.localFile(for: key) { [weak self] result in
+            guard let self else { return }
+            self.queue.async {
+                switch result {
+                case .success(let file):
+                    self.sendFile(file, key: key, isKey: isKey, method: method, rangeHeader: rangeHeader, connection: connection)
+                case .failure:
+                    self.send404(connection)
+                }
+            }
+        }
+    }
+
+    // MARK: - 响应
+
+    private func sendFile(
+        _ url: URL,
+        key: String,
+        isKey: Bool,
+        method: String,
+        rangeHeader: String?,
+        connection: NWConnection
+    ) {
+        guard let data = try? Data(contentsOf: url, options: .mappedIfSafe) else {
+            send404(connection)
+            return
+        }
+        let remoteExtension = HLSSegmentCache.shared.remote(for: key)?.pathExtension.lowercased() ?? ""
+        let contentType: String
+        if isKey {
+            contentType = "application/octet-stream"
+        } else {
+            switch remoteExtension {
+            case "ts": contentType = "video/mp2t"
+            case "m4s", "mp4": contentType = "video/mp4"
+            case "aac": contentType = "audio/aac"
+            case "m3u8": contentType = "application/vnd.apple.mpegurl"
+            default: contentType = "application/octet-stream"
+            }
+        }
+        send(data: data, contentType: contentType, method: method, rangeHeader: rangeHeader, connection: connection)
+    }
+
+    private func send(
+        data: Data,
+        contentType: String,
+        method: String,
+        rangeHeader: String?,
+        connection: NWConnection
+    ) {
+        let total = data.count
+        let headOnly = method.uppercased() == "HEAD"
+
+        if let rangeHeader, let range = parseRange(rangeHeader, total: total) {
+            let slice = data.subdata(in: range)
+            var head = "HTTP/1.1 206 Partial Content\r\n"
+            head += "Content-Type: \(contentType)\r\n"
+            head += "Accept-Ranges: bytes\r\n"
+            head += "Content-Range: bytes \(range.lowerBound)-\(range.upperBound - 1)/\(total)\r\n"
+            head += "Content-Length: \(slice.count)\r\n"
             head += "Connection: close\r\n\r\n"
             var response = Data(head.utf8)
-            response.append(payload)
-            connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+            if !headOnly { response.append(slice) }
+            sendRaw(response, connection: connection)
+            return
         }
+
+        var head = "HTTP/1.1 200 OK\r\n"
+        head += "Content-Type: \(contentType)\r\n"
+        head += "Accept-Ranges: bytes\r\n"
+        head += "Content-Length: \(total)\r\n"
+        head += "Connection: close\r\n\r\n"
+        var response = Data(head.utf8)
+        if !headOnly { response.append(data) }
+        sendRaw(response, connection: connection)
+    }
+
+    private func send404(_ connection: NWConnection) {
+        let body = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        sendRaw(Data(body.utf8), connection: connection)
+    }
+
+    private func sendRaw(_ data: Data, connection: NWConnection) {
+        connection.send(content: data, completion: .contentProcessed { _ in connection.cancel() })
+    }
+
+    /// 只处理单段 Range：`bytes=0-1023`、`bytes=1024-`、`bytes=-1024`。
+    private func parseRange(_ header: String, total: Int) -> Range<Int>? {
+        guard total > 0 else { return nil }
+        let value = header.lowercased().replacingOccurrences(of: "bytes=", with: "")
+        guard !value.contains(",") else { return nil }
+        let parts = value.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let startText = parts[0].trimmingCharacters(in: .whitespaces)
+        let endText = parts[1].trimmingCharacters(in: .whitespaces)
+        if startText.isEmpty {
+            // 末尾 N 字节
+            guard let length = Int(endText), length > 0 else { return nil }
+            let start = max(total - length, 0)
+            return start..<total
+        }
+        guard let start = Int(startText), start < total else { return nil }
+        let end = endText.isEmpty ? total : min((Int(endText) ?? total - 1) + 1, total)
+        guard end > start else { return nil }
+        return start..<end
     }
 }

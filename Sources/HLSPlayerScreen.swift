@@ -118,6 +118,12 @@ struct HLSPlayerScreen: View {
     @State private var vlcStatusMessage: String? = "正在连接视频源…"
     @State private var filteredPlaylistURL: URL?
     @State private var filteredPlaylistSourceURL: URL?
+    /// 缓存代理后的播放列表：分片地址已经换成本地服务，拖动回看直接从磁盘出。
+    @State private var cachedPlaylistURL: URL?
+    @State private var cachedPlaylistSourceURL: URL?
+    @State private var isPreparingStreamCache = false
+    /// 这个源代理失败过就不要再试，否则每次重进播放器都要白等一轮。
+    @State private var cacheFailedSourceURL: URL?
     @State private var adFilterFailedSourceURL: URL?
     @State private var adFilterTask: Task<Void, Never>?
     @State private var isPreparingFilteredPlaylist = false
@@ -135,6 +141,9 @@ struct HLSPlayerScreen: View {
     /// 长按加速：按住 2x，按住再右滑最多到 3x，松手回到用户设定的倍速。
     /// 只是瞬时速率，不写进 playbackRate，退出播放器也不会把设定改掉。
     @State private var isRateBoosting = false
+    /// 加速时顶部的小胶囊文案。单独一个状态，就是为了不走屏幕中央那个大 HUD，
+    /// 那个会挡住画面正中的字幕和内容。
+    @State private var rateBoostText: String?
     @State private var dragOffset: CGFloat = 0
     @State private var controlsVisible = true
     @State private var isLocked = false
@@ -247,6 +256,14 @@ struct HLSPlayerScreen: View {
                 }
                 .padding(18)
                 .background(.black.opacity(0.48), in: RoundedRectangle(cornerRadius: 14))
+            } else if isPreparingStreamCache {
+                VStack(spacing: 12) {
+                    ProgressView().tint(.white).scaleEffect(1.2)
+                    Text("正在准备播放缓存…")
+                        .font(.footnote).foregroundStyle(.white.opacity(0.85))
+                }
+                .padding(18)
+                .background(.black.opacity(0.48), in: RoundedRectangle(cornerRadius: 14))
             } else if usesVLC, let vlcStatusMessage, playerErrorMessage == nil {
                 VStack(spacing: 12) {
                     ProgressView().tint(.white).scaleEffect(1.2)
@@ -266,6 +283,27 @@ struct HLSPlayerScreen: View {
 
             if let hud = gestureHUD {
                 gestureHUDView(hud)
+            }
+
+            // 长按加速的提示：贴顶居中的小胶囊，只报当前倍速，不遮画面中央。
+            if let rateBoostText {
+                VStack {
+                    HStack(spacing: 6) {
+                        Image(systemName: "speedometer")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(rateBoostText)
+                            .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.black.opacity(0.55), in: Capsule())
+                    .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.5))
+                    Spacer()
+                }
+                .padding(.top, 10)
+                .allowsHitTesting(false)
+                .transition(.opacity)
             }
 
             if let playerErrorMessage {
@@ -421,11 +459,19 @@ struct HLSPlayerScreen: View {
         }
         .onChange(of: stripMarkedAds) { _ in
             adFilterFailedSourceURL = nil
+            // 开关变了，之前代理出来的列表可能带着（或去掉了）广告，必须重新代理。
+            cachedPlaylistURL = nil
+            cachedPlaylistSourceURL = nil
+            cacheFailedSourceURL = nil
             if activePlayback != nil { configureCurrentPlayback() }
         }
         .onChange(of: currentURL) { _ in
             // 换集/换源时如果手指还按着，加速状态必须收掉，否则新视频会以 2x 起播。
             endRateBoost()
+            cachedPlaylistURL = nil
+            cachedPlaylistSourceURL = nil
+            cacheFailedSourceURL = nil
+            isPreparingStreamCache = false
             playerErrorMessage = nil
             vlcStatusMessage = "正在连接视频源…"
             vlcIsPlaying = true
@@ -455,6 +501,8 @@ struct HLSPlayerScreen: View {
             timeControlObservation = nil
             hideControlsTask?.cancel()
             adFilterTask?.cancel()
+            isPreparingFilteredPlaylist = false
+            isPreparingStreamCache = false
             filteredPlaybackWatchdog?.cancel()
             filteredPlaybackWatchdog = nil
             savePlaybackProgress()
@@ -563,12 +611,7 @@ struct HLSPlayerScreen: View {
         hideControlsTask?.cancel()
         hudClearTask?.cancel()
         player.rate = 2.0
-        gestureHUD = PlayerGestureHUD(
-            symbol: "speedometer",
-            title: "2.0x 加速",
-            detail: "按住右滑可到 3.0x",
-            progress: 0
-        )
+        rateBoostText = "2.0x"
     }
 
     /// 右滑 140pt 从 2x 线性加到 3x，左滑不减到 2x 以下。
@@ -577,12 +620,7 @@ struct HLSPlayerScreen: View {
         let gain = min(max(translationX, 0) / 140, 1)
         let rate = 2.0 + Double(gain)
         player.rate = Float(rate)
-        gestureHUD = PlayerGestureHUD(
-            symbol: "speedometer",
-            title: String(format: "%.1fx 加速", rate),
-            detail: translationX > 0 ? "继续右滑到 3.0x · 松手恢复" : "按住右滑可到 3.0x",
-            progress: Double(gain)
-        )
+        rateBoostText = String(format: "%.1fx", rate)
     }
 
     private func endRateBoost() {
@@ -598,6 +636,7 @@ struct HLSPlayerScreen: View {
         }
         // 松手常被系统同时判成一次单击，0.4 秒内不让它去切控制层。
         lastDoubleTapDate = Date()
+        withAnimation(.easeOut(duration: 0.18)) { rateBoostText = nil }
         scheduleHUDClear()
     }
 
@@ -966,9 +1005,7 @@ struct HLSPlayerScreen: View {
         filteredPlaylistURL = nil
         filteredPlaylistSourceURL = nil
 
-        guard stripMarkedAds,
-              let activePlayback,
-              activePlayback.url.pathExtension.lowercased() == "m3u8" else {
+        guard stripMarkedAds, let activePlayback else {
             isPreparingFilteredPlaylist = false
             configureAVPlayer()
             return
@@ -978,6 +1015,18 @@ struct HLSPlayerScreen: View {
         isPreparingFilteredPlaylist = true
         adFilterTask = Task {
             do {
+                // 不能只看扩展名：有些站播放地址没有 .m3u8，但内容就是 HLS，
+                // 只按扩展名判断会出现「下载能去广告、播放去不掉」。
+                guard await HLSPlaybackAdFilter.looksLikeHLS(url: activePlayback.url, headers: headers) else {
+                    await MainActor.run {
+                        guard self.activePlayback?.url == activePlayback.url else { return }
+                        isPreparingFilteredPlaylist = false
+                        adFilterFailedSourceURL = activePlayback.url
+                        AppDiagnostics.shared.log("TVBOX", "不是 HLS 播放列表，跳过广告过滤")
+                        configureAVPlayer()
+                    }
+                    return
+                }
                 let result = try await HLSPlaybackAdFilter.prepare(url: activePlayback.url, headers: headers)
                 await MainActor.run {
                     guard self.activePlayback?.url == activePlayback.url else { return }
@@ -990,6 +1039,10 @@ struct HLSPlayerScreen: View {
                     } else {
                         AppDiagnostics.shared.log("TVBOX", "播放列表未检测到可安全过滤的广告分片")
                         isPreparingFilteredPlaylist = false
+                        // 记下来：这个源已经查过、没有可删的分片，别每次都重跑一遍拉取。
+                        adFilterFailedSourceURL = activePlayback.url
+                        cachedPlaylistURL = nil
+                        cachedPlaylistSourceURL = nil
                         configureAVPlayer()
                     }
                 }
@@ -1018,6 +1071,48 @@ struct HLSPlayerScreen: View {
     private func configureAVPlayer() {
         guard !usesVLC else { return }
         Self.activatePlaybackAudioSession()
+
+        // 先把播放列表换成缓存代理地址，再建 AVPlayerItem。
+        // 代理是异步的，这里只触发一次，完成后重新进本函数走正常建流路径。
+        let cacheSource: URL? = {
+            if let activePlayback { return activePlayback.url }
+            return ["m3u8", "m3u"].contains(currentURL.pathExtension.lowercased()) ? currentURL : nil
+        }()
+        // 广告过滤还没出结果时先不代理：否则会把带广告的原始列表写进缓存，
+        // 后面缓存命中就一直带广告，看着像「播放去广告失效」。
+        if isPreparingFilteredPlaylist { return }
+        if let cacheSource,
+           HLSSegmentCache.isEnabled,
+           cachedPlaylistSourceURL != cacheSource,
+           cacheFailedSourceURL != cacheSource,
+           !isPreparingStreamCache {
+            isPreparingStreamCache = true
+            // 已经过滤过广告就直接拿过滤后的列表做底，省一次重复拉取。
+            let base: URL
+            if filteredPlaylistSourceURL == cacheSource, let filteredPlaylistURL {
+                base = filteredPlaylistURL
+            } else {
+                base = cacheSource
+            }
+            Task {
+                let result = try? await HLSPlaylistProxy.proxy(url: base, headers: headers)
+                await MainActor.run {
+                    isPreparingStreamCache = false
+                    guard self.activePlayback?.url == cacheSource || (self.activePlayback == nil && self.currentURL == cacheSource) else { return }
+                    if let result {
+                        cachedPlaylistURL = result.url
+                        cachedPlaylistSourceURL = cacheSource
+                        AppDiagnostics.shared.log("CACHE", "播放列表已代理到本地缓存：\(result.segmentCount) 片")
+                    } else {
+                        cacheFailedSourceURL = cacheSource
+                        AppDiagnostics.shared.log("CACHE", "播放列表代理失败，回退直连")
+                    }
+                    configureAVPlayer()
+                }
+            }
+            return
+        }
+
         itemObservation = nil
         timeControlObservation = nil
         player?.pause()
@@ -1025,7 +1120,12 @@ struct HLSPlayerScreen: View {
         isBuffering = true
         playbackInfoText = nil
         let asset: AVURLAsset
-        if let activePlayback,
+        if HLSSegmentCache.isEnabled,
+           let cacheSource,
+           cachedPlaylistSourceURL == cacheSource,
+           let cachedPlaylistURL {
+            asset = AVURLAsset(url: cachedPlaylistURL, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        } else if let activePlayback,
            filteredPlaylistSourceURL == activePlayback.url,
            let filteredPlaylistURL {
             asset = AVURLAsset(url: filteredPlaylistURL, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
@@ -1037,12 +1137,17 @@ struct HLSPlayerScreen: View {
             asset = AVURLAsset(url: currentURL, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
         }
         let item = AVPlayerItem(asset: asset)
-        // 过滤后的播放列表是本地文件，某些源（AES-128 密钥在远端）AVPlayer 会一直停在
-        // unknown 不给 failed，这里兜底：12 秒还不 ready 就退回原始列表，绝不无限转圈。
+        // 默认算法在 2x 以上会把音频静音（所以按住 2x 有声音、滑到 3x 就哑）。
+        // spectral 支持 1/32~32 倍且变调不变音，全速率都能出声。
+        item.audioTimePitchAlgorithm = .spectral
+        // 过滤/代理后的播放列表由本地服务提供，某些源（AES-128 密钥在远端）AVPlayer 会一直停在
+        // unknown 不给 failed，这里兜底：看缓冲有没有进展，卡死就退回原始列表，绝不无限转圈。
         filteredPlaybackWatchdog?.cancel()
-        if let activePlayback,
-           filteredPlaylistSourceURL == activePlayback.url,
-           filteredPlaylistURL != nil {
+        let usingLocalPlaylist = activePlayback.map { playback in
+            (filteredPlaylistSourceURL == playback.url && filteredPlaylistURL != nil)
+                || (HLSSegmentCache.isEnabled && cachedPlaylistSourceURL == playback.url && cachedPlaylistURL != nil)
+        } ?? false
+        if let activePlayback, usingLocalPlaylist {
             filteredPlaybackWatchdog = Task { @MainActor in
                 // 这类站首片 2~3MB、key 单独一次请求，起播本来就慢。
                 // 固定超时两头不讨好：短了把能播的判死，长了让真失败的黑屏干等。
@@ -1050,11 +1155,15 @@ struct HLSPlayerScreen: View {
                 var lastLoaded = 0.0
                 var stagnantSeconds = 0
                 let deadline = Date().addingTimeInterval(25)
+                func stillLocal(_ playback: TVBoxPlayback) -> Bool {
+                    (filteredPlaylistSourceURL == playback.url && filteredPlaylistURL != nil)
+                        || (cachedPlaylistSourceURL == playback.url && cachedPlaylistURL != nil)
+                }
                 while Date() < deadline {
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     if Task.isCancelled { return }
                     let current = activePlayback.url
-                    guard filteredPlaylistSourceURL == current,
+                    guard stillLocal(activePlayback),
                           playerItemStatus != .readyToPlay else { return }
                     let loaded = player?.currentItem?.loadedTimeRanges.last?.timeRangeValue.end.seconds ?? 0
                     if loaded > lastLoaded + 0.01 {
@@ -1066,27 +1175,17 @@ struct HLSPlayerScreen: View {
                     // 缓冲已经涨到能起播还没 ready，说明不是卡在网络上，再多给几秒。
                     if stagnantSeconds >= 5, lastLoaded <= 0.01 {
                         let reason = player?.currentItem?.error?.localizedDescription ?? "无 error"
-                        AppDiagnostics.shared.log("TVBOX", "过滤后播放列表 5 秒无任何缓冲进展（status=\(playerItemStatus.rawValue)，error=\(reason)），回退原始列表")
-                        adFilterFailedSourceURL = current
-                        if let stale = filteredPlaylistURL { try? FileManager.default.removeItem(at: stale) }
-                        filteredPlaylistURL = nil
-                        filteredPlaylistSourceURL = nil
-                        playerErrorMessage = nil
-                        configureAVPlayer()
+                        AppDiagnostics.shared.log("TVBOX", "本地播放列表 5 秒无任何缓冲进展（status=\(playerItemStatus.rawValue)，error=\(reason)），回退直连")
+                        fallBackToDirectPlaylist(for: current)
                         return
                     }
                 }
                 let current = activePlayback.url
-                guard filteredPlaylistSourceURL == current,
+                guard stillLocal(activePlayback),
                       playerItemStatus != .readyToPlay else { return }
                 let reason = player?.currentItem?.error?.localizedDescription ?? "无 error"
-                AppDiagnostics.shared.log("TVBOX", "过滤后播放列表 25 秒未就绪（status=\(playerItemStatus.rawValue)，缓冲=\(String(format: "%.1f", lastLoaded)) 秒，error=\(reason)），回退原始列表")
-                adFilterFailedSourceURL = current
-                if let stale = filteredPlaylistURL { try? FileManager.default.removeItem(at: stale) }
-                filteredPlaylistURL = nil
-                filteredPlaylistSourceURL = nil
-                playerErrorMessage = nil
-                configureAVPlayer()
+                AppDiagnostics.shared.log("TVBOX", "本地播放列表 25 秒未就绪（status=\(playerItemStatus.rawValue)，缓冲=\(String(format: "%.1f", lastLoaded)) 秒，error=\(reason)），回退直连")
+                fallBackToDirectPlaylist(for: current)
             }
         }
         itemObservation = item.observe(\.status, options: [.initial, .new]) { observed, _ in
@@ -1101,17 +1200,19 @@ struct HLSPlayerScreen: View {
                     if duration.isFinite { lastKnownPlaybackDuration = duration }
                     playbackInfoText = Self.describeVideoTrack(of: observed)
                 }
-                if observed.status == .failed,
-                   let filteredPlaylistURL,
-                   let activePlayback,
-                   filteredPlaylistSourceURL == activePlayback.url {
-                    AppDiagnostics.shared.log("TVBOX", "过滤后播放列表无法播放，回退原始列表")
-                    adFilterFailedSourceURL = activePlayback.url
-                    try? FileManager.default.removeItem(at: filteredPlaylistURL)
-                    self.filteredPlaylistURL = nil
-                    filteredPlaylistSourceURL = nil
-                    playerErrorMessage = nil
-                    configureAVPlayer()
+                let localFailed: URL? = {
+                    guard observed.status == .failed, let activePlayback else { return nil }
+                    if filteredPlaylistSourceURL == activePlayback.url, filteredPlaylistURL != nil {
+                        return activePlayback.url
+                    }
+                    if cachedPlaylistSourceURL == activePlayback.url, cachedPlaylistURL != nil {
+                        return activePlayback.url
+                    }
+                    return nil
+                }()
+                if let localFailed {
+                    AppDiagnostics.shared.log("TVBOX", "本地播放列表无法播放，回退直连")
+                    fallBackToDirectPlaylist(for: localFailed)
                     return
                 } else if observed.status == .failed {
                     playerErrorMessage = observed.error?.localizedDescription ?? "视频资源加载失败，请检查链接、Cookie 或 Referer。"
@@ -1161,6 +1262,23 @@ struct HLSPlayerScreen: View {
                 }
             }
         }
+    }
+
+    /// 本地列表（广告过滤或缓存代理）起不来时退回直连原始地址。
+    /// 同时把这个源记进失败名单，避免回退后又立刻重新代理、来回打转。
+    @MainActor
+    private func fallBackToDirectPlaylist(for source: URL) {
+        adFilterFailedSourceURL = source
+        cacheFailedSourceURL = source
+        if let stale = filteredPlaylistURL, stale.isFileURL {
+            try? FileManager.default.removeItem(at: stale)
+        }
+        filteredPlaylistURL = nil
+        filteredPlaylistSourceURL = nil
+        cachedPlaylistURL = nil
+        cachedPlaylistSourceURL = nil
+        playerErrorMessage = nil
+        configureAVPlayer()
     }
 
     // MARK: - 播放控制

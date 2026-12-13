@@ -268,6 +268,9 @@ struct ContentView: View {
     /// 不用为每种类型各维护一个 AppStorage 键。
     @AppStorage("alistTargetDirectoryByCategory") private var alistTargetDirectoryByCategoryJSON = ""
     @AppStorage("alistChooseDirectoryOnUpload") private var alistChooseDirectoryOnUpload = false
+    @AppStorage("hlsStreamCacheEnabled") private var hlsStreamCacheEnabled = true
+    @AppStorage("hlsStreamCacheLimitMB") private var hlsStreamCacheLimitMB = 2048
+    @State private var streamCacheBytes: Int64 = 0
     @State private var showingAListDirectoryPicker = false
     @State private var returnToFilesAfterAListPicker = false
     @State private var alistDirectoryPath = "/"
@@ -2843,12 +2846,40 @@ struct ContentView: View {
         return "已配置 · \(host)"
     }
 
+    private var streamCacheSizeText: String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: streamCacheBytes)
+    }
+
     private var downloadSettingsPage: some View {
         List {
             Section("下载") {
                 LabeledContent("分片并发", value: "6 路")
                 LabeledContent("失败重试", value: "最多 3 次")
                 LabeledContent("输出位置", value: "App 文稿目录")
+            }
+            Section {
+                Toggle("启用播放缓存", isOn: $hlsStreamCacheEnabled)
+                if hlsStreamCacheEnabled {
+                    Picker("缓存上限", selection: $hlsStreamCacheLimitMB) {
+                        Text("512 MB").tag(512)
+                        Text("1 GB").tag(1024)
+                        Text("2 GB").tag(2048)
+                        Text("4 GB").tag(4096)
+                        Text("8 GB").tag(8192)
+                        Text("不限制").tag(0)
+                    }
+                    LabeledContent("已用", value: streamCacheSizeText)
+                    Button("清空播放缓存", role: .destructive) {
+                        HLSSegmentCache.shared.clear()
+                        streamCacheBytes = 0
+                    }
+                }
+            } header: {
+                Text("播放缓存")
+            } footer: {
+                Text("播放 m3u8 时把分片写进磁盘，拖动到看过的位置直接从本地出，不再等网络。缓存放在系统 Caches 目录，空间紧张时可能被系统清理。")
             }
             Section {
                 // 支持格式只在这一处展示：检查更新页原来也有一份，已删掉避免两处维护。
@@ -2858,6 +2889,10 @@ struct ContentView: View {
             } header: {
                 Text("支持情况")
             }
+        }
+        .task {
+            let bytes = await Task.detached(priority: .utility) { HLSSegmentCache.shared.totalBytes() }.value
+            streamCacheBytes = bytes
         }
         .navigationTitle("下载与转封装")
         .navigationBarTitleDisplayMode(.inline)
