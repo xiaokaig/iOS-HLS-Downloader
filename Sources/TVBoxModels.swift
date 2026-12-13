@@ -71,6 +71,9 @@ struct TVBoxPlayback: Identifiable, Hashable, Codable {
     let playSources: [TVBoxPlaySource]
     let selectedSourceID: String
     let selectedEpisodeID: String
+    /// 来自哪个影视源（站点），播放历史按它隔离；老记录没有这个字段。
+    var siteName: String? = nil
+    var siteID: String? = nil
 
     var id: String { url.absoluteString }
 }

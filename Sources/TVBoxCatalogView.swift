@@ -690,7 +690,9 @@ struct TVBoxVideoDetailView: View {
                     url: resolved,
                     playSources: detail.playSources,
                     selectedSourceID: source.id,
-                    selectedEpisodeID: episode.id
+                    selectedEpisodeID: episode.id,
+                    siteName: site.name,
+                    siteID: site.id
                 ))
                 isStartingPlayback = false
             }

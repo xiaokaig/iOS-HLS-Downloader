@@ -24,7 +24,7 @@ enum BackupManager {
         "reader.comic.catalog", "reader.comic.recent", "reader.fontSize", "reader.lastBookID",
         "reader.tab", "reader.theme",
         "tvboxAggregateSearch", "tvboxCurrentSourceAddress", "tvboxHideEmptyCategories",
-        "tvboxSourceHistory", "tvboxPlaybackHistory",
+        "tvboxSourceHistory", "tvboxPlaybackHistory", "tvboxPinnedSiteAPIs", "playerAutoNextEpisode",
         "updateManifestURLOverride", "uploadedFileURLs.v1",
         "videoSniffBlacklistedHosts", "videoSniffingEnabled"
     ]

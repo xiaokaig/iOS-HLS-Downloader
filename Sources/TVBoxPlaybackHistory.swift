@@ -59,6 +59,23 @@ struct TVBoxPlaybackHistoryView: View {
     let onPlay: (TVBoxPlayback, Double) -> Void
     @ObservedObject private var history = TVBoxPlaybackHistory.shared
     @State private var confirmingClear = false
+    @State private var selectedSite: String?
+
+    private static let otherSite = "未标注来源"
+
+    private var siteNames: [String] {
+        var seen: [String] = []
+        for entry in history.entries {
+            let name = entry.playback.siteName ?? Self.otherSite
+            if !seen.contains(name) { seen.append(name) }
+        }
+        return seen
+    }
+
+    private var filteredEntries: [TVBoxPlaybackHistoryEntry] {
+        guard let selectedSite else { return history.entries }
+        return history.entries.filter { ($0.playback.siteName ?? Self.otherSite) == selectedSite }
+    }
 
     var body: some View {
         List {
@@ -71,7 +88,20 @@ struct TVBoxPlaybackHistoryView: View {
                 }
                 .frame(maxWidth: .infinity).padding(.vertical, 36)
             } else {
-                ForEach(history.entries) { entry in
+                if siteNames.count > 1 {
+                    Section {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                siteChip(nil, label: "全部")
+                                ForEach(siteNames, id: \.self) { name in
+                                    siteChip(name, label: name)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+                ForEach(filteredEntries) { entry in
                     Button {
                         onPlay(entry.playback, entry.position)
                     } label: {
@@ -79,7 +109,7 @@ struct TVBoxPlaybackHistoryView: View {
                             Text(entry.playback.videoTitle)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
-                            Text("\(entry.playback.sourceName) · \(entry.playback.episodeName)")
+                            Text("\(entry.playback.siteName ?? Self.otherSite) · \(entry.playback.sourceName) · \(entry.playback.episodeName)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             if entry.duration > 0 {
@@ -122,6 +152,24 @@ struct TVBoxPlaybackHistoryView: View {
         } message: {
             Text("只删除播放记录，不会删除已下载的视频。")
         }
+    }
+
+    private func siteChip(_ value: String?, label: String) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) { selectedSite = value }
+        } label: {
+            Text(label)
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    selectedSite == value ? Color.accentColor.opacity(0.22) : Color.secondary.opacity(0.12),
+                    in: Capsule()
+                )
+                .foregroundStyle(selectedSite == value ? Color.accentColor : Color.primary)
+        }
+        .buttonStyle(.plain)
     }
 
     private static func time(_ value: Double) -> String {

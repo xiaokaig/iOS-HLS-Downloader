@@ -14,6 +14,8 @@ struct TVBoxSourceView: View {
     @AppStorage("tvboxSourceHistory") private var sourceHistoryJSON = "[]"
     @AppStorage("tvboxCurrentSourceAddress") private var sourceAddress = ""
     @AppStorage("tvboxParsedSourceCache") private var parsedSourceCacheJSON = ""
+    /// 置顶站点的 api 地址，按置顶顺序存。
+    @AppStorage("tvboxPinnedSiteAPIs") private var pinnedSitesJSON = "[]"
     @State private var activePlayback: TVBoxPlayback?
     @State private var activeResumePosition = 0.0
     @State private var parsedSource: TVBoxParsedSource?
@@ -234,6 +236,11 @@ struct TVBoxSourceView: View {
                                     .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
                             }
                             .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(pinnedSiteAPIs.contains(site.api) ? "取消置顶" : "置顶这个源") {
+                                    togglePin(site)
+                                }
+                            }
                         }
                         if !unsupportedSites.isEmpty {
                             HStack(spacing: 6) {
@@ -299,8 +306,36 @@ struct TVBoxSourceView: View {
         }
     }
 
+    private var pinnedSiteAPIs: [String] {
+        (try? JSONDecoder().decode([String].self, from: Data(pinnedSitesJSON.utf8))) ?? []
+    }
+
+    private func togglePin(_ site: TVBoxSite) {
+        var list = pinnedSiteAPIs
+        if let index = list.firstIndex(of: site.api) {
+            list.remove(at: index)
+        } else {
+            list.insert(site.api, at: 0)
+        }
+        if let data = try? JSONEncoder().encode(list),
+           let text = String(data: data, encoding: .utf8) {
+            pinnedSitesJSON = text
+        }
+    }
+
     private var supportedSites: [TVBoxSite] {
-        (parsedSource?.sites ?? []).filter(isSupportedSite)
+        let supported = (parsedSource?.sites ?? []).filter(isSupportedSite)
+        let pinned = pinnedSiteAPIs
+        guard !pinned.isEmpty else { return supported }
+        let rank = Dictionary(uniqueKeysWithValues: pinned.enumerated().map { ($1, $0) })
+        // 置顶的按置顶顺序在前，其余保持源里的原始顺序（1_000_000 + 原下标，避免不稳定排序打乱）。
+        return supported.enumerated()
+            .sorted { lhs, rhs in
+                let left = rank[lhs.element.api] ?? (1_000_000 + lhs.offset)
+                let right = rank[rhs.element.api] ?? (1_000_000 + rhs.offset)
+                return left < right
+            }
+            .map(\.element)
     }
 
     private var unsupportedSites: [TVBoxSite] {
@@ -326,6 +361,11 @@ struct TVBoxSourceView: View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Text(site.name).font(.subheadline.weight(.semibold))
+                if pinnedSiteAPIs.contains(site.api) {
+                    Image(systemName: "pin.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
                 Spacer()
                 Text(site.typeName)
                     .font(.caption2.weight(.medium))

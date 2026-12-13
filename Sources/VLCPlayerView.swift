@@ -9,7 +9,8 @@ struct VLCPlayerView: UIViewRepresentable {
     @Binding var seekRequest: Double?
     var onStatusChange: (String?) -> Void = { _ in }
     var onProgressChange: (Double, Double) -> Void = { _, _ in }
-    func makeCoordinator() -> Coordinator { Coordinator(url: url, headers: headers, onStatusChange: onStatusChange, onProgressChange: onProgressChange) }
+    var onEnded: () -> Void = {}
+    func makeCoordinator() -> Coordinator { Coordinator(url: url, headers: headers, onStatusChange: onStatusChange, onProgressChange: onProgressChange, onEnded: onEnded) }
     func makeUIView(context: Context) -> UIView {
         let view = UIView()
         let audioSession = AVAudioSession.sharedInstance()
@@ -55,15 +56,17 @@ struct VLCPlayerView: UIViewRepresentable {
         var headers: [String: String]
         let onStatusChange: (String?) -> Void
         let onProgressChange: (Double, Double) -> Void
+        let onEnded: () -> Void
         fileprivate var lastReportedSecond = -10.0
         fileprivate var didReportPlaybackStart = false
         fileprivate var lastCommandedPlaying: Bool?
         fileprivate var lastSeekRequest: Double?
-        init(url: URL, headers: [String: String], onStatusChange: @escaping (String?) -> Void, onProgressChange: @escaping (Double, Double) -> Void) {
+        init(url: URL, headers: [String: String], onStatusChange: @escaping (String?) -> Void, onProgressChange: @escaping (Double, Double) -> Void, onEnded: @escaping () -> Void) {
             self.url = url
             self.headers = headers
             self.onStatusChange = onStatusChange
             self.onProgressChange = onProgressChange
+            self.onEnded = onEnded
         }
         func mediaPlayerStateChanged(_ notification: Notification!) {
             let currentState = player.state
@@ -76,7 +79,10 @@ struct VLCPlayerView: UIViewRepresentable {
             case .ended: message = nil
             default: message = "正在加载视频源…"
             }
-            DispatchQueue.main.async { self.onStatusChange(message) }
+            DispatchQueue.main.async {
+                self.onStatusChange(message)
+                if currentState == .ended { self.onEnded() }
+            }
         }
         func mediaPlayerTimeChanged(_ notification: Notification!) {
             let position = Double(player.time.intValue) / 1000
