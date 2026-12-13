@@ -17,6 +17,8 @@ struct PlayerControlBar: View {
     let canPrev: Bool
     let canNext: Bool
     let hasEpisodes: Bool
+    /// 已缓冲/已缓存的时间段，进度条上画成浅色底条（VLC 路径传空）。
+    var bufferedRanges: [ClosedRange<Double>] = []
 
     let onTogglePlay: () -> Void
     let onPrev: () -> Void
@@ -138,6 +140,22 @@ struct PlayerControlBar: View {
                 Capsule()
                     .fill(.white.opacity(0.30))
                     .frame(height: trackHeight)
+                // 已缓冲段：像别的播放器那样，能拖到哪儿一眼可见。
+                ForEach(Array(bufferedRanges.enumerated()), id: \.offset) { _, range in
+                    if safeDuration > 0 {
+                        let start = min(max(range.lowerBound, 0), safeDuration)
+                        let end = min(max(range.upperBound, 0), safeDuration)
+                        if end > start {
+                            Capsule()
+                                .fill(.white.opacity(0.45))
+                                .frame(
+                                    width: max(2, width * CGFloat((end - start) / safeDuration)),
+                                    height: trackHeight
+                                )
+                                .offset(x: width * CGFloat(start / safeDuration))
+                        }
+                    }
+                }
                 Capsule()
                     .fill(.white)
                     .frame(width: max(trackHeight, width * progress), height: trackHeight)

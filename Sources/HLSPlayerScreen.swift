@@ -135,6 +135,8 @@ struct HLSPlayerScreen: View {
     @State private var resumeAppliedURL = ""
     @State private var resumePositionState = 0.0
     @State private var lastKnownPlaybackPosition = 0.0
+    /// 进度条上的浅色缓冲段，来自 AVPlayerItem.loadedTimeRanges（配合分片缓存，拖过的位置会连成片）。
+    @State private var bufferedRanges: [ClosedRange<Double>] = []
     @State private var lastKnownPlaybackDuration = 0.0
     @State private var lastPersistedPlaybackPosition = 0.0
     @State private var playbackRate = 1.0
@@ -331,6 +333,7 @@ struct HLSPlayerScreen: View {
                         canPrev: canPlayPrev,
                         canNext: canPlayNext,
                         hasEpisodes: activePlayback != nil,
+                        bufferedRanges: usesVLC ? [] : bufferedRanges,
                         onTogglePlay: togglePlayback,
                         onPrev: { playRelativeEpisode(-1) },
                         onNext: { playRelativeEpisode(1) },
@@ -1144,6 +1147,7 @@ struct HLSPlayerScreen: View {
             asset = AVURLAsset(url: currentURL, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
         }
         let item = AVPlayerItem(asset: asset)
+        bufferedRanges = []
         // 默认算法在 2x 以上会把音频静音（所以按住 2x 有声音、滑到 3x 就哑）。
         // spectral 支持 1/32~32 倍且变调不变音，全速率都能出声。
         item.audioTimePitchAlgorithm = .spectral
@@ -1258,6 +1262,7 @@ struct HLSPlayerScreen: View {
                 forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
                 queue: .main
             ) { time in
+                refreshBufferedRanges()
                 guard let activePlayback,
                       time.seconds.isFinite, time.seconds >= 0 else { return }
                 let duration = player.currentItem?.duration.seconds ?? 0
@@ -1269,6 +1274,21 @@ struct HLSPlayerScreen: View {
                 }
             }
         }
+    }
+
+    private func refreshBufferedRanges() {
+        guard let item = player?.currentItem else {
+            if !bufferedRanges.isEmpty { bufferedRanges = [] }
+            return
+        }
+        let ranges: [ClosedRange<Double>] = item.loadedTimeRanges.compactMap { value in
+            let range = value.timeRangeValue
+            let start = range.start.seconds
+            let length = range.duration.seconds
+            guard start.isFinite, length.isFinite, length > 0 else { return nil }
+            return start...(start + length)
+        }
+        if ranges != bufferedRanges { bufferedRanges = ranges }
     }
 
     /// 本地列表（广告过滤或缓存代理）起不来时退回直连原始地址。
