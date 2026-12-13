@@ -1151,6 +1151,8 @@ struct HLSPlayerScreen: View {
         // 默认算法在 2x 以上会把音频静音（所以按住 2x 有声音、滑到 3x 就哑）。
         // spectral 支持 1/32~32 倍且变调不变音，全速率都能出声。
         item.audioTimePitchAlgorithm = .spectral
+        // 倍速时消耗速度是 1x 的 2~3 倍，让 AVPlayer 提前多要几片，别刚播两秒就等网。
+        item.preferredForwardBufferDuration = 8
         // 过滤/代理后的播放列表由本地服务提供，某些源（AES-128 密钥在远端）AVPlayer 会一直停在
         // unknown 不给 failed，这里兜底：看缓冲有没有进展，卡死就退回原始列表，绝不无限转圈。
         filteredPlaybackWatchdog?.cancel()

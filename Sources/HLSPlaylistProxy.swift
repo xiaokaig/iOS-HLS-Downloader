@@ -44,6 +44,7 @@ enum HLSPlaylistProxy {
 
         let rewritten = rewrite(text: lines, baseURL: playlistURL, serverBase: serverBase, headers: headers)
         guard rewritten.segmentCount > 0 else { return nil }
+        HLSSegmentCache.shared.registerSequence(rewritten.keys)
         guard let localURL = LocalPlaylistServer.shared.url(
             forPlaylist: rewritten.body,
             id: "cache-" + String(HLSSegmentCache.key(for: url).prefix(16))
@@ -76,7 +77,7 @@ enum HLSPlaylistProxy {
         baseURL: URL,
         serverBase: URL,
         headers: [String: String]
-    ) -> (body: String, segmentCount: Int) {
+    ) -> (body: String, segmentCount: Int, keys: [String]) {
         let lines = text
             .replacingOccurrences(of: "\u{FEFF}", with: "")
             .components(separatedBy: .newlines)
@@ -84,7 +85,7 @@ enum HLSPlaylistProxy {
             .filter { !$0.isEmpty }
 
         var output: [String] = []
-        var segmentCount = 0
+        var keys: [String] = []
 
         for line in lines {
             if line.hasPrefix("#") {
@@ -105,10 +106,10 @@ enum HLSPlaylistProxy {
             }
             let key = HLSSegmentCache.shared.register(remote: absolute, headers: headers)
             output.append(serverBase.appendingPathComponent("seg").appendingPathComponent(key).absoluteString)
-            segmentCount += 1
+            keys.append(key)
         }
 
-        return (output.joined(separator: "\n") + "\n", segmentCount)
+        return (output.joined(separator: "\n") + "\n", keys.count, keys)
     }
 
     /// 只替换标签里的 `URI="..."`，其余属性原样保留。

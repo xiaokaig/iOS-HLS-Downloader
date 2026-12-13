@@ -158,6 +158,7 @@ final class LocalPlaylistServer: @unchecked Sendable {
 
         if let file = cache.cachedFile(for: key) {
             sendFile(file, key: key, isKey: isKey, method: method, rangeHeader: rangeHeader, connection: connection)
+            if !isKey { cache.prefetch(after: key) }
             return
         }
 
@@ -168,6 +169,7 @@ final class LocalPlaylistServer: @unchecked Sendable {
                 switch result {
                 case .success(let file):
                     self.sendFile(file, key: key, isKey: isKey, method: method, rangeHeader: rangeHeader, connection: connection)
+                    if !isKey { cache.prefetch(after: key) }
                 case .failure:
                     self.send404(connection)
                 }

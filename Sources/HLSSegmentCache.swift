@@ -14,13 +14,15 @@ final class HLSSegmentCache: @unchecked Sendable {
     private var remotes: [String: (url: URL, headers: [String: String])] = [:]
     /// 同一个分片被并发请求时只下一条，其余等这条的结果。
     private var inFlight: [String: [(Result<URL, Error>) -> Void]] = [:]
+    /// 播放列表里的顺序，key -> 它后面的若干个 key。倍速时用来提前拉。
+    private var following: [String: [String]] = [:]
 
     private let io = DispatchQueue(label: "app.hls.segcache.io", qos: .utility)
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 120
-        config.httpMaximumConnectionsPerHost = 6
+        config.httpMaximumConnectionsPerHost = 10
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         return URLSession(configuration: config)
     }()
@@ -67,6 +69,27 @@ final class HLSSegmentCache: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return remotes[key]?.headers ?? [:]
+    }
+
+    /// 代理播放列表时登记分片顺序，供 prefetch(after:) 顺着往下拉。
+    func registerSequence(_ keys: [String]) {
+        guard keys.count > 1 else { return }
+        lock.lock()
+        for (index, key) in keys.enumerated() where index + 1 < keys.count {
+            following[key] = Array(keys[(index + 1)...].prefix(6))
+        }
+        lock.unlock()
+    }
+
+    /// 倍速播放时 AVPlayer 要片的速度超过单条下载，提前把后几片拉下来才不卡缓冲。
+    func prefetch(after key: String, count: Int = 3) {
+        lock.lock()
+        let next = Array((following[key] ?? []).prefix(max(1, count)))
+        lock.unlock()
+        for nextKey in next {
+            if cachedFile(for: nextKey) != nil { continue }
+            localFile(for: nextKey) { _ in }
+        }
     }
 
     func cachedFile(for key: String) -> URL? {
