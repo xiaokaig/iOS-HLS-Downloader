@@ -117,7 +117,7 @@ final class HLSSegmentCache: @unchecked Sendable {
     }
 
     /// 倍速播放时 AVPlayer 要片的速度超过单条下载，提前把后几片拉下来才不卡缓冲。
-    func prefetch(after key: String, count: Int = 6) {
+    func prefetch(after key: String, count: Int = 10) {
         lock.lock()
         let next = Array((following[key] ?? []).prefix(max(1, count)))
         lock.unlock()

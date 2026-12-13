@@ -11,15 +11,25 @@ final class LocalPlaylistServer: @unchecked Sendable {
     static let shared = LocalPlaylistServer()
 
     private let queue = DispatchQueue(label: "app.hls.localplaylist")
+    /// 分片响应放在并发队列上做：串行队列里读几 MB 文件 + 拼包，
+    /// 3 倍速时 AVPlayer 连着要几片，会互相排队，表现就是「有缓存也卡缓冲」。
+    private let ioQueue = DispatchQueue(label: "app.hls.localplaylist.io", qos: .userInitiated, attributes: .concurrent)
     private var listener: NWListener?
     private var bodies: [String: String] = [:]
     private var currentPort: UInt16 = 0
 
     /// 本地服务根地址，形如 http://127.0.0.1:53211；没起来时返回 nil。
     var baseURL: URL? {
-        ensureStarted()
-        guard currentPort != 0 else { return nil }
-        return URL(string: "http://127.0.0.1:\(currentPort)")
+        // 监听器就绪是异步的：冷启动那几百毫秒里直接返回 nil，
+        // 会让这条链接整个会话都放弃缓存。这里等一小会儿再判失败。
+        for _ in 0..<4 {
+            ensureStarted()
+            if currentPort != 0 {
+                return URL(string: "http://127.0.0.1:\(currentPort)")
+            }
+            Thread.sleep(forTimeInterval: 0.35)
+        }
+        return nil
     }
 
     /// 返回可播放的本地地址；端口没起来时返回 nil，调用方回退到文件地址。
@@ -50,6 +60,9 @@ final class LocalPlaylistServer: @unchecked Sendable {
                         ready.signal()
                     case .failed, .cancelled:
                         self.currentPort = 0
+                        // 置空才能让下一次调用重新起监听；否则一旦首启失败，
+                        // 整个会话里所有分片代理都会直接返回 nil。
+                        self.listener = nil
                         ready.signal()
                     default:
                         break
@@ -137,7 +150,13 @@ final class LocalPlaylistServer: @unchecked Sendable {
             )
             return
         }
+        // 分片单独走并发队列，别和列表请求、别的分片挤在一条串行队列上。
+        ioQueue.async { [weak self] in
+            self?.routeSegment(method: method, path: path, rangeHeader: rangeHeader, connection: connection)
+        }
+    }
 
+    private func routeSegment(method: String, path: String, rangeHeader: String?, connection: NWConnection) {
         let cache = HLSSegmentCache.shared
         let key: String
         let isKey: Bool
@@ -165,14 +184,12 @@ final class LocalPlaylistServer: @unchecked Sendable {
         // 未命中：回源下载。下载完成后再回到 server 队列上发响应。
         cache.localFile(for: key) { [weak self] result in
             guard let self else { return }
-            self.queue.async {
-                switch result {
-                case .success(let file):
-                    self.sendFile(file, key: key, isKey: isKey, method: method, rangeHeader: rangeHeader, connection: connection)
-                    if !isKey { cache.prefetch(after: key) }
-                case .failure:
-                    self.send404(connection)
-                }
+            switch result {
+            case .success(let file):
+                self.sendFile(file, key: key, isKey: isKey, method: method, rangeHeader: rangeHeader, connection: connection)
+                if !isKey { cache.prefetch(after: key) }
+            case .failure:
+                self.send404(connection)
             }
         }
     }
