@@ -142,7 +142,7 @@ struct HLSPlayerScreen: View {
     @State private var lastKnownPlaybackDuration = 0.0
     @State private var lastPersistedPlaybackPosition = 0.0
     @State private var playbackRate = 1.0
-    /// 长按加速：按住 2x，按住再右滑最多到 3x，松手回到用户设定的倍速。
+    /// 长按加速：按住固定 2x，松手回到用户设定的倍速。
     /// 只是瞬时速率，不写进 playbackRate，退出播放器也不会把设定改掉。
     @State private var isRateBoosting = false
     /// 加速时顶部的小胶囊文案。单独一个状态，就是为了不走屏幕中央那个大 HUD，
@@ -241,16 +241,12 @@ struct HLSPlayerScreen: View {
                     .onChanged { value in handlePlayerDrag(value) }
                     .onEnded { value in finishPlayerDrag(value) }
             )
-            // 长按加速：按住 0.3 秒进 2x，继续右滑线性加到 3x，松手恢复。
-            // 起手阶段（还没按住）什么都不做，避免和单击、双击、横滑抢。
+            // 长按加速：按住 0.3 秒固定 2x，松手恢复。
+            // 3x 在真机上会规律性卡缓冲（分片吞吐跟不上，右滑加到 3x 没意义），
+            // 所以这里只做一档，按住多久都是 2x。
             .simultaneousGesture(
                 LongPressGesture(minimumDuration: 0.3)
-                    .sequenced(before: DragGesture(minimumDistance: 0))
-                    .onChanged { value in
-                        guard case .second(true, let drag) = value else { return }
-                        beginRateBoostIfNeeded()
-                        updateRateBoost(translationX: drag?.translation.width ?? 0)
-                    }
+                    .onChanged { _ in beginRateBoostIfNeeded() }
                     .onEnded { _ in endRateBoost() }
             )
 
@@ -621,15 +617,6 @@ struct HLSPlayerScreen: View {
         hudClearTask?.cancel()
         player.rate = 2.0
         rateBoostText = "2.0x"
-    }
-
-    /// 右滑 140pt 从 2x 线性加到 3x，左滑不减到 2x 以下。
-    private func updateRateBoost(translationX: CGFloat) {
-        guard isRateBoosting, let player else { return }
-        let gain = min(max(translationX, 0) / 140, 1)
-        let rate = 2.0 + Double(gain)
-        player.rate = Float(rate)
-        rateBoostText = String(format: "%.1fx", rate)
     }
 
     private func endRateBoost() {
