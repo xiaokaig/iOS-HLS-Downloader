@@ -508,6 +508,21 @@ struct TVBoxVideoDetailView: View {
     @State private var isStartingPlayback = false
     @State private var errorMessage: String?
     @State private var loadTask: Task<Void, Never>?
+    @ObservedObject private var playbackHistory = TVBoxPlaybackHistory.shared
+
+    /// 这条线路里上次看到的那一集。按分片地址精确匹配，换剧换线路都不会串。
+    private func watchedEntry(for source: TVBoxPlaySource) -> TVBoxPlaybackHistoryEntry? {
+        let urls = Set(source.episodes.map(\.url))
+        return playbackHistory.entries.first { urls.contains($0.playback.url.absoluteString) }
+    }
+
+    private static func clockText(_ seconds: Double) -> String {
+        guard seconds.isFinite, seconds > 0 else { return "" }
+        let total = Int(seconds.rounded())
+        let minutes = total / 60
+        let rest = total % 60
+        return minutes > 0 ? "\(minutes):\(String(format: "%02d", rest))" : "\(rest) 秒"
+    }
 
     var body: some View {
         List {
@@ -567,17 +582,36 @@ struct TVBoxVideoDetailView: View {
                     Section(source.name) {
                         // 一集一行在长剧上要往下拖几十屏，改成自适应网格，一行放四五个。
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8)], spacing: 8) {
+                            let watched = watchedEntry(for: source)
                             ForEach(source.episodes) { episode in
+                                let isWatched = watched?.playback.url.absoluteString == episode.url
                                 Button {
                                     play(episode: episode, source: source, detail: detail)
                                 } label: {
-                                    Text(episode.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.75)
-                                        .foregroundStyle(.primary)
-                                        .frame(maxWidth: .infinity, minHeight: 38)
-                                        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+                                    VStack(spacing: 2) {
+                                        Text(episode.name)
+                                            .font(.subheadline.weight(isWatched ? .semibold : .medium))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                            .foregroundStyle(isWatched ? Color.green : Color.primary)
+                                        if let watched, isWatched {
+                                            Text("上次看到 \(Self.clockText(watched.position))")
+                                                .font(.system(size: 9))
+                                                .lineLimit(1)
+                                                .foregroundStyle(Color.green.opacity(0.9))
+                                        }
+                                    }
+                                    .frame(maxWidth: .infinity, minHeight: 38)
+                                    .background(
+                                        isWatched ? Color.green.opacity(0.18) : Color(uiColor: .secondarySystemBackground),
+                                        in: RoundedRectangle(cornerRadius: 10)
+                                    )
+                                    .overlay {
+                                        if isWatched {
+                                            RoundedRectangle(cornerRadius: 10)
+                                                .strokeBorder(Color.green.opacity(0.9), lineWidth: 2)
+                                        }
+                                    }
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(isStartingPlayback)
