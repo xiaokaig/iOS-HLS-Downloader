@@ -940,23 +940,33 @@ struct HLSPlayerScreen: View {
         guard let nextURL = URL(string: episode.url),
               ["http", "https"].contains(nextURL.scheme?.lowercased() ?? ""),
               let playback = activePlayback else { return }
+        savingProgressBeforeSwitch()
+        Task {
+            // 分享页要先解析成 m3u8，否则切过去就是一屏 403。
+            let resolved = await TVBoxPlaybackResolver.resolvePlayableURL(nextURL) ?? nextURL
+            await MainActor.run {
+                activePlayback = TVBoxPlayback(
+                    videoTitle: playback.videoTitle,
+                    sourceName: source.name,
+                    episodeName: episode.name,
+                    url: resolved,
+                    playSources: playback.playSources,
+                    selectedSourceID: source.id,
+                    selectedEpisodeID: episode.id
+                )
+                showingEpisodePicker = false
+                scheduleControlsHide()
+            }
+        }
+    }
+
+    private func savingProgressBeforeSwitch() {
         savePlaybackProgress()
         resumeAppliedURL = ""
         resumePositionState = 0
         lastKnownPlaybackPosition = 0
         lastKnownPlaybackDuration = 0
         lastPersistedPlaybackPosition = 0
-        activePlayback = TVBoxPlayback(
-            videoTitle: playback.videoTitle,
-            sourceName: source.name,
-            episodeName: episode.name,
-            url: nextURL,
-            playSources: playback.playSources,
-            selectedSourceID: source.id,
-            selectedEpisodeID: episode.id
-        )
-        showingEpisodePicker = false
-        scheduleControlsHide()
     }
 
     private func downloadCurrent() {

@@ -510,10 +510,10 @@ struct TVBoxVideoDetailView: View {
     @State private var loadTask: Task<Void, Never>?
     @ObservedObject private var playbackHistory = TVBoxPlaybackHistory.shared
 
-    /// 这条线路里上次看到的那一集。按分片地址精确匹配，换剧换线路都不会串。
+    /// 上次看的集：按 episode id 匹配，分享页被解析成 m3u8 后地址会变，用 id 才稳。
     private func watchedEntry(for source: TVBoxPlaySource) -> TVBoxPlaybackHistoryEntry? {
-        let urls = Set(source.episodes.map(\.url))
-        return playbackHistory.entries.first { urls.contains($0.playback.url.absoluteString) }
+        let ids = Set(source.episodes.map(\.id))
+        return playbackHistory.entries.first { ids.contains($0.playback.selectedEpisodeID) }
     }
 
     private static func clockText(_ seconds: Double) -> String {
@@ -584,7 +584,7 @@ struct TVBoxVideoDetailView: View {
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8)], spacing: 8) {
                             let watched = watchedEntry(for: source)
                             ForEach(source.episodes) { episode in
-                                let isWatched = watched?.playback.url.absoluteString == episode.url
+                                let isWatched = watched?.playback.selectedEpisodeID == episode.id
                                 Button {
                                     play(episode: episode, source: source, detail: detail)
                                 } label: {
@@ -678,16 +678,23 @@ struct TVBoxVideoDetailView: View {
         }
         isStartingPlayback = true
         errorMessage = nil
-        onPlay(TVBoxPlayback(
-            videoTitle: video.name,
-            sourceName: source.name,
-            episodeName: episode.name,
-            url: url,
-            playSources: detail.playSources,
-            selectedSourceID: source.id,
-            selectedEpisodeID: episode.id
-        ))
-        isStartingPlayback = false
+        Task {
+            // 有些站给的是分享页（HTML）而不是 m3u8，直接播会 403。
+            // 先解析出真实播放地址，解析不出来就按原地址试一次。
+            let resolved = await TVBoxPlaybackResolver.resolvePlayableURL(url) ?? url
+            await MainActor.run {
+                onPlay(TVBoxPlayback(
+                    videoTitle: video.name,
+                    sourceName: source.name,
+                    episodeName: episode.name,
+                    url: resolved,
+                    playSources: detail.playSources,
+                    selectedSourceID: source.id,
+                    selectedEpisodeID: episode.id
+                ))
+                isStartingPlayback = false
+            }
+        }
     }
 
     @MainActor
@@ -705,7 +712,9 @@ struct TVBoxVideoDetailView: View {
                 detail = result
                 // Prewarm only the first episode on each route; avoid opening dozens of streams at once.
                 for source in result.playSources.prefix(4) {
-                    if let firstEpisode = source.episodes.first, let url = URL(string: firstEpisode.url) {
+                    if let firstEpisode = source.episodes.first,
+                       let url = URL(string: firstEpisode.url),
+                       TVBoxPlaybackResolver.looksPlayable(url) {
                         TVBoxPlaybackPreloader.shared.preload(url)
                     }
                 }
