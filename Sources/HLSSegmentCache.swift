@@ -16,6 +16,15 @@ final class HLSSegmentCache: @unchecked Sendable {
     private var inFlight: [String: [(Result<URL, Error>) -> Void]] = [:]
     /// 播放列表里的顺序，key -> 它后面的若干个 key。倍速时用来提前拉。
     private var following: [String: [String]] = [:]
+    /// 当前这集的分片时间轴：key 对应它在整集里的起止秒数。
+    private struct TimelineEntry {
+        let key: String
+        let start: Double
+        let end: Double
+    }
+    private var timeline: [TimelineEntry] = []
+    /// 已经落盘的分片 key，用来在进度条上画「已缓存」区间。
+    private var cachedKeys: Set<String> = []
 
     private let io = DispatchQueue(label: "app.hls.segcache.io", qos: .utility)
     private lazy var session: URLSession = {
@@ -71,18 +80,44 @@ final class HLSSegmentCache: @unchecked Sendable {
         return remotes[key]?.headers ?? [:]
     }
 
-    /// 代理播放列表时登记分片顺序，供 prefetch(after:) 顺着往下拉。
-    func registerSequence(_ keys: [String]) {
+    /// 代理播放列表时登记分片顺序和每片时长，供 prefetch 与进度条「已缓存」区间使用。
+    func registerSequence(_ keys: [String], durations: [Double] = []) {
         guard keys.count > 1 else { return }
+        var cumulative = 0.0
+        var entries: [TimelineEntry] = []
+        entries.reserveCapacity(keys.count)
+        for (index, key) in keys.enumerated() {
+            let duration = index < durations.count && durations[index] > 0 ? durations[index] : 6
+            entries.append(TimelineEntry(key: key, start: cumulative, end: cumulative + duration))
+            cumulative += duration
+        }
         lock.lock()
+        timeline = entries
         for (index, key) in keys.enumerated() where index + 1 < keys.count {
             following[key] = Array(keys[(index + 1)...].prefix(6))
         }
         lock.unlock()
     }
 
+    /// 当前这集已经缓存在磁盘上的时间区间（连续分片合并成段）。
+    func cachedTimeRanges() -> [ClosedRange<Double>] {
+        lock.lock()
+        let snapshot = timeline
+        let cached = cachedKeys
+        lock.unlock()
+        var ranges: [ClosedRange<Double>] = []
+        for entry in snapshot where cached.contains(entry.key) {
+            if let last = ranges.last, abs(last.upperBound - entry.start) < 0.05 {
+                ranges[ranges.count - 1] = last.lowerBound...entry.end
+            } else {
+                ranges.append(entry.start...entry.end)
+            }
+        }
+        return ranges
+    }
+
     /// 倍速播放时 AVPlayer 要片的速度超过单条下载，提前把后几片拉下来才不卡缓冲。
-    func prefetch(after key: String, count: Int = 3) {
+    func prefetch(after key: String, count: Int = 6) {
         lock.lock()
         let next = Array((following[key] ?? []).prefix(max(1, count)))
         lock.unlock()
@@ -95,6 +130,9 @@ final class HLSSegmentCache: @unchecked Sendable {
     func cachedFile(for key: String) -> URL? {
         let url = fileURL(for: key)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        lock.lock()
+        cachedKeys.insert(key)
+        lock.unlock()
         touch(url)
         return url
     }
@@ -162,6 +200,9 @@ final class HLSSegmentCache: @unchecked Sendable {
                         try? FileManager.default.removeItem(at: url)
                     }
                     try FileManager.default.moveItem(at: temp, to: url)
+                    self.lock.lock()
+                    self.cachedKeys.insert(key)
+                    self.lock.unlock()
                     self.evictIfNeeded()
                     self.finish(key: key, result: .success(url))
                 } catch {
@@ -213,7 +254,11 @@ final class HLSSegmentCache: @unchecked Sendable {
         files.sort { $0.modified < $1.modified }
         for file in files {
             guard total > target else { break }
-            try? FileManager.default.removeItem(at: file.url)
+            if (try? FileManager.default.removeItem(at: file.url)) != nil {
+                lock.lock()
+                cachedKeys.remove(file.url.lastPathComponent)
+                lock.unlock()
+            }
             total -= file.size
         }
     }

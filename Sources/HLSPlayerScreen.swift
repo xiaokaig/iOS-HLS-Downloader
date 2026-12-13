@@ -307,7 +307,7 @@ struct HLSPlayerScreen: View {
                     .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 0.5))
                     Spacer()
                 }
-                .padding(.top, 10)
+                .padding(.top, 54)
                 .allowsHitTesting(false)
                 .transition(.opacity)
             }
@@ -1306,18 +1306,30 @@ struct HLSPlayerScreen: View {
     }
 
     private func refreshBufferedRanges() {
-        guard let item = player?.currentItem else {
+        guard !usesVLC else {
             if !bufferedRanges.isEmpty { bufferedRanges = [] }
             return
         }
-        let ranges: [ClosedRange<Double>] = item.loadedTimeRanges.compactMap { value in
+        var ranges: [ClosedRange<Double>] = player?.currentItem?.loadedTimeRanges.compactMap { value in
             let range = value.timeRangeValue
             let start = range.start.seconds
             let length = range.duration.seconds
             guard start.isFinite, length.isFinite, length > 0 else { return nil }
             return start...(start + length)
+        } ?? []
+        // AVPlayer 的 loadedTimeRanges 只领先播放点几秒，肉眼基本看不见；
+        // 这里把磁盘上已经缓存的分片按时间轴换算成区间并进去，进度条才是「真实可用」的长度。
+        ranges.append(contentsOf: HLSSegmentCache.shared.cachedTimeRanges())
+        ranges.sort { $0.lowerBound < $1.lowerBound }
+        var merged: [ClosedRange<Double>] = []
+        for range in ranges {
+            if let last = merged.last, range.lowerBound <= last.upperBound + 0.01 {
+                merged[merged.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
         }
-        if ranges != bufferedRanges { bufferedRanges = ranges }
+        if merged != bufferedRanges { bufferedRanges = merged }
     }
 
     /// 本地列表（广告过滤或缓存代理）起不来时退回直连原始地址。

@@ -147,10 +147,10 @@ struct PlayerControlBar: View {
                         let end = min(max(range.upperBound, 0), safeDuration)
                         if end > start {
                             Capsule()
-                                .fill(.white.opacity(0.45))
+                                .fill(.white.opacity(0.55))
                                 .frame(
                                     width: max(2, width * CGFloat((end - start) / safeDuration)),
-                                    height: trackHeight
+                                    height: trackHeight + 2
                                 )
                                 .offset(x: width * CGFloat(start / safeDuration))
                         }

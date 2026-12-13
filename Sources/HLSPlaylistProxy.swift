@@ -44,7 +44,7 @@ enum HLSPlaylistProxy {
 
         let rewritten = rewrite(text: lines, baseURL: playlistURL, serverBase: serverBase, headers: headers)
         guard rewritten.segmentCount > 0 else { return nil }
-        HLSSegmentCache.shared.registerSequence(rewritten.keys)
+        HLSSegmentCache.shared.registerSequence(rewritten.keys, durations: rewritten.durations)
         guard let localURL = LocalPlaylistServer.shared.url(
             forPlaylist: rewritten.body,
             id: "cache-" + String(HLSSegmentCache.key(for: url).prefix(16))
@@ -77,7 +77,7 @@ enum HLSPlaylistProxy {
         baseURL: URL,
         serverBase: URL,
         headers: [String: String]
-    ) -> (body: String, segmentCount: Int, keys: [String]) {
+    ) -> (body: String, segmentCount: Int, keys: [String], durations: [Double]) {
         let lines = text
             .replacingOccurrences(of: "\u{FEFF}", with: "")
             .components(separatedBy: .newlines)
@@ -86,9 +86,15 @@ enum HLSPlaylistProxy {
 
         var output: [String] = []
         var keys: [String] = []
+        var durations: [Double] = []
+        var pendingDuration: Double = 0
 
         for line in lines {
             if line.hasPrefix("#") {
+                if line.hasPrefix("#EXTINF:") {
+                    let value = line.dropFirst("#EXTINF:".count).split(separator: ",").first ?? ""
+                    pendingDuration = Double(value.trimmingCharacters(in: .whitespaces)) ?? 0
+                }
                 if line.hasPrefix("#EXT-X-KEY:"), let rewritten = rewriteURI(in: line, baseURL: baseURL, serverBase: serverBase, route: "key", headers: headers) {
                     output.append(rewritten)
                 } else if line.hasPrefix("#EXT-X-MAP:"), let rewritten = rewriteURI(in: line, baseURL: baseURL, serverBase: serverBase, route: "seg", headers: headers) {
@@ -107,9 +113,11 @@ enum HLSPlaylistProxy {
             let key = HLSSegmentCache.shared.register(remote: absolute, headers: headers)
             output.append(serverBase.appendingPathComponent("seg").appendingPathComponent(key).absoluteString)
             keys.append(key)
+            durations.append(pendingDuration)
+            pendingDuration = 0
         }
 
-        return (output.joined(separator: "\n") + "\n", keys.count, keys)
+        return (output.joined(separator: "\n") + "\n", keys.count, keys, durations)
     }
 
     /// 只替换标签里的 `URI="..."`，其余属性原样保留。
