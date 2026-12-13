@@ -132,6 +132,9 @@ struct HLSPlayerScreen: View {
     @State private var lastKnownPlaybackDuration = 0.0
     @State private var lastPersistedPlaybackPosition = 0.0
     @State private var playbackRate = 1.0
+    /// 长按加速：按住 2x，按住再右滑最多到 3x，松手回到用户设定的倍速。
+    /// 只是瞬时速率，不写进 playbackRate，退出播放器也不会把设定改掉。
+    @State private var isRateBoosting = false
     @State private var dragOffset: CGFloat = 0
     @State private var controlsVisible = true
     @State private var isLocked = false
@@ -222,6 +225,18 @@ struct HLSPlayerScreen: View {
                 DragGesture(minimumDistance: 12)
                     .onChanged { value in handlePlayerDrag(value) }
                     .onEnded { value in finishPlayerDrag(value) }
+            )
+            // 长按加速：按住 0.3 秒进 2x，继续右滑线性加到 3x，松手恢复。
+            // 起手阶段（还没按住）什么都不做，避免和单击、双击、横滑抢。
+            .simultaneousGesture(
+                LongPressGesture(minimumDuration: 0.3)
+                    .sequenced(before: DragGesture(minimumDistance: 0))
+                    .onChanged { value in
+                        guard case .second(true, let drag) = value else { return }
+                        beginRateBoostIfNeeded()
+                        updateRateBoost(translationX: drag?.translation.width ?? 0)
+                    }
+                    .onEnded { _ in endRateBoost() }
             )
 
             if isPreparingFilteredPlaylist {
@@ -409,6 +424,8 @@ struct HLSPlayerScreen: View {
             if activePlayback != nil { configureCurrentPlayback() }
         }
         .onChange(of: currentURL) { _ in
+            // 换集/换源时如果手指还按着，加速状态必须收掉，否则新视频会以 2x 起播。
+            endRateBoost()
             playerErrorMessage = nil
             vlcStatusMessage = "正在连接视频源…"
             vlcIsPlaying = true
@@ -431,6 +448,7 @@ struct HLSPlayerScreen: View {
             }
         }
         .onDisappear {
+            endRateBoost()
             PlayerPictureInPicture.shared.detach()
             requestOrientation(.automatic)
             itemObservation = nil
@@ -530,9 +548,62 @@ struct HLSPlayerScreen: View {
         .accessibilityLabel("更多")
     }
 
+    // MARK: - 长按加速
+
+    /// 长按起手。只有 AVPlayer 在播时才生效：VLC 播放器没有倍速接口，
+    /// 与其给个按下去没反应的假手势，不如干脆不接。
+    private func beginRateBoostIfNeeded() {
+        guard !isLocked, !isRateBoosting, !usesVLC else { return }
+        // 已经在调进度/亮度/音量了就别再抢一次手势。
+        guard dragAxis == .none else { return }
+        guard let player, player.timeControlStatus == .playing else { return }
+        isRateBoosting = true
+        pendingTapTask?.cancel()
+        pendingTapTask = nil
+        hideControlsTask?.cancel()
+        hudClearTask?.cancel()
+        player.rate = 2.0
+        gestureHUD = PlayerGestureHUD(
+            symbol: "speedometer",
+            title: "2.0x 加速",
+            detail: "按住右滑可到 3.0x",
+            progress: 0
+        )
+    }
+
+    /// 右滑 140pt 从 2x 线性加到 3x，左滑不减到 2x 以下。
+    private func updateRateBoost(translationX: CGFloat) {
+        guard isRateBoosting, let player else { return }
+        let gain = min(max(translationX, 0) / 140, 1)
+        let rate = 2.0 + Double(gain)
+        player.rate = Float(rate)
+        gestureHUD = PlayerGestureHUD(
+            symbol: "speedometer",
+            title: String(format: "%.1fx 加速", rate),
+            detail: translationX > 0 ? "继续右滑到 3.0x · 松手恢复" : "按住右滑可到 3.0x",
+            progress: Double(gain)
+        )
+    }
+
+    private func endRateBoost() {
+        guard isRateBoosting else { return }
+        isRateBoosting = false
+        // 恢复到用户设定倍速；暂停时改 defaultRate，别把暂停的画面拉起来播。
+        if let player {
+            if player.timeControlStatus == .playing {
+                player.rate = Float(playbackRate)
+            } else {
+                player.defaultRate = Float(playbackRate)
+            }
+        }
+        // 松手常被系统同时判成一次单击，0.4 秒内不让它去切控制层。
+        lastDoubleTapDate = Date()
+        scheduleHUDClear()
+    }
+
     /// 一次拖动只认一个方向：横滑调进度，左半屏竖滑调亮度、右半屏竖滑调音量。
     private func handlePlayerDrag(_ value: DragGesture.Value) {
-        guard !isLocked else { return }
+        guard !isLocked, !isRateBoosting else { return }
         pendingTapTask?.cancel()
         let dx = value.translation.width
         let dy = value.translation.height
@@ -604,6 +675,8 @@ struct HLSPlayerScreen: View {
     private func finishPlayerDrag(_ value: DragGesture.Value) {
         let axis = dragAxis
         dragAxis = .none
+        // 加速手势期间产生的拖动不算进度/音量操作。
+        guard !isRateBoosting else { return }
         defer { scheduleHUDClear() }
         guard axis == .seek else { return }
         // 松手才真正跳转，拖动过程只更新提示，避免反复 seek 造成卡顿。
