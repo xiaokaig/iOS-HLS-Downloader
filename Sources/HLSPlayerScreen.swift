@@ -1207,7 +1207,7 @@ struct HLSPlayerScreen: View {
             Task { @MainActor in handlePlaybackEnded() }
         }
         // 倍速时消耗速度是 1x 的 2~3 倍，让 AVPlayer 提前多要几片，别刚播两秒就等网。
-        item.preferredForwardBufferDuration = 24
+        item.preferredForwardBufferDuration = 12
         // 过滤/代理后的播放列表由本地服务提供，某些源（AES-128 密钥在远端）AVPlayer 会一直停在
         // unknown 不给 failed，这里兜底：看缓冲有没有进展，卡死就退回原始列表，绝不无限转圈。
         filteredPlaybackWatchdog?.cancel()
@@ -1596,7 +1596,10 @@ struct HLSPlayerScreen: View {
             vlcSeekRequest = clamped
             lastKnownPlaybackPosition = clamped
         } else {
-            player?.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+            // 精确 seek 要求从关键帧解到目标帧，HLS 上每次都要重新解码一串分片，
+            // 即使这些分片已经在本地磁盘里也会卡一下。给半秒容差后落点仍在关键帧附近。
+            let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
+            player?.seek(to: CMTime(seconds: clamped, preferredTimescale: 600), toleranceBefore: tolerance, toleranceAfter: tolerance)
             lastKnownPlaybackPosition = clamped
         }
         return clamped

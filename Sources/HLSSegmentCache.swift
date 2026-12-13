@@ -25,6 +25,8 @@ final class HLSSegmentCache: @unchecked Sendable {
     private var timeline: [TimelineEntry] = []
     /// 已经落盘的分片 key，用来在进度条上画「已缓存」区间。
     private var cachedKeys: Set<String> = []
+    /// 整集补齐任务的代次：换集或清空时自增，旧任务看到号码变了就自己退出。
+    private var fillGeneration = 0
 
     private let io = DispatchQueue(label: "app.hls.segcache.io", qos: .utility)
     private lazy var session: URLSession = {
@@ -92,11 +94,48 @@ final class HLSSegmentCache: @unchecked Sendable {
             cumulative += duration
         }
         lock.lock()
+        fillGeneration += 1
         timeline = entries
         for (index, key) in keys.enumerated() where index + 1 < keys.count {
             following[key] = Array(keys[(index + 1)...].prefix(6))
         }
         lock.unlock()
+    }
+
+    /// 整集补齐：按播放列表顺序把剩下的分片全部拉下来，直到下满缓存上限或换集。
+    /// 预取只盯播放点后面几片，设置里给了 1G 上限却只有几十兆，
+    /// 就是因为之前没有任何「把整集下完」的动作。
+    func fillEpisode(_ keys: [String]) {
+        guard Self.isEnabled, keys.count > 1 else { return }
+        lock.lock()
+        let generation = fillGeneration
+        lock.unlock()
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            // 先让播放把开头几片拿到手，再开始整集补齐，避免一上来抢带宽。
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            var index = 0
+            var checkedBytesAt = 0
+            while index < keys.count {
+                if Task.isCancelled { return }
+                self.lock.lock()
+                let current = self.fillGeneration
+                self.lock.unlock()
+                // 换集了就停，别把上一集的下完。
+                if current != generation { return }
+                if index - checkedBytesAt >= 20 {
+                    checkedBytesAt = index
+                    let limit = Self.limitBytes
+                    if limit > 0, self.totalBytes() >= limit * 9 / 10 { return }
+                }
+                let key = keys[index]
+                index += 1
+                if self.cachedFile(for: key) != nil { continue }
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    self.localFile(for: key) { _ in continuation.resume() }
+                }
+            }
+        }
     }
 
     /// 当前这集已经缓存在磁盘上的时间区间（连续分片合并成段）。

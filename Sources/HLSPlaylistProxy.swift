@@ -54,6 +54,7 @@ enum HLSPlaylistProxy {
         let rewritten = rewrite(text: lines, baseURL: playlistURL, serverBase: serverBase, headers: headers)
         guard rewritten.segmentCount > 0 else { return nil }
         HLSSegmentCache.shared.registerSequence(rewritten.keys, durations: rewritten.durations)
+        HLSSegmentCache.shared.fillEpisode(rewritten.keys)
         guard let localURL = LocalPlaylistServer.shared.url(
             forPlaylist: rewritten.body,
             id: "cache-" + String(HLSSegmentCache.key(for: url).prefix(16))
