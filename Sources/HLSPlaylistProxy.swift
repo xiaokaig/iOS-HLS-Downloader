@@ -29,10 +29,19 @@ enum HLSPlaylistProxy {
         }
 
         let parsed = try HLSParser.parse(text, baseURL: playlistURL)
-        guard !parsed.segments.isEmpty else { return nil }
+        guard !parsed.segments.isEmpty else {
+            await AppDiagnostics.shared.log("CACHE", "跳过代理：播放列表里没有分片")
+            return nil
+        }
         // FairPlay 的 skd:// 密钥是系统解密流程托管的，改成 http 直接播不了，原样直连。
-        guard !text.contains("skd://") else { return nil }
-        guard let serverBase = LocalPlaylistServer.shared.baseURL else { return nil }
+        guard !text.contains("skd://") else {
+            await AppDiagnostics.shared.log("CACHE", "跳过代理：FairPlay skd:// 密钥")
+            return nil
+        }
+        guard let serverBase = LocalPlaylistServer.shared.baseURL else {
+            await AppDiagnostics.shared.log("CACHE", "跳过代理：本地播放服务没起来")
+            return nil
+        }
 
         // 去广告在这里一起做：列表只拉一次，避免为了过滤再请求一遍（慢站会超时回退成带广告）。
         var lines = text

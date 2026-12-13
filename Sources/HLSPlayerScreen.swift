@@ -1039,28 +1039,36 @@ struct HLSPlayerScreen: View {
             return
         }
 
+        startAdFiltering(for: activePlayback.url)
+    }
+
+    /// 单独摘广告的一步。缓存代理能顺手摘掉时不会走到这里，
+    /// 一旦代理失败（本地服务没起来、列表结构不支持等）就退回来只做过滤，
+    /// 免得出现「一缓存就整条链路失效、广告和缓存一起没了」。
+    @MainActor
+    private func startAdFiltering(for source: URL) {
         adFilterTask?.cancel()
         isPreparingFilteredPlaylist = true
         adFilterTask = Task {
             do {
                 // 不能只看扩展名：有些站播放地址没有 .m3u8，但内容就是 HLS，
                 // 只按扩展名判断会出现「下载能去广告、播放去不掉」。
-                guard await HLSPlaybackAdFilter.looksLikeHLS(url: activePlayback.url, headers: headers) else {
+                guard await HLSPlaybackAdFilter.looksLikeHLS(url: source, headers: headers) else {
                     await MainActor.run {
-                        guard self.activePlayback?.url == activePlayback.url else { return }
+                        guard self.activePlayback?.url == source else { return }
                         isPreparingFilteredPlaylist = false
-                        adFilterFailedSourceURL = activePlayback.url
+                        adFilterFailedSourceURL = source
                         AppDiagnostics.shared.log("TVBOX", "不是 HLS 播放列表，跳过广告过滤")
                         configureAVPlayer()
                     }
                     return
                 }
-                let result = try await HLSPlaybackAdFilter.prepare(url: activePlayback.url, headers: headers)
+                let result = try await HLSPlaybackAdFilter.prepare(url: source, headers: headers)
                 await MainActor.run {
-                    guard self.activePlayback?.url == activePlayback.url else { return }
+                    guard self.activePlayback?.url == source else { return }
                     if let result {
                         filteredPlaylistURL = result.playlistURL
-                        filteredPlaylistSourceURL = activePlayback.url
+                        filteredPlaylistSourceURL = source
                         AppDiagnostics.shared.log("TVBOX", "播放前过滤广告分片：\(result.removedSegmentCount) 个")
                         isPreparingFilteredPlaylist = false
                         configureAVPlayer()
@@ -1068,7 +1076,7 @@ struct HLSPlayerScreen: View {
                         AppDiagnostics.shared.log("TVBOX", "播放列表未检测到可安全过滤的广告分片")
                         isPreparingFilteredPlaylist = false
                         // 记下来：这个源已经查过、没有可删的分片，别每次都重跑一遍拉取。
-                        adFilterFailedSourceURL = activePlayback.url
+                        adFilterFailedSourceURL = source
                         cachedPlaylistURL = nil
                         cachedPlaylistSourceURL = nil
                         configureAVPlayer()
@@ -1077,9 +1085,9 @@ struct HLSPlayerScreen: View {
             } catch {
                 if Task.isCancelled { return }
                 await MainActor.run {
-                    guard self.activePlayback?.url == activePlayback.url else { return }
+                    guard self.activePlayback?.url == source else { return }
                     isPreparingFilteredPlaylist = false
-                    adFilterFailedSourceURL = activePlayback.url
+                    adFilterFailedSourceURL = source
                     AppDiagnostics.shared.log("TVBOX", "广告过滤失败，回退原始播放列表：\(error.localizedDescription)")
                     configureAVPlayer()
                 }
@@ -1123,19 +1131,39 @@ struct HLSPlayerScreen: View {
                 base = cacheSource
             }
             Task {
-                let result = try? await HLSPlaylistProxy.proxy(url: base, headers: headers, stripAds: stripMarkedAds)
-                await MainActor.run {
-                    isPreparingStreamCache = false
-                    guard self.activePlayback?.url == cacheSource || (self.activePlayback == nil && self.currentURL == cacheSource) else { return }
-                    if let result {
-                        cachedPlaylistURL = result.url
-                        cachedPlaylistSourceURL = cacheSource
-                        AppDiagnostics.shared.log("CACHE", "播放列表已代理到本地缓存：\(result.segmentCount) 片")
-                    } else {
-                        cacheFailedSourceURL = cacheSource
-                        AppDiagnostics.shared.log("CACHE", "播放列表代理失败，回退直连")
+                do {
+                    let result = try await HLSPlaylistProxy.proxy(url: base, headers: headers, stripAds: stripMarkedAds)
+                    await MainActor.run {
+                        isPreparingStreamCache = false
+                        guard self.activePlayback?.url == cacheSource || (self.activePlayback == nil && self.currentURL == cacheSource) else { return }
+                        if let result {
+                            cachedPlaylistURL = result.url
+                            cachedPlaylistSourceURL = cacheSource
+                            AppDiagnostics.shared.log("CACHE", "播放列表已代理到本地缓存：\(result.segmentCount) 片")
+                            configureAVPlayer()
+                        } else {
+                            cacheFailedSourceURL = cacheSource
+                            AppDiagnostics.shared.log("CACHE", "播放列表代理返回空（skd:// 或本地服务未就绪），回退直连")
+                            // 代理不成就单独走广告过滤，别让「去广告」跟着一起失效。
+                            if stripMarkedAds, let active = activePlayback, active.url == cacheSource, filteredPlaylistSourceURL != cacheSource {
+                                startAdFiltering(for: cacheSource)
+                            } else {
+                                configureAVPlayer()
+                            }
+                        }
                     }
-                    configureAVPlayer()
+                } catch {
+                    await MainActor.run {
+                        isPreparingStreamCache = false
+                        guard self.activePlayback?.url == cacheSource || (self.activePlayback == nil && self.currentURL == cacheSource) else { return }
+                        cacheFailedSourceURL = cacheSource
+                        AppDiagnostics.shared.log("CACHE", "播放列表代理失败：\(error.localizedDescription)，回退直连")
+                        if stripMarkedAds, let active = activePlayback, active.url == cacheSource, filteredPlaylistSourceURL != cacheSource {
+                            startAdFiltering(for: cacheSource)
+                        } else {
+                            configureAVPlayer()
+                        }
+                    }
                 }
             }
             return
