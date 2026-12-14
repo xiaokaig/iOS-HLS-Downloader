@@ -16,6 +16,8 @@ final class LocalPlaylistServer: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "app.hls.localplaylist.io", qos: .userInitiated, attributes: .concurrent)
     private var listener: NWListener?
     private var bodies: [String: String] = [:]
+    /// 最近写入过的列表顺序，超过 10 个就淘汰最早的（整集列表一个有几百 KB）。
+    private var bodyOrder: [String] = []
     private var currentPort: UInt16 = 0
 
     /// 本地服务根地址，形如 http://127.0.0.1:53211；没起来时返回 nil。
@@ -32,12 +34,24 @@ final class LocalPlaylistServer: @unchecked Sendable {
         return nil
     }
 
+    /// 日志要从队列线程写，AppDiagnostics 是主线程隔离的，统一转一次。
+    private func log(_ message: String) {
+        Task { @MainActor in AppDiagnostics.shared.log("CACHE", message) }
+    }
+
     /// 返回可播放的本地地址；端口没起来时返回 nil，调用方回退到文件地址。
     func url(forPlaylist body: String, id: String) -> URL? {
         ensureStarted()
         guard currentPort != 0 else { return nil }
         let path = "/pl/" + id + ".m3u8"
-        queue.sync { bodies[path] = body }
+        queue.sync {
+            bodies[path] = body
+            bodyOrder.removeAll { $0 == path }
+            bodyOrder.append(path)
+            while bodyOrder.count > 10 {
+                bodies.removeValue(forKey: bodyOrder.removeFirst())
+            }
+        }
         return URL(string: "http://127.0.0.1:\(currentPort)\(path)")
     }
 
@@ -57,8 +71,15 @@ final class LocalPlaylistServer: @unchecked Sendable {
                     switch state {
                     case .ready:
                         self.currentPort = listener.port?.rawValue ?? 0
+                        self.log("本地服务就绪：端口 \(self.currentPort)")
                         ready.signal()
-                    case .failed, .cancelled:
+                    case .failed(let error):
+                        self.log("本地服务启动失败：\(error.localizedDescription)")
+                        self.currentPort = 0
+                        self.listener = nil
+                        ready.signal()
+                    case .cancelled:
+                        self.log("本地服务已关闭")
                         self.currentPort = 0
                         // 置空才能让下一次调用重新起监听；否则一旦首启失败，
                         // 整个会话里所有分片代理都会直接返回 nil。
@@ -138,9 +159,11 @@ final class LocalPlaylistServer: @unchecked Sendable {
     private func route(method: String, path: String, rangeHeader: String?, connection: NWConnection) {
         if path.hasPrefix("/pl/") {
             guard let body = bodies[path] else {
+                self.log("本地列表请求未命中：\(path)")
                 send404(connection)
                 return
             }
+            self.log("本地列表请求命中：\(path) \(body.utf8.count) 字节")
             send(
                 data: Data(body.utf8),
                 contentType: "application/vnd.apple.mpegurl",
@@ -264,7 +287,25 @@ final class LocalPlaylistServer: @unchecked Sendable {
     }
 
     private func sendRaw(_ data: Data, connection: NWConnection) {
-        connection.send(content: data, completion: .contentProcessed { _ in connection.cancel() })
+        // 播放列表动辄几百 KB（整集 5000 多片）。一次性 send 后立刻 cancel，
+        // 尾部可能还没交给 TCP 就被关掉，AVPlayer 拿到截断的 m3u8 会直接判 failed。
+        // 这里分块发，最后用一次空的 isComplete 结束消息，再关连接。
+        let chunkSize = 64 * 1024
+        var offset = 0
+        while offset < data.count {
+            let end = min(offset + chunkSize, data.count)
+            connection.send(
+                content: data.subdata(in: offset..<end),
+                completion: .contentProcessed { _ in }
+            )
+            offset = end
+        }
+        connection.send(
+            content: nil,
+            contentContext: .defaultMessage,
+            isComplete: true,
+            completion: .contentProcessed { _ in connection.cancel() }
+        )
     }
 
     /// 只处理单段 Range：`bytes=0-1023`、`bytes=1024-`、`bytes=-1024`。

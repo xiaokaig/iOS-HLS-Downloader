@@ -19,7 +19,14 @@ enum HLSPlaylistProxy {
         var text = ""
 
         for _ in 0..<3 {
-            text = try await fetchText(playlistURL, headers: headers)
+            // 这个站偶尔直接甩 TLS 错误（A TLS error caused the secure connection to fail），
+            // 隔一秒重试一次多半就正常；原来一失败就整条代理链放弃。
+            do {
+                text = try await fetchText(playlistURL, headers: headers)
+            } catch {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                text = try await fetchText(playlistURL, headers: headers)
+            }
             let parsed = try HLSParser.parse(text, baseURL: playlistURL)
             if let variant = parsed.variants.first {
                 playlistURL = variant.url

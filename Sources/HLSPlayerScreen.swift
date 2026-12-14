@@ -242,11 +242,15 @@ struct HLSPlayerScreen: View {
                     .onEnded { value in finishPlayerDrag(value) }
             )
             // 长按加速：按住 0.3 秒固定 2x，松手恢复。
-            // 3x 在真机上会规律性卡缓冲（分片吞吐跟不上，右滑加到 3x 没意义），
-            // 所以这里只做一档，按住多久都是 2x。
+            // 必须接一段 DragGesture：单独的 LongPressGesture 手指移动超过 10pt 就判定结束，
+            // 手一抖就掉回 1x。sequenced 之后由后面那段接管，按多久都保持 2x。
             .simultaneousGesture(
                 LongPressGesture(minimumDuration: 0.3)
-                    .onChanged { _ in beginRateBoostIfNeeded() }
+                    .sequenced(before: DragGesture(minimumDistance: 0))
+                    .onChanged { value in
+                        guard case .second(true, _) = value else { return }
+                        beginRateBoostIfNeeded()
+                    }
                     .onEnded { _ in endRateBoost() }
             )
 
@@ -1266,7 +1270,11 @@ struct HLSPlayerScreen: View {
                     return nil
                 }()
                 if let localFailed {
-                    AppDiagnostics.shared.log("TVBOX", "本地播放列表无法播放，回退直连")
+                    // 带上 AVFoundation 的 domain/code：-11800 是「打不开」，底下 -1004 才是连不上，
+                    // -12881 之类则是解密失败，光看文案分不出来。
+                    let nsError = observed.error as NSError?
+                    let detail = nsError.map { "\($0.domain) \($0.code) / \($0.localizedDescription)" } ?? "无 error"
+                    AppDiagnostics.shared.log("TVBOX", "本地播放列表无法播放（\(detail)），回退直连")
                     fallBackToDirectPlaylist(for: localFailed)
                     return
                 } else if observed.status == .failed {
