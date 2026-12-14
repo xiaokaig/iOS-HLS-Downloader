@@ -27,6 +27,10 @@ final class HLSSegmentCache: @unchecked Sendable {
     private var cachedKeys: Set<String> = []
     /// 整集补齐任务的代次：换集或清空时自增，旧任务看到号码变了就自己退出。
     private var fillGeneration = 0
+    /// key 在播放列表里的下标，用来判断「播放点在哪」，补齐从哪儿开始。
+    private var indices: [String: Int] = [:]
+    /// 最近一次被请求（或预取）的分片下标，就等于播放点的位置。
+    private var playheadIndex = 0
 
     private let io = DispatchQueue(label: "app.hls.segcache.io", qos: .utility)
     private lazy var session: URLSession = {
@@ -93,8 +97,13 @@ final class HLSSegmentCache: @unchecked Sendable {
             entries.append(TimelineEntry(key: key, start: cumulative, end: cumulative + duration))
             cumulative += duration
         }
+        var indexMap: [String: Int] = [:]
+        indexMap.reserveCapacity(keys.count)
+        for (index, key) in keys.enumerated() { indexMap[key] = index }
         lock.lock()
         fillGeneration += 1
+        indices = indexMap
+        playheadIndex = 0
         timeline = entries
         for (index, key) in keys.enumerated() where index + 1 < keys.count {
             following[key] = Array(keys[(index + 1)...].prefix(6))
@@ -102,9 +111,11 @@ final class HLSSegmentCache: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// 整集补齐：按播放列表顺序把剩下的分片全部拉下来，直到下满缓存上限或换集。
-    /// 预取只盯播放点后面几片，设置里给了 1G 上限却只有几十兆，
-    /// 就是因为之前没有任何「把整集下完」的动作。
+    /// 整集补齐：从播放点往后把剩下的分片一个个拉下来，直到下满缓存上限或换集。
+    ///
+    /// 第一版是从第 0 片顺次下的，结果是「进度条上看不见缓存」——用户往往从第 10 分钟
+    /// 续播，而补齐还在补前 10 分钟的内容，全被已播的白色进度盖住了。
+    /// 现在按播放点游标定位，先补前方，前方补完再回头补前面的空白。
     func fillEpisode(_ keys: [String]) {
         guard Self.isEnabled, keys.count > 1 else { return }
         lock.lock()
@@ -114,28 +125,53 @@ final class HLSSegmentCache: @unchecked Sendable {
             guard let self else { return }
             // 先让播放把开头几片拿到手，再开始整集补齐，避免一上来抢带宽。
             try? await Task.sleep(nanoseconds: 3_000_000_000)
-            var index = 0
-            var checkedBytesAt = 0
-            while index < keys.count {
+            var sinceSizeCheck = 0
+            var downloaded = 0
+            while true {
                 if Task.isCancelled { return }
                 self.lock.lock()
-                let current = self.fillGeneration
+                let currentGeneration = self.fillGeneration
+                let snapshot = self.timeline
+                let cached = self.cachedKeys
+                let cursor = self.playheadIndex
                 self.lock.unlock()
                 // 换集了就停，别把上一集的下完。
-                if current != generation { return }
-                if index - checkedBytesAt >= 20 {
-                    checkedBytesAt = index
+                if currentGeneration != generation { return }
+                if snapshot.isEmpty { return }
+                guard let next = Self.nextKey(after: cursor, in: snapshot, cached: cached) else { return }
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    self.localFile(for: next) { _ in continuation.resume() }
+                }
+                downloaded += 1
+                sinceSizeCheck += 1
+                if sinceSizeCheck >= 20 {
+                    sinceSizeCheck = 0
                     let limit = Self.limitBytes
                     if limit > 0, self.totalBytes() >= limit * 9 / 10 { return }
-                }
-                let key = keys[index]
-                index += 1
-                if self.cachedFile(for: key) != nil { continue }
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    self.localFile(for: key) { _ in continuation.resume() }
+                    let count = downloaded
+                    Task { @MainActor in
+                        AppDiagnostics.shared.log("CACHE", "整集缓存已补 \(count) 片，当前约 \(self.totalBytes() / 1_048_576) MB")
+                    }
                 }
             }
         }
+    }
+
+    /// 挑下一个要补的分片：从播放点后第 4 片开始往后找，找到末尾再从头扫。
+    private static func nextKey(
+        after cursor: Int,
+        in timeline: [TimelineEntry],
+        cached: Set<String>
+    ) -> String? {
+        let count = timeline.count
+        guard count > 0 else { return nil }
+        let start = min(max(cursor + 4, 0), count - 1)
+        for offset in 0..<count {
+            let index = (start + offset) % count
+            let key = timeline[index].key
+            if !cached.contains(key) { return key }
+        }
+        return nil
     }
 
     /// 当前这集已经缓存在磁盘上的时间区间（连续分片合并成段）。
@@ -153,6 +189,14 @@ final class HLSSegmentCache: @unchecked Sendable {
             }
         }
         return ranges
+    }
+
+    /// AVPlayer 真的来要这一片了，就当播放点到了这里。
+    /// 只有这条路能推进游标：补齐任务自己下载的分片不能算，否则它会一路跳过前几片、留下空洞。
+    func noteServed(_ key: String) {
+        lock.lock()
+        if let index = indices[key], index > playheadIndex { playheadIndex = index }
+        lock.unlock()
     }
 
     /// 倍速播放时 AVPlayer 要片的速度超过单条下载，提前把后几片拉下来才不卡缓冲。

@@ -198,6 +198,7 @@ final class LocalPlaylistServer: @unchecked Sendable {
             return
         }
 
+        if !isKey { cache.noteServed(key) }
         if let file = cache.cachedFile(for: key) {
             sendFile(file, key: key, isKey: isKey, method: method, rangeHeader: rangeHeader, connection: connection)
             if !isKey { cache.prefetch(after: key) }

@@ -116,6 +116,10 @@ struct HLSPlayerScreen: View {
     @State private var timeControlObservation: NSKeyValueObservation?
     @State private var playerItemStatus: AVPlayerItem.Status = .unknown
     @State private var isBuffering = true
+    /// 浮层单独控制：短暂 0.3 秒的重新缓冲不值得铺一层黑底+转圈，
+    /// 拖动时那样闪一下就让人以为「缓存没用」。
+    @State private var showBufferingOverlay = true
+    @State private var bufferingOverlayTask: Task<Void, Never>?
     @State private var vlcStatusMessage: String? = "正在连接视频源…"
     @State private var filteredPlaylistURL: URL?
     @State private var filteredPlaylistSourceURL: URL?
@@ -277,7 +281,7 @@ struct HLSPlayerScreen: View {
                 }
                 .padding(18)
                 .background(.black.opacity(0.48), in: RoundedRectangle(cornerRadius: 14))
-            } else if !usesVLC, playerErrorMessage == nil && (playerItemStatus != .readyToPlay || isBuffering) {
+            } else if !usesVLC, playerErrorMessage == nil && (playerItemStatus != .readyToPlay || showBufferingOverlay) {
                 VStack(spacing: 12) {
                     ProgressView().tint(.white).scaleEffect(1.2)
                     Text(playerItemStatus == .readyToPlay ? "正在缓冲视频…" : "正在加载视频源…")
@@ -1197,8 +1201,6 @@ struct HLSPlayerScreen: View {
         ) { _ in
             Task { @MainActor in handlePlaybackEnded() }
         }
-        // 倍速时消耗速度是 1x 的 2~3 倍，让 AVPlayer 提前多要几片，别刚播两秒就等网。
-        item.preferredForwardBufferDuration = 12
         // 过滤/代理后的播放列表由本地服务提供，某些源（AES-128 密钥在远端）AVPlayer 会一直停在
         // unknown 不给 failed，这里兜底：看缓冲有没有进展，卡死就退回原始列表，绝不无限转圈。
         filteredPlaybackWatchdog?.cancel()
@@ -1206,6 +1208,9 @@ struct HLSPlayerScreen: View {
             (filteredPlaylistSourceURL == playback.url && filteredPlaylistURL != nil)
                 || (HLSSegmentCache.isEnabled && cachedPlaylistSourceURL == playback.url && cachedPlaylistURL != nil)
         } ?? false
+        // 走本地缓存时不需要备 12 秒：数据在磁盘上，要多少给多少，
+        // 备太多反而让 seek 之后迟迟不肯起播（这就是「明明有缓存还在缓冲」）。
+        item.preferredForwardBufferDuration = usingLocalPlaylist ? 4 : 12
         if let activePlayback, usingLocalPlaylist {
             filteredPlaybackWatchdog = Task { @MainActor in
                 // 这类站首片 2~3MB、key 单独一次请求，起播本来就慢。
@@ -1289,10 +1294,14 @@ struct HLSPlayerScreen: View {
         }
         if let player {
             if let periodicTimeObserver { player.removeTimeObserver(periodicTimeObserver); self.periodicTimeObserver = nil }
+            // 分片在本地磁盘上时，没必要等系统判断「缓冲够了」才开始出画面：
+            // 拖动松手后先出帧，后面缺的片由本地服务立刻补。
+            player.automaticallyWaitsToMinimizeStalling = !usingLocalPlaylist
             player.replaceCurrentItem(with: item)
             timeControlObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { observed, _ in
                 DispatchQueue.main.async {
                     isBuffering = observed.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                    updateBufferingOverlay(isBuffering)
                 }
             }
             player.play()
@@ -1302,6 +1311,7 @@ struct HLSPlayerScreen: View {
             timeControlObservation = newPlayer.observe(\.timeControlStatus, options: [.initial, .new]) { observed, _ in
                 DispatchQueue.main.async {
                     isBuffering = observed.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                    updateBufferingOverlay(isBuffering)
                 }
             }
             newPlayer.allowsExternalPlayback = true
@@ -1353,6 +1363,23 @@ struct HLSPlayerScreen: View {
             }
         }
         if merged != bufferedRanges { bufferedRanges = merged }
+    }
+
+    /// 缓冲浮层消抖：真的连续卡 0.35 秒以上才盖上去，避免拖动时闪一下黑底。
+    private func updateBufferingOverlay(_ buffering: Bool) {
+        if buffering {
+            guard !showBufferingOverlay, playerItemStatus == .readyToPlay else { return }
+            guard bufferingOverlayTask == nil else { return }
+            bufferingOverlayTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                if !Task.isCancelled, isBuffering { showBufferingOverlay = true }
+                bufferingOverlayTask = nil
+            }
+        } else {
+            bufferingOverlayTask?.cancel()
+            bufferingOverlayTask = nil
+            if showBufferingOverlay { withAnimation(.easeOut(duration: 0.15)) { showBufferingOverlay = false } }
+        }
     }
 
     /// 本地列表（广告过滤或缓存代理）起不来时退回直连原始地址。
