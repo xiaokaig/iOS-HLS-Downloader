@@ -691,8 +691,10 @@ final class BrowserController: ObservableObject {
         }
         return climbWrapper(el);
       };
+      let lastPickAt = 0;
       const pickAt = (x, y, forced, event) => {
         if (event) { event.preventDefault(); event.stopPropagation(); }
+        lastPickAt = Date.now();
         // 影子 DOM 里落到宿主元素上：隐藏宿主整块消失，样式表也够得着；选里面反而隐藏不了。
         const el = forced || document.elementFromPoint(x, y);
         if (!el || el === layer || el === shieldLayer || el === frameLayer || el.id === '__ad_picker_layer') return;
@@ -726,7 +728,8 @@ final class BrowserController: ObservableObject {
               const start = shield.__press;
               shield.__press = null;
               if (!start || event.pointerId !== start.id) return;
-              if (Math.abs(event.clientX - start.x) > 10 || Math.abs(event.clientY - start.y) > 10) return;
+              // 手指点按时很容易有十几像素的抖动，阈值太紧会把正常点击当成滚动丢掉。
+              if (Math.abs(event.clientX - start.x) > 24 || Math.abs(event.clientY - start.y) > 24) return;
               pickAt(event.clientX, event.clientY, frame, event);
             });
             shield.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); });
@@ -754,10 +757,18 @@ final class BrowserController: ObservableObject {
         const start = press;
         press = null;
         if (!start || event.pointerId !== start.id) return;
-        if (Math.abs(event.clientX - start.x) > 10 || Math.abs(event.clientY - start.y) > 10) return;
+        if (Math.abs(event.clientX - start.x) > 24 || Math.abs(event.clientY - start.y) > 24) return;
         pickAt(event.clientX, event.clientY, null, event);
       };
-      const swallowClick = (event) => { event.preventDefault(); event.stopPropagation(); };
+      // click 兜底：有的页面/旧 WebKit 上 pointerup 会被 cancel 或根本不触发，
+      // 第一版就是靠 click 选中的。pointerup 已经选过的话用时间戳去重，不重复画。
+      const swallowClick = (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (event.target && shieldLayer.contains(event.target)) return;
+        if (Date.now() - lastPickAt < 400) return;
+        pickAt(event.clientX, event.clientY, null, null);
+      };
       const follow = () => { if (matches.length) paint(); };
       window.addEventListener('pointerdown', onPointerDown, true);
       window.addEventListener('pointerup', onPointerUp, true);
