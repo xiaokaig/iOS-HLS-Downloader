@@ -1,0 +1,10 @@
+{
+  "version": "1.0.0",
+  "build": 414,
+  "commit": "9859630d31045e42323ed75a53258702083f5348",
+  "releaseNotes": "- 修复点选被整页吞掉：不再因全屏祖先/兄弟把选区升格成全屏容器，收紧外层合并 (9859630)",
+  "ipa": "https://xiaokaig.github.io/iOS-HLS-Downloader/HLSDownloader.ipa",
+  "manifest": "https://xiaokaig.github.io/iOS-HLS-Downloader/manifest.plist",
+  "otaUrl": "itms-services://?action=download-manifest&url=https%3A%2F%2Fxiaokaig.github.io%2FiOS-HLS-Downloader%2Fmanifest.plist",
+  "publishedAt": "2026-12-21T17:40:42+00:00"
+}
