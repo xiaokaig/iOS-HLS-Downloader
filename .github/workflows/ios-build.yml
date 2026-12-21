@@ -280,19 +280,17 @@ jobs:
           fi
           echo "unsigned_url=https://github.com/${GITHUB_REPOSITORY}/releases/download/$TAG/HLSDownloader-unsigned.ipa" >> "$GITHUB_OUTPUT"
 
-      - name: Publish IPA
+      - name: Publish IPA to GitHub Pages
         id: publish
         if: success() && github.ref_name == env.PUBLISH_BRANCH
         timeout-minutes: 10
         env:
-          # 走隧道把 IPA 推给接收服务，不再依赖 tailnet 上传。
-          IPA_UPLOAD_BASE: ${{ secrets.IPA_UPLOAD_BASE || 'https://ipa.xiaokaig.top' }}
-          IPA_UPLOAD_TOKEN: ${{ secrets.IPA_UPLOAD_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_NOTES_FILE: ${{ runner.temp }}/release-notes.txt
         run: |
           set -euo pipefail
-          echo "STAGE=推送 IPA 到接收服务" >> "$GITHUB_ENV"
-          python3 scripts/publish_alist.py
+          echo "STAGE=发布 IPA 到 GitHub Pages" >> "$GITHUB_ENV"
+          python3 scripts/publish_pages.py
 
       - name: Verify published release
         id: verify
@@ -309,9 +307,9 @@ jobs:
           PUBLICATION_COMMIT: ${{ steps.publish.outputs.latest_commit }}
         run: |
           set -euo pipefail
-          echo "STAGE=校验发布结果（服务端权威数据）" >> "$GITHUB_ENV"
+          echo "STAGE=校验 Pages 发布结果" >> "$GITHUB_ENV"
           python3 - <<'PY'
-          import hashlib, os, plistlib, re, urllib.parse, zipfile
+          import hashlib, json, os, plistlib, time, urllib.parse, urllib.request, zipfile
 
           ipa = os.environ["IPA_PATH"]
           published = os.environ.get("PUBLISHED", "").strip()
@@ -329,14 +327,8 @@ jobs:
           expected_commit = os.environ["GITHUB_SHA"].strip().lower()
           expected_bundle = os.environ["APP_BUNDLE_ID"].strip()
 
-          # The receiving service is the only writer of latest.json and the OTA
-          # manifest. Its publish response is authoritative, so verification no longer
-          # reaches out to AList over the public URL (which was cache-prone and slow).
           if published != "true":
               raise SystemExit("publisher did not report a published release (published=%r)" % published)
-
-          if not re.fullmatch(r"[0-9a-f]{40}", expected_commit):
-              raise SystemExit("GITHUB_SHA is not a full 40-character SHA-1: %r" % expected_commit)
 
           def sha256_of(path):
               digest = hashlib.sha256()
@@ -348,10 +340,7 @@ jobs:
           local_size = os.path.getsize(ipa)
           local_sha = sha256_of(ipa)
           print("IPA: size=%d sha256=%s" % (local_size, local_sha))
-
-          if not pub_size.isdigit():
-              raise SystemExit("publisher reported no usable size: %r" % pub_size)
-          if int(pub_size) != local_size:
+          if not pub_size.isdigit() or int(pub_size) != local_size:
               raise SystemExit("published size %s != built size %d" % (pub_size, local_size))
           if pub_sha != local_sha:
               raise SystemExit("published sha256 %s != built sha256 %s" % (pub_sha, local_sha))
@@ -359,51 +348,45 @@ jobs:
           with zipfile.ZipFile(ipa) as archive:
               name = next(n for n in archive.namelist() if n.endswith(".app/Info.plist"))
               info = plistlib.loads(archive.read(name))
+          if str(info.get("CFBundleIdentifier", "")).strip() != expected_bundle:
+              raise SystemExit("IPA bundle id mismatch: %r" % info.get("CFBundleIdentifier"))
+          if str(info.get("CFBundleVersion", "")).strip() != expected_build:
+              raise SystemExit("IPA build mismatch: %r" % info.get("CFBundleVersion"))
+          if str(info.get("CFBundleShortVersionString", "")).strip() != expected_version:
+              raise SystemExit("IPA version mismatch: %r" % info.get("CFBundleShortVersionString"))
+          if str(info.get("InternalGitCommit", "")).strip().lower() != expected_commit:
+              raise SystemExit("IPA commit mismatch: %r" % info.get("InternalGitCommit"))
 
-          build = str(info.get("CFBundleVersion", "")).strip()
-          version = str(info.get("CFBundleShortVersionString", "")).strip()
-          commit = str(info.get("InternalGitCommit", "")).strip().lower()
-          bundle = str(info.get("CFBundleIdentifier", "")).strip()
-          print("IPA plist: bundle=%s version=%s build=%s commit=%s" % (bundle, version, build, commit))
-          if bundle != expected_bundle:
-              raise SystemExit("IPA bundle id %s != %s" % (bundle, expected_bundle))
-          if build != expected_build:
-              raise SystemExit("IPA build %s != %s" % (build, expected_build))
-          if version != expected_version:
-              raise SystemExit("IPA version %s != %s" % (version, expected_version))
-          if commit != expected_commit:
-              raise SystemExit("IPA commit %s != %s" % (commit, expected_commit))
+          # 回读 gh-pages 上的 latest.json：确认 Pages 分支真的收到了这一版（CDN 有缓存，轮询等待）。
+          repo = os.environ["GITHUB_REPOSITORY"]
+          raw = "https://raw.githubusercontent.com/%s/gh-pages/latest.json" % repo
+          deadline = time.time() + 240
+          seen = None
+          while True:
+              try:
+                  req = urllib.request.Request(
+                      raw + "?t=%d" % int(time.time()),
+                      headers={"User-Agent": "hls-publish-verify", "Cache-Control": "no-cache"},
+                  )
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      seen = json.loads(resp.read().decode("utf-8"))
+                  if str(seen.get("build", "")) == expected_build and str(seen.get("commit", "")).lower() == expected_commit:
+                      break
+              except Exception as exc:
+                  seen = {"error": str(exc)}
+              if time.time() >= deadline:
+                  raise SystemExit("gh-pages latest.json did not reach build %s: %r" % (expected_build, seen))
+              time.sleep(5)
 
-          print("published latest.json: version=%s build=%s commit=%s"
-                % (pub_version, pub_build, pub_commit))
-          if pub_build != expected_build:
-              raise SystemExit("published build %s != %s" % (pub_build, expected_build))
-          if pub_version != expected_version:
-              raise SystemExit("published version %s != %s" % (pub_version, expected_version))
-          if pub_commit != expected_commit:
-              raise SystemExit("published commit %s != %s" % (pub_commit, expected_commit))
-
-          def host_path(url):
-              parts = urllib.parse.urlsplit(url)
-              return (parts.hostname or "", parts.path)
-
-          expected_dir = "/versions/%s-%s/" % (expected_version, expected_build)
-          for label, url in (("ipa", pub_ipa), ("manifest", pub_manifest)):
-              if not url.startswith("https://"):
-                  raise SystemExit("published %s url is not https: %r" % (label, url))
-              if expected_dir not in host_path(url)[1]:
-                  raise SystemExit("published %s url %s is not under %s" % (label, url, expected_dir))
-
-          if host_path(pub_ipa)[0] != host_path(pub_manifest)[0]:
-              raise SystemExit("published ipa and manifest hosts differ: %s vs %s"
-                               % (host_path(pub_ipa)[0], host_path(pub_manifest)[0]))
-
+          if seen.get("ipa") != pub_ipa or seen.get("manifest") != pub_manifest or seen.get("otaUrl") != pub_ota:
+              raise SystemExit("published urls mismatch: %r" % seen)
+          if pub_build != expected_build or pub_version != expected_version or pub_commit != expected_commit:
+              raise SystemExit("publisher reported wrong build/version/commit")
           if not pub_ota.startswith("itms-services://?action=download-manifest&url="):
               raise SystemExit("published ota url has an unexpected form: %r" % pub_ota)
           ota_inner = urllib.parse.parse_qs(urllib.parse.urlsplit(pub_ota).query).get("url", [""])[0]
-          if host_path(ota_inner) != host_path(pub_manifest):
-              raise SystemExit("ota url manifest %s does not match published manifest %s"
-                               % (ota_inner, pub_manifest))
+          if ota_inner != pub_manifest:
+              raise SystemExit("ota url manifest %s does not match published manifest %s" % (ota_inner, pub_manifest))
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
               handle.write("published=true\n")
