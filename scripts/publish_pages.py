@@ -137,8 +137,19 @@ p.small{{color:#888;font-size:13px}}</style></head>
 
 work = Path(tempfile.mkdtemp(prefix="hls-pages-"))
 try:
+    env_git = os.environ.copy()
+    env_git.update({
+        "GIT_AUTHOR_NAME": "github-actions",
+        "GIT_AUTHOR_EMAIL": "github-actions@users.noreply.github.com",
+        "GIT_COMMITTER_NAME": "github-actions",
+        "GIT_COMMITTER_EMAIL": "github-actions@users.noreply.github.com",
+    })
+
+    def git_run(*args: str, cwd: Path = work) -> None:
+        subprocess.run(["git", *args], cwd=cwd, check=True, env=env_git)
+
     remote = f"https://x-access-token:{TOKEN}@github.com/{REPO}.git"
-    git("clone", "--quiet", "--depth", "1", "--branch", "gh-pages", remote, "site")
+    git_run("clone", "--quiet", "--depth", "1", "--branch", "gh-pages", remote, "site")
     site = work / "site"
     for child in site.iterdir():
         if child.name == ".git":
@@ -153,20 +164,10 @@ try:
     (site / "index.html").write_text(index, encoding="utf-8")
     (site / ".nojekyll").write_text("", encoding="utf-8")
 
-    env_git = os.environ.copy()
-    env_git.update({
-        "GIT_AUTHOR_NAME": "github-actions",
-        "GIT_AUTHOR_EMAIL": "github-actions@users.noreply.github.com",
-        "GIT_COMMITTER_NAME": "github-actions",
-        "GIT_COMMITTER_EMAIL": "github-actions@users.noreply.github.com",
-    })
-    def git_run(*args: str) -> None:
-        subprocess.run(["git", *args], cwd=site, check=True, env=env_git)
-
-    git_run("checkout", "--quiet", "--orphan", f"ota-{BUILD}")
-    git_run("add", "-A")
-    git_run("commit", "--quiet", "-m", f"OTA build {BUILD} (commit {COMMIT[:7]})")
-    git_run("push", "--quiet", "--force", "origin", f"HEAD:gh-pages")
+    git_run("checkout", "--quiet", "--orphan", f"ota-{BUILD}", cwd=site)
+    git_run("add", "-A", cwd=site)
+    git_run("commit", "--quiet", "-m", f"OTA build {BUILD} (commit {COMMIT[:7]})", cwd=site)
+    git_run("push", "--quiet", "--force", "origin", "HEAD:gh-pages", cwd=site)
 finally:
     shutil.rmtree(work, ignore_errors=True)
 
