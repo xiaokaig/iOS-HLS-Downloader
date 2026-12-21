@@ -594,6 +594,9 @@ final class BrowserController: ObservableObject {
         if (matchCount(clean) === 1) return clean;
         const relaxed = buildPath(true, 8);
         if (matchCount(relaxed) === 1) return relaxed;
+        // 兜底一路爬到 html，nth-of-type 结构路径必然唯一，避免命中一堆页面容器、红框铺满整屏。
+        const full = buildPath(true, 64);
+        if (matchCount(full) === 1) return full;
         return matchCount(clean) > 0 ? clean : relaxed;
       };
       let previewNode = null;
@@ -678,32 +681,18 @@ final class BrowserController: ObservableObject {
           if (a.width <= 0 || a.height <= 0) break;
           const sameBox = Math.abs(b.left - a.left) <= 6 && Math.abs(b.top - a.top) <= 6 &&
             Math.abs(b.right - a.right) <= 6 && Math.abs(b.bottom - a.bottom) <= 6;
-          const padded = b.width >= a.width && b.height >= a.height &&
-            b.width - a.width <= 80 && b.height - a.height <= 80 &&
-            b.width * b.height <= a.width * a.height * 1.8 + 6400;
           const parentInline = parentStyle.display === 'inline' || parentStyle.display === 'contents';
-          if (!(sameBox || padded || parentInline)) break;
+          // 父容器一旦铺满整个视口（fixed 整页壳、全屏遮罩），绝不能从里面小元素爬上去，
+          // 否则点任何小东西都会变成选中整页。
+          if (coverRatio(parent) >= 0.85 && coverRatio(node) < 0.85) break;
+          // 只合并边界几乎完全重合的外壳，不再按「差不多大」乱爬，避免小图标被扩成整张卡片/整屏。
+          if (!(sameBox || parentInline)) break;
           node = parent;
         }
         return node;
       };
-      const effectiveTarget = (el) => {
-        if (!el || el === document.body || el === document.documentElement) return el;
-        // 含 video 的容器不合并：那多半是播放器本身。
-        let node = el;
-        for (let i = 0; i < 8 && node; i++) {
-          if (coverRatio(node) >= 0.85) return node.querySelector('video') ? el : node;
-          node = node.parentElement;
-        }
-        const scope = el.parentElement;
-        if (scope && scope !== document.body && scope !== document.documentElement) {
-          for (const sibling of scope.children) {
-            if (sibling === el || sibling.tagName === 'VIDEO') continue;
-            if (coverRatio(sibling) >= 0.85) return scope;
-          }
-        }
-        return climbWrapper(el);
-      };
+      // 只认手指真正点中的元素（含边界几乎重合的外壳）；不再因为祖先/兄弟是全屏元素就整页选中。
+      const effectiveTarget = (el) => climbWrapper(el);
       let lastPickAt = 0;
       const pickAt = (x, y, forced, event) => {
         if (event) { event.preventDefault(); event.stopPropagation(); }
