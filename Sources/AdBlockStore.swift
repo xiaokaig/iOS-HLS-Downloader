@@ -164,11 +164,16 @@ final class AdBlockStore: ObservableObject {
 
     /// 把启用中的订阅与自定义规则合并成一段文本，写进 UserDefaults 供浏览器读取。
     func rebuildMerged() {
-        var lines = customRules
+        let custom = customRules
+        let customSet = Set(custom)
+        var subscriptionLines: [String] = []
         for subscription in subscriptions where subscription.enabled {
-            lines.append(contentsOf: storedLines(id: subscription.id))
+            subscriptionLines.append(contentsOf: storedLines(id: subscription.id))
         }
-        let merged = Array(Set(lines)).sorted().joined(separator: "\n")
+        // 自定义规则排最前：元素脚本有条数上限（默认 3000），订阅里的元素规则常有上万条，
+        // 混在一起排序会把用户点选保存的规则挤出上限，保存后看起来像没生效。
+        let merged = (custom + Array(Set(subscriptionLines).subtracting(customSet)).sorted())
+            .joined(separator: "\n")
         UserDefaults.standard.set(merged, forKey: mergedKey)
         mergedText = merged
         rulesVersion += 1

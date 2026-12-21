@@ -1410,6 +1410,11 @@ struct ContentView: View {
             } else {
                 savePickedElement(picked)
             }
+        case "reset":
+            // 保存一条后选取器留在页面上继续用：清掉当前选中提示，等下一次点选。
+            adPickSelector = ""
+            adPickPreviewing = false
+            adPickMatchCount = 0
         case "cancel":
             adPickPreviewing = false
             adPickMatchCount = 0
@@ -1424,11 +1429,12 @@ struct ContentView: View {
         guard !trimmed.isEmpty, !adPickHost.isEmpty else { return }
         adStore.addCustomRule("\(adPickHost)##\(trimmed)")
         AppDiagnostics.shared.log("ADBLOCK", "已保存元素隐藏规则 host=\(adPickHost) selector=\(trimmed)")
-        // 先退出网页里的高亮，再靠规则版本变化让 BrowserView 重装元素脚本并重载页面。
-        browserController.sendAdPickerCommand("stop")
+        // 保存后不退出点选：只清掉当前选中的高亮，接着点下一个要隐藏的元素；
+        // 规则变化会由 BrowserView 热更新元素脚本，被隐藏的元素稍后自己消失。退出点「取消」。
+        browserController.sendAdPickerCommand("saved")
+        adPickSelector = ""
         adPickPreviewing = false
         adPickMatchCount = 0
-        adPicking = false
     }
 
     private func cancelAdPicking() {

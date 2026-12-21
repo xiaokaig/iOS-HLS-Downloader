@@ -436,7 +436,7 @@ final class AdRuleEngine: ObservableObject {
                     .split(separator: ",")
                     .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
                 let selector = String(line[marker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !hosts.isEmpty, !selector.isEmpty, selector.count <= 500 else { continue }
+                guard !hosts.isEmpty, !selector.isEmpty, selector.count <= 1200 else { continue }
                 exceptions.append(["hosts": hosts, "selector": selector])
                 continue
             }
@@ -445,7 +445,7 @@ final class AdRuleEngine: ObservableObject {
                 .split(separator: ",")
                 .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
             let selector = String(line[marker.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !hosts.isEmpty, !selector.isEmpty, selector.count <= 500 else { continue }
+            guard !hosts.isEmpty, !selector.isEmpty, selector.count <= 1200 else { continue }
             entries.append(["hosts": hosts, "selector": selector])
             if entries.count >= limit { break }
         }
@@ -466,15 +466,39 @@ final class AdRuleEngine: ObservableObject {
             if (existing) existing.textContent = '';
             return;
           }
-          const css = selectors.map(selector => selector + '{display:none!important;visibility:hidden!important}').join('\\n');
-          if (existing) {
-            existing.textContent = css;
-            return;
+          // 站点自己的 !important 规则（组件库工具类、状态切换）常会用更高权重盖掉
+          // display:none，只剩 visibility:hidden 生效，元素就变成一块占位空白。
+          // 给每条选择器补一个 ID 权重并把样式表放到 head 末尾，确保我们的规则赢；
+          // 再顺手把高度/内边距收成 0 兜底，避免出现留白。
+          const boosted = selector => {
+            if (selector.includes('::')) return selector;
+            return ':is(' + selector + '):not(#__app_ad_cosmetic_boost)';
+          };
+          const declarations = '{display:none!important;visibility:hidden!important;height:0!important;min-height:0!important;max-height:0!important;padding-top:0!important;padding-bottom:0!important;margin-top:0!important;margin-bottom:0!important;border-top-width:0!important;border-bottom-width:0!important;overflow:hidden!important}';
+          const css = selectors.map(selector => boosted(selector) + declarations).join('\\n');
+          let style = existing;
+          if (!style) {
+            style = document.createElement('style');
+            style.id = '__app_ad_cosmetic_rules';
           }
-          const style = document.createElement('style');
-          style.id = '__app_ad_cosmetic_rules';
           style.textContent = css;
-          (document.head || document.documentElement).appendChild(style);
+          const mount = () => {
+            const target = document.head || document.documentElement;
+            if (style.parentNode !== target || target.lastElementChild !== style) target.appendChild(style);
+          };
+          mount();
+          if (!window.__appCosmeticMounted) {
+            window.__appCosmeticMounted = true;
+            // 页面自己的样式表通常比文档开始时的注入晚，DOM 就绪 / 加载完后再挪到末尾。
+            document.addEventListener('DOMContentLoaded', () => {
+              const node = document.getElementById('__app_ad_cosmetic_rules');
+              if (node) (document.head || document.documentElement).appendChild(node);
+            });
+            window.addEventListener('load', () => {
+              const node = document.getElementById('__app_ad_cosmetic_rules');
+              if (node) (document.head || document.documentElement).appendChild(node);
+            });
+          }
         })();
         """
     }

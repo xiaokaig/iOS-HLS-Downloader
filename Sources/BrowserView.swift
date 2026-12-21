@@ -475,7 +475,7 @@ final class BrowserController: ObservableObject {
 
     /// 往点选脚本发指令：parent / child / save / stop。
     func sendAdPickerCommand(_ command: String) {
-        guard ["parent", "child", "preview", "save", "stop"].contains(command) else { return }
+        guard ["parent", "child", "preview", "save", "saved", "stop"].contains(command) else { return }
         let js = "window.__adPicker && window.__adPicker.\(command)()"
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
@@ -487,6 +487,13 @@ final class BrowserController: ObservableObject {
       const layer = document.createElement('div');
       layer.id = '__ad_picker_layer';
       layer.style.cssText = 'position:fixed;inset:0;z-index:2147483646;pointer-events:none;';
+      // 高亮框和 iframe 挡板分开存：清空高亮时不能把挡板一起清掉。
+      const shieldLayer = document.createElement('div');
+      shieldLayer.style.cssText = 'position:fixed;inset:0;pointer-events:none;';
+      const frameLayer = document.createElement('div');
+      frameLayer.style.cssText = 'position:fixed;inset:0;pointer-events:none;';
+      layer.appendChild(shieldLayer);
+      layer.appendChild(frameLayer);
       document.documentElement.appendChild(layer);
       let current = null;
       let matches = [];
@@ -588,14 +595,14 @@ final class BrowserController: ObservableObject {
         previewNode = null;
       };
       const clearFrames = () => {
-        while (layer.firstChild) layer.removeChild(layer.firstChild);
+        while (frameLayer.firstChild) frameLayer.removeChild(frameLayer.firstChild);
         matches = [];
       };
       // 把选择器命中的元素全部画出来：第一个（当前点中的）蓝色实线，其余红色虚线。
       // 这样没保存就能看见「会命中几个」，不用等预览。
       const paint = () => {
         matches.forEach((node, position) => {
-          const frame = layer.children[position];
+          const frame = frameLayer.children[position];
           if (!frame) return;
           const rect = node.getBoundingClientRect();
           const visible = rect.width > 0 || rect.height > 0;
@@ -606,6 +613,7 @@ final class BrowserController: ObservableObject {
           frame.style.width = rect.width + 'px';
           frame.style.height = rect.height + 'px';
         });
+        refreshShields();
       };
       const draw = (el) => {
         if (!el || el === document.documentElement) return;
@@ -624,7 +632,7 @@ final class BrowserController: ObservableObject {
             (position === 0
               ? 'border:2px solid #0a84ff;background:rgba(10,132,255,0.16);'
               : 'border:1.5px dashed #ff3b30;background:rgba(255,59,48,0.10);');
-          layer.appendChild(frame);
+          frameLayer.appendChild(frame);
         });
         paint();
         send('preview', selector, nodes.length);
@@ -642,6 +650,30 @@ final class BrowserController: ObservableObject {
         const height = Math.max(0, Math.min(rect.bottom, vh) - Math.max(rect.top, 0));
         return (width * height) / (vw * vh);
       };
+      // 选中图片/文字链这类小元素时，向上找「基本就是同一块」的容器一起隐藏：
+      // 只隐藏里面那张图，外层卡片还占着原来的高度，页面上就是一块空白。
+      const climbWrapper = (start) => {
+        let node = start;
+        for (let i = 0; i < 5; i++) {
+          const parent = node.parentElement;
+          if (!parent || parent === document.body || parent === document.documentElement) break;
+          if (parent.querySelector('video')) break;
+          const parentStyle = getComputedStyle(parent);
+          if (parentStyle.position === 'fixed' || parentStyle.position === 'sticky') break;
+          const a = node.getBoundingClientRect();
+          const b = parent.getBoundingClientRect();
+          if (a.width <= 0 || a.height <= 0) break;
+          const sameBox = Math.abs(b.left - a.left) <= 6 && Math.abs(b.top - a.top) <= 6 &&
+            Math.abs(b.right - a.right) <= 6 && Math.abs(b.bottom - a.bottom) <= 6;
+          const padded = b.width >= a.width && b.height >= a.height &&
+            b.width - a.width <= 80 && b.height - a.height <= 80 &&
+            b.width * b.height <= a.width * a.height * 1.8 + 6400;
+          const parentInline = parentStyle.display === 'inline' || parentStyle.display === 'contents';
+          if (!(sameBox || padded || parentInline)) break;
+          node = parent;
+        }
+        return node;
+      };
       const effectiveTarget = (el) => {
         if (!el || el === document.body || el === document.documentElement) return el;
         // 含 video 的容器不合并：那多半是播放器本身。
@@ -657,17 +689,81 @@ final class BrowserController: ObservableObject {
             if (coverRatio(sibling) >= 0.85) return scope;
           }
         }
-        return el;
+        return climbWrapper(el);
       };
-      const hit = (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        const el = document.elementFromPoint(event.clientX, event.clientY);
-        if (el && el.id !== '__ad_picker_layer') draw(effectiveTarget(el));
+      const pickAt = (x, y, forced, event) => {
+        if (event) { event.preventDefault(); event.stopPropagation(); }
+        // 影子 DOM 里落到宿主元素上：隐藏宿主整块消失，样式表也够得着；选里面反而隐藏不了。
+        const el = forced || document.elementFromPoint(x, y);
+        if (!el || el === layer || el === shieldLayer || el === frameLayer || el.id === '__ad_picker_layer') return;
+        draw(effectiveTarget(el));
       };
+      // iframe 里的点击不会冒泡到父文档，用透明挡板只盖住 iframe 区域：
+      // 点一下挡板就把整个 iframe 选中隐藏；touch-action: pan-y 保留纵向滚动。
+      const iframeShields = new Map();
+      const refreshShields = () => {
+        const frames = Array.from(document.querySelectorAll('iframe'));
+        const alive = new Set(frames);
+        for (const [frame, shield] of iframeShields) {
+          if (!alive.has(frame)) {
+            if (shield.parentNode) shield.parentNode.removeChild(shield);
+            iframeShields.delete(frame);
+          }
+        }
+        frames.forEach(frame => {
+          const rect = frame.getBoundingClientRect();
+          const visible = rect.width >= 8 && rect.height >= 8 && rect.bottom > 0 && rect.right > 0 &&
+            rect.top < window.innerHeight && rect.left < window.innerWidth;
+          let shield = iframeShields.get(frame);
+          if (!visible) { if (shield) shield.style.display = 'none'; return; }
+          if (!shield) {
+            shield = document.createElement('div');
+            shield.style.cssText = 'position:fixed;pointer-events:auto;touch-action:pan-y;background:transparent;border-radius:2px;';
+            shield.addEventListener('pointerdown', (event) => {
+              shield.__press = { x: event.clientX, y: event.clientY, id: event.pointerId };
+            });
+            shield.addEventListener('pointerup', (event) => {
+              const start = shield.__press;
+              shield.__press = null;
+              if (!start || event.pointerId !== start.id) return;
+              if (Math.abs(event.clientX - start.x) > 10 || Math.abs(event.clientY - start.y) > 10) return;
+              pickAt(event.clientX, event.clientY, frame, event);
+            });
+            shield.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); });
+            shieldLayer.appendChild(shield);
+            iframeShields.set(frame, shield);
+          }
+          shield.style.display = 'block';
+          shield.style.left = rect.left + 'px';
+          shield.style.top = rect.top + 'px';
+          shield.style.width = rect.width + 'px';
+          shield.style.height = rect.height + 'px';
+        });
+      };
+      // 不用 click：站点自己在 touchstart / touchend 里 preventDefault 会吞掉 click，
+      // 轮播、播放器控件这类元素就怎么点都选不中。按指针按下→抬起的位置判定，位移大的是滚动。
+      let press = null;
+      const onPointerDown = (event) => {
+        if (event.isPrimary === false) return;
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        if (event.target && shieldLayer.contains(event.target)) return;
+        press = { x: event.clientX, y: event.clientY, id: event.pointerId };
+      };
+      const onPointerUp = (event) => {
+        if (event.target && shieldLayer.contains(event.target)) { press = null; return; }
+        const start = press;
+        press = null;
+        if (!start || event.pointerId !== start.id) return;
+        if (Math.abs(event.clientX - start.x) > 10 || Math.abs(event.clientY - start.y) > 10) return;
+        pickAt(event.clientX, event.clientY, null, event);
+      };
+      const swallowClick = (event) => { event.preventDefault(); event.stopPropagation(); };
       const follow = () => { if (matches.length) paint(); };
-      document.addEventListener('click', hit, true);
-      document.addEventListener('scroll', follow, true);
+      window.addEventListener('pointerdown', onPointerDown, true);
+      window.addEventListener('pointerup', onPointerUp, true);
+      window.addEventListener('click', swallowClick, true);
+      window.addEventListener('scroll', follow, true);
+      window.addEventListener('resize', follow);
       window.__adPicker = {
         parent() { if (current) draw(current.parentElement); },
         child() { if (current) draw(current.firstElementChild); },
@@ -690,10 +786,20 @@ final class BrowserController: ObservableObject {
           try { count = selector ? document.querySelectorAll(selector).length : 0; } catch (e) {}
           send('save', selector, count);
         },
+        // 保存后不退出点选：清掉当前选中的高亮，接着点下一个广告。
+        saved() {
+          clearPreview();
+          clearFrames();
+          current = null;
+          send('reset', '', 0);
+        },
         stop() {
           clearPreview();
-          document.removeEventListener('click', hit, true);
-          document.removeEventListener('scroll', follow, true);
+          window.removeEventListener('pointerdown', onPointerDown, true);
+          window.removeEventListener('pointerup', onPointerUp, true);
+          window.removeEventListener('click', swallowClick, true);
+          window.removeEventListener('scroll', follow, true);
+          window.removeEventListener('resize', follow);
           if (layer.parentNode) layer.parentNode.removeChild(layer);
           delete window.__adPicker;
           document.documentElement.style.cursor = '';
@@ -2184,14 +2290,13 @@ struct BrowserView: UIViewRepresentable {
             ))
         }
 
+        // 元素隐藏（含点选保存的规则）独立于「广告拦截」总开关：手动隐藏是用户的显式操作，
+        // 不该因为总开关关着就静默失效（默认安装后总开关就是关的）。
         coordinator.appliedCosmeticVersion = -1
-        if coordinator.isAdRedirectBlockingEnabled {
-            installCosmeticRules(in: contentController, coordinator: coordinator, force: cosmeticForce)
-        }
+        installCosmeticRules(in: contentController, coordinator: coordinator, force: cosmeticForce)
     }
 
     private func installCosmeticRules(in contentController: WKUserContentController, coordinator: Coordinator, force: Bool = false) {
-        guard isAdRedirectBlockingEnabled else { return }
         guard force || coordinator.appliedCosmeticVersion != adRuleEngine.ruleVersion else { return }
         coordinator.appliedCosmeticVersion = adRuleEngine.ruleVersion
         guard let source = adRuleEngine.cosmeticScript() else { return }
@@ -2464,7 +2569,7 @@ struct BrowserView: UIViewRepresentable {
         context.coordinator.isAdRedirectBlockingEnabled = isAdRedirectBlockingEnabled
         context.coordinator.isPopupBlockingEnabled = isPopupBlockingEnabled
 
-        let cosmeticRulesChanged = isAdRedirectBlockingEnabled &&
+        let cosmeticRulesChanged =
             context.coordinator.appliedCosmeticVersion != adRuleEngine.ruleVersion
         let desktopModeChanged = context.coordinator.isDesktopMode != isDesktopMode
         let resolvedUserAgent = Self.resolvedUserAgent(mode: userAgentMode, custom: customUserAgent, desktopMode: isDesktopMode)
@@ -2547,7 +2652,7 @@ struct BrowserView: UIViewRepresentable {
             }
         } else if contentRulesInstalled {
             reloadAfterRulesChangedIfIdle(webView)
-        } else if cosmeticRulesChanged && isAdRedirectBlockingEnabled {
+        } else if cosmeticRulesChanged {
             scheduleCosmeticReload(webView, coordinator: context.coordinator)
         } else if sniffingChanged || videoSniffingChanged ||
                     (adBlockToggled && !isAdRedirectBlockingEnabled) {
@@ -2594,7 +2699,7 @@ struct BrowserView: UIViewRepresentable {
         /// 只重跑 cosmetic 脚本，不重新导航。放在 Coordinator 里是因为它要读
         /// 本协调器上的 appliedCosmeticVersion 和规则引擎。
         func applyCosmeticRulesNow(in webView: WKWebView) {
-            guard isAdRedirectBlockingEnabled, let source = adRuleEngine.cosmeticScript() else { return }
+            guard let source = adRuleEngine.cosmeticScript() else { return }
             // 记成已应用，避免同一版本再走一遍 updateUIView 的补注入。
             appliedCosmeticVersion = adRuleEngine.ruleVersion
             webView.evaluateJavaScript(source) { _, error in
