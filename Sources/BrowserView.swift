@@ -565,28 +565,36 @@ final class BrowserController: ObservableObject {
             }
           }
         }
-        const parts = [];
-        let node = el;
-        let depth = 0;
-        while (node && node.nodeType === 1 && depth < 6) {
-          let part = node.tagName.toLowerCase();
-          const cls = Array.from(node.classList || [])
-            .slice(0, 2)
-            .filter(c => c.length > 0 && c.length < 30 && !looksGenerated(c));
-          if (cls.length) part += '.' + cls.map(c => CSS.escape(c)).join('.');
-          const parentNode = node.parentElement;
-          if (parentNode) {
-            const sameTag = Array.from(parentNode.children).filter(c => c.tagName === node.tagName);
-            if (sameTag.length > 1) part += ':nth-of-type(' + (sameTag.indexOf(node) + 1) + ')';
+        const buildPath = (allowGenerated, maxDepth) => {
+          const parts = [];
+          let node = el;
+          let depth = 0;
+          while (node && node.nodeType === 1 && depth < maxDepth) {
+            let part = node.tagName.toLowerCase();
+            const cls = Array.from(node.classList || [])
+              .slice(0, 2)
+              .filter(c => c.length > 0 && c.length < 30 && (allowGenerated || !looksGenerated(c)));
+            if (cls.length) part += '.' + cls.map(c => CSS.escape(c)).join('.');
+            const parentNode = node.parentElement;
+            if (parentNode) {
+              const sameTag = Array.from(parentNode.children).filter(c => c.tagName === node.tagName);
+              if (sameTag.length > 1) part += ':nth-of-type(' + (sameTag.indexOf(node) + 1) + ')';
+            }
+            parts.unshift(part);
+            const candidate = parts.join(' > ');
+            if (matchCount(candidate) === 1) return candidate;
+            node = parentNode;
+            depth += 1;
           }
-          parts.unshift(part);
-          const candidate = parts.join(' > ');
-          if (matchCount(candidate) === 1) return candidate;
-          node = parentNode;
-          depth += 1;
-        }
-        // 实在没有唯一解：回退到结构路径，命中数由调用方如实上报，不假装唯一。
-        return parts.join(' > ');
+          return parts.join(' > ');
+        };
+        // 先用干净的类名凑唯一路径；凑不出来再放宽，把框架哈希类名也算进去（多爬两层），
+        // 再不行才退回可能命中多个的结构路径（命中数照样如实上报）。
+        const clean = buildPath(false, 6);
+        if (matchCount(clean) === 1) return clean;
+        const relaxed = buildPath(true, 8);
+        if (matchCount(relaxed) === 1) return relaxed;
+        return matchCount(clean) > 0 ? clean : relaxed;
       };
       let previewNode = null;
       const clearPreview = () => {
@@ -623,6 +631,11 @@ final class BrowserController: ObservableObject {
         let nodes = [];
         try { nodes = Array.from(document.querySelectorAll(selector)); } catch (e) {}
         if (!nodes.length) nodes = [el];
+        // 选择器命中多个元素时，把当前点中的那个排最前，蓝框永远落在手指点的元素上。
+        if (nodes[0] !== el) {
+          const index = nodes.indexOf(el);
+          if (index > 0) nodes = [el].concat(nodes.slice(0, index), nodes.slice(index + 1));
+        }
         clearFrames();
         // 命中太多时只画前 20 个框，数量仍然按真实命中数报。
         matches = nodes.slice(0, 20);
